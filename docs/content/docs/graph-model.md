@@ -7,7 +7,7 @@ weight: 20
 
 ## Node types {#node-types}
 
-Every node carries a type tag in CLI output and all export formats. Tags with a `*` suffix are **inferred**: the object is referenced by DML but no DDL definition was found.
+Every node carries a type tag in CLI output and all export formats. A `*` suffix is a qualifier whose meaning depends on the type: for `table*` / `view*` / `seq*` it means **inferred** (referenced by DML, no DDL definition found); for `proc*` / `func*` it means the procedure/function body could not be fully parsed.
 
 | Tag | Meaning | Notes |
 | --- | ------- | ----- |

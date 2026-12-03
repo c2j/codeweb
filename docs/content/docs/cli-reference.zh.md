@@ -21,7 +21,7 @@ weight: 15
 
 | 命令 | 关键参数 | 用途 |
 | --- | --- | --- |
-| `codeweb init <NAME>` | `-d, --dir <DIR>`(可重复)、`--root <DIR>`、`--force` | 创建 `codeweb.toml` + `.codeweb/` 并登记分析路径。目标 `--root` 非空且无 `codeweb.toml` 时需要 `--force` |
+| `codeweb init <NAME>` | `-d, --dir <DIR>`(可重复)、`--root <DIR>`、`--force` | 创建 `codeweb.toml` + `.codeweb/`，登记分析路径，并立即执行首次分析(MCP 工具 `codeweb_init` 与之相反，只初始化不做分析)。目标 `--root` 非空且无 `codeweb.toml` 时需要 `--force` |
 | `codeweb analyze` | `-p, --project` | 全量或增量分析(基于指纹) |
 | `codeweb diff` | `-p, --project` | 距上次分析变更的文件 |
 | `codeweb stats` | `-p, --project` | 按类型统计节点/边数量 |

@@ -61,7 +61,7 @@ Feature composition matters at runtime: binaries built without `serve` or `mcp` 
 | `src/mcp/` | MCP server entry and tool definitions (`mcp`) |
 | `src/tui/` | Terminal UI app, theme (`tui`) |
 | `src/project/` | `codeweb.toml` loading and project lifecycle |
-| `src/locales/` | rust-i18n catalogs (`en`, `zh-CN`) |
+| `locales/` | rust-i18n catalogs at the repository root (`en`, `zh-CN`) |
 
 ## Extension points {#extension-points}
 

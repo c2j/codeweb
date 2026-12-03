@@ -31,7 +31,7 @@ codeweb lineage "orders" --flow-only             # 隐藏纯引用型来源
 
 ```bash
 codeweb lineage "orders" --format json      # 机器可读
-codeweb lineage "orders" --format dot -o lineage.dot
+codeweb lineage "orders" --format dot > lineage.dot
 codeweb lineage "orders" --format mermaid   # 可嵌入 markdown
 ```
 

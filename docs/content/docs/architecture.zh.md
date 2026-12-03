@@ -61,7 +61,7 @@ Feature 组合直接影响运行时:不带 `serve` 或 `mcp` 构建的二进制�
 | `src/mcp/` | MCP 服务入口与工具定义(`mcp`) |
 | `src/tui/` | 终端 UI 应用与主题(`tui`) |
 | `src/project/` | `codeweb.toml` 加载与项目生命周期 |
-| `src/locales/` | rust-i18n 语言目录(`en`、`zh-CN`) |
+| `locales/` | 仓库根下的 rust-i18n 语言目录(`en`、`zh-CN`) |
 
 ## 扩展点 {#extension-points}
 

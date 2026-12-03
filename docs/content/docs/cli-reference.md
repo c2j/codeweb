@@ -21,7 +21,7 @@ Without a subcommand, codeweb runs in legacy mode: `codeweb [INPUT] --format <do
 
 | Command | Key options | Purpose |
 | ------- | ----------- | ------- |
-| `codeweb init <NAME>` | `-d, --dir <DIR>` (repeatable), `--root <DIR>`, `--force` | Create `codeweb.toml` + `.codeweb/` and register analysis paths. A non-empty `--root` without `codeweb.toml` needs `--force` |
+| `codeweb init <NAME>` | `-d, --dir <DIR>` (repeatable), `--root <DIR>`, `--force` | Create `codeweb.toml` + `.codeweb/`, register analysis paths, and immediately run the first analysis (the MCP `codeweb_init` tool, in contrast, inits without analyzing). A non-empty `--root` without `codeweb.toml` needs `--force` |
 | `codeweb analyze` | `-p, --project` | Full or incremental analysis (fingerprint-based) |
 | `codeweb diff` | `-p, --project` | Files changed since the last analysis |
 | `codeweb stats` | `-p, --project` | Node/edge counts by type |

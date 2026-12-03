@@ -47,7 +47,7 @@ cargo build --release --features full
 
 ## 创建项目 {#create-a-project}
 
-`codeweb init` 写入 `codeweb.toml` 与 `.codeweb/` 状态目录，并登记待分析源码目录:
+`codeweb init` 写入 `codeweb.toml` 与 `.codeweb/` 状态目录，登记待分析源码目录，并立即执行首次全量分析:
 
 ```bash
 codeweb init my-project \
@@ -77,17 +77,16 @@ paths = ["./src/main/java", "./src/main/resources/mapper", "./sql"]
 
 ## 分析与巡检 {#analyze-and-inspect}
 
-在项目目录内执行(或在任意目录传 `-p`):
+在你执行 `codeweb init` 的同一目录——即存放 `codeweb.toml` 的项目根——运行(或在任意目录传 `-p <dir>`):
 
 ```bash
-cd my-project
-codeweb analyze        # 首次全量分析，之后自动增量
+codeweb analyze        # init 已执行过首次分析，这里按增量刷新
 codeweb stats          # 按类型统计节点/边数量
 codeweb files          # 已分析文件及节点数
 codeweb diff           # 距上次分析的变更
 ```
 
-第二次 `codeweb analyze` 只重新解析指纹(blake3 哈希)有变化的文件，迭代很快。需要强制全量时，删除 `.codeweb/fingerprints` 状态即可。
+之后的 `codeweb analyze` 只重新解析指纹(blake3 哈希)有变化的文件，迭代很快。需要强制全量时，删除 `.codeweb/fingerprints` 状态即可。
 
 ## 追踪第一条调用链 {#trace-your-first-chain}
 
@@ -98,9 +97,9 @@ codeweb init demo \
   -d lib/codeweb-complex-demo/sql \
   -d lib/codeweb-complex-demo/xml \
   -d lib/codeweb-complex-demo/java
-codeweb analyze -p demo
-codeweb trace "process_order" -p demo
-codeweb trace-sql "UPDATE inventory" -p demo
+codeweb analyze
+codeweb trace "process_order"
+codeweb trace-sql "UPDATE inventory"
 ```
 
 `trace` 以树形打印匹配节点的上游调用方与下游被调用方。`trace-sql` 按 SQL 片段搜索 `MappedStatement` 与 `JavaSql` 节点，并回溯到能触达它们的 Java 方法。

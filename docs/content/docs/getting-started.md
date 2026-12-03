@@ -47,7 +47,7 @@ The binary lands in `target/release/codeweb`. Which subcommands exist depends on
 
 ## Create a project {#create-a-project}
 
-`codeweb init` writes a `codeweb.toml` and a `.codeweb/` state directory, then registers the source directories to analyze:
+`codeweb init` writes a `codeweb.toml` and a `.codeweb/` state directory, registers the source directories to analyze, and immediately runs the first full analysis:
 
 ```bash
 codeweb init my-project \
@@ -77,17 +77,16 @@ paths = ["./src/main/java", "./src/main/resources/mapper", "./sql"]
 
 ## Analyze and inspect {#analyze-and-inspect}
 
-Run the analysis from the project directory (or pass `-p`):
+Run from the same directory where you ran `codeweb init` — the project root holding `codeweb.toml` (or pass `-p <dir>` from anywhere):
 
 ```bash
-cd my-project
-codeweb analyze        # full analysis on first run, incremental afterwards
+codeweb analyze        # init already ran the first analysis; this refreshes incrementally
 codeweb stats          # node/edge counts by type
 codeweb files          # analyzed files with node counts
 codeweb diff           # what changed since the last analysis
 ```
 
-The second `codeweb analyze` only re-parses files whose fingerprint (blake3 hash) changed, so iterations are fast. To force a full re-analysis, delete the `.codeweb/fingerprints` state.
+Subsequent `codeweb analyze` runs only re-parse files whose fingerprint (blake3 hash) changed, so iterations are fast. To force a full re-analysis, delete the `.codeweb/fingerprints` state.
 
 ## Trace your first chain {#trace-your-first-chain}
 
@@ -98,9 +97,9 @@ codeweb init demo \
   -d lib/codeweb-complex-demo/sql \
   -d lib/codeweb-complex-demo/xml \
   -d lib/codeweb-complex-demo/java
-codeweb analyze -p demo
-codeweb trace "process_order" -p demo
-codeweb trace-sql "UPDATE inventory" -p demo
+codeweb analyze
+codeweb trace "process_order"
+codeweb trace-sql "UPDATE inventory"
 ```
 
 `trace` prints the callers and callees of the matched node as a tree. `trace-sql` finds `MappedStatement` and `JavaSql` nodes by SQL fragment and walks back to the Java methods that reach them.

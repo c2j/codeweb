@@ -31,7 +31,7 @@ codeweb lineage "orders" --flow-only             # hide reference-only sources
 
 ```bash
 codeweb lineage "orders" --format json      # machine-readable
-codeweb lineage "orders" --format dot -o lineage.dot
+codeweb lineage "orders" --format dot > lineage.dot
 codeweb lineage "orders" --format mermaid   # markdown-embeddable
 ```
 
