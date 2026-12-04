@@ -208,26 +208,41 @@ def process_html(html: str, root: Path, prefix: str, stats: dict) -> str:
 
     html = re.sub(r"<link\b(?P<attrs>[^>]*)>", sub_icon_link, html)
 
-    # 6. remaining site-absolute hrefs/srcs -> depth-relative
-    def sub_abs(m):
-        attr, q, path = m.group("attr"), m.group("q") or "", m.group("path")
-        stats["rel_rewrite"] += 1
+    # 6. remaining site-absolute hrefs/srcs -> depth-relative.
+    # NOTE: the original closing quote is consumed by the regex and NOT
+    # re-emitted — re-adding it produced href="..."" double quotes.
+    def rewrite_abs(attr, q, path):
+        # the regex consumes the leading "/", so a path that still starts
+        # with "/" is a protocol-relative URL (//host/...) — leave it alone
+        if path.startswith("/"):
+            return None
+        p = path
+        if SITE_PREFIX and (p == SITE_PREFIX or p.startswith(SITE_PREFIX + "/")):
+            p = p[len(SITE_PREFIX):].lstrip("/")
         # file:// does not auto-resolve directory URLs to index.html, so
         # page links must point at the explicit file in the bundle
         if attr.strip() == "href":
-            if "#" in path:
-                p, tail = path.split("#", 1)
+            if "#" in p:
+                p, tail = p.split("#", 1)
                 tail = "#" + tail
             else:
-                p, tail = path, ""
+                p, tail = p, ""
             if p == "" or p.endswith("/"):
                 p += "index.html"
-            path = p + tail
-        return attr + "=" + q + base + path + q
+            p += tail
+        stats["rel_rewrite"] += 1
+        return attr + "=" + q + base + p + q
+
+    def make_sub():
+        def sub(m):
+            r = rewrite_abs(m.group("attr"), m.group("q") or "", m.group("path"))
+            return r if r is not None else m.group(0)
+        return sub
 
     lead = r"=(?P<q>[\"']?)/" + (re.escape(SITE_PREFIX) + r"/" if SITE_PREFIX else "")
-    html = re.sub(r"(?P<attr>\b(?:href|src|poster)\s*)" + lead + r"(?P<path>[^\"'>\s]*)", sub_abs, html)
-    html = re.sub(r"(?P<attr>\bdata-td-[a-z-]+src\s*)" + lead + r"(?P<path>[^\"'>\s]*)", sub_abs, html)
+    path_pat = r"(?P<path>[^\"'>\s]*)(?:[\"'])?"
+    html = re.sub(r"(?P<attr>\b(?:href|src|poster)\s*)" + lead + path_pat, make_sub(), html)
+    html = re.sub(r"(?P<attr>\bdata-td-[a-z-]+src\s*)" + lead + path_pat, make_sub(), html)
 
     # 7. safety: no surviving link/script may carry integrity/crossorigin —
     # they only make sense for fetched bytes and fail CORS on file://
