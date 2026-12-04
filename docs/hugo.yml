@@ -23,6 +23,9 @@ languages:
         - name: 发布
           pageRef: /release
           weight: 20
+        - name: 离线包
+          url: https://c2j.github.io/codeweb/codeweb-docs-offline.zip
+          weight: 30
 
 menu:
   main:
@@ -32,6 +35,9 @@ menu:
     - name: Releases
       pageRef: /release
       weight: 20
+    - name: Offline docs
+      url: https://c2j.github.io/codeweb/codeweb-docs-offline.zip
+      weight: 30
 
 params:
   offline_search: true

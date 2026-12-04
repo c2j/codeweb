@@ -75,6 +75,9 @@ jobs:
             --printPathWarnings --panicOnWarning \
             --baseURL "$PAGES_BASE_URL"
 
+      - name: Build offline bundle
+        run: python3 scripts/build_offline.py --public-dir public --zip-name codeweb-docs-offline.zip
+
       - name: Upload Pages artifact
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
