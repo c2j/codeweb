@@ -4,6 +4,9 @@
 
 [English](#english) | [中文](#中文)
 
+📄 Documentation: https://c2j.github.io/codeweb/
+📄 文档站点：https://c2j.github.io/codeweb/（含离线包 codeweb-docs-offline.zip 下载）
+
 ---
 
 <a id="english"></a>
