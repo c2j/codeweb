@@ -76,7 +76,8 @@ jobs:
             --baseURL "$PAGES_BASE_URL"
 
       - name: Build offline bundle
-        run: python3 scripts/build_offline.py --public-dir public --zip-name codeweb-docs-offline.zip
+        # --site-prefix must match the baseURL path segment in docs/hugo.yml
+        run: python3 scripts/build_offline.py --public-dir public --zip-name codeweb-docs-offline.zip --site-prefix codeweb
 
       - name: Upload Pages artifact
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
