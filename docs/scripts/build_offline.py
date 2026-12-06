@@ -17,12 +17,14 @@ The result is zipped into public/ so the deployed site serves the download
 directly (the navbar "Offline docs" menu item links to it).
 
 stdlib only (CI: ubuntu python3). Usage:
-    python3 scripts/build_offline.py --public-dir public --zip-name ogsql-parser-docs-offline.zip
+    python3 scripts/build_offline.py --public-dir public --brand codeweb
+    # zip defaults to <brand>-docs-offline.zip (e.g. codeweb-docs-offline.zip)
 """
 
 import argparse
 import base64
 import json
+import posixpath
 import re
 import shutil
 import tempfile
@@ -142,6 +144,42 @@ def collect_index_refs(obj, out):
     elif isinstance(obj, list):
         for v in obj:
             collect_index_refs(v, out)
+
+
+STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.S)
+CSS_URL_RE = re.compile(r"url\(\s*(?P<q>[\"']?)(?P<u>[^\"')]+?)(?P=q)\s*\)")
+CSS_URL_SKIP_RE = re.compile(r"(?i)^(?:[a-z][a-z0-9+.-]*:|//|#)")
+
+
+def audit_css_urls(html_files, bundle: Path):
+    """Check every url() inside inlined <style> blocks resolves to a bundle file.
+
+    Attribute audits never see CSS: url() refs live inside <style> text and
+    are only rewritten by rewrite_css when they match its ../ or prefix
+    patterns. Anything else (site-absolute /brand/..., or a ../ chain that
+    escapes the page depth) ships a broken ref. Returns (page, url) pairs.
+    """
+    bad = []
+    for page in html_files:
+        rel = page.relative_to(bundle)
+        text = read_text(page)
+        for sm in STYLE_BLOCK_RE.finditer(text):
+            for um in CSS_URL_RE.finditer(sm.group(1)):
+                url = um.group("u").strip()
+                if not url or CSS_URL_SKIP_RE.match(url):
+                    continue
+                if url.startswith("/"):
+                    # site-absolute refs point at the server/fs root under
+                    # file:// — broken even if a same-named bundle file exists
+                    bad.append((rel, url))
+                    continue
+                path_part = re.split(r"[?#]", url, maxsplit=1)[0]
+                target = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(str(rel)), path_part)
+                )
+                if target.startswith("..") or not (bundle / target).is_file():
+                    bad.append((rel, url))
+    return bad
 
 
 def payload_files(root: Path):
@@ -331,13 +369,15 @@ def process_html(html: str, root: Path, prefix: str, stats: dict) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--public-dir", default="public", help="Hugo output dir (also where the zip is written)")
-    ap.add_argument("--zip-name", default="codeweb-docs-offline.zip", help="zip file name inside public-dir")
+    ap.add_argument("--brand", default="codeweb", help="product name: README.txt wording, zip-name default, temp-dir prefix")
+    ap.add_argument("--zip-name", default=None, help="zip file name inside public-dir (default: <brand>-docs-offline.zip)")
     ap.add_argument(
         "--site-prefix",
         default="",
         help="baseURL path prefix (e.g. codeweb for https://c2j.github.io/codeweb/); auto-detected if omitted",
     )
     args = ap.parse_args()
+    zip_name = args.zip_name or "{}-docs-offline.zip".format(args.brand)
 
     global SITE_PREFIX
     public = Path(args.public_dir).resolve()
@@ -345,9 +385,9 @@ def main() -> None:
         raise SystemExit(f"no index.html under {public}; build the site first")
     SITE_PREFIX = args.site_prefix or detect_site_prefix(public)
 
-    work = Path(tempfile.mkdtemp(prefix="ogsql-offline-"))
+    work = Path(tempfile.mkdtemp(prefix="{}-offline-".format(args.brand)))
     bundle = work / "site"
-    shutil.copytree(public, bundle, ignore=shutil.ignore_patterns(args.zip_name))
+    shutil.copytree(public, bundle, ignore=shutil.ignore_patterns(zip_name))
 
     stats = {"pages": 0, "css": 0, "js": 0, "img": 0, "icon": 0, "search_index": 0, "rel_rewrite": 0, "preload_dropped": 0, "stylesheet_links": 0}
     html_files = sorted(bundle.rglob("*.html"))
@@ -372,7 +412,7 @@ def main() -> None:
 
     readme = bundle / "README.txt"
     readme.write_text(
-        "codeweb 文档离线包 / codeweb docs offline bundle\n"
+        "{brand} 文档离线包 / {brand} docs offline bundle\n"
         "\n"
         "中文:解压后直接双击 index.html 即可阅读,样式与导航正常,无需服务器。\n"
         "站内搜索的结果跳转需要在包根目录启动本地静态服务:\n"
@@ -387,19 +427,9 @@ def main() -> None:
         "(under file:// a root-relative link resolves against the filesystem\n"
         "root — a browser/theme constraint, not a broken bundle).\n"
         "\n"
-        "Online version: https://c2j.github.io/codeweb/\n",
+        "Online version: https://c2j.github.io/{brand}/\n".format(brand=args.brand),
         encoding="utf-8",
     )
-
-    zip_path = public / args.zip_name
-    payload, zips_skipped = payload_files(bundle)
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for f in payload:
-            arc = f.relative_to(bundle)
-            info = zipfile.ZipInfo(str(arc), date_time=(1980, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
-            zf.writestr(info, f.read_bytes())
 
     # audit: no bare site-absolute refs may remain in attribute values
     leftovers = []
@@ -433,6 +463,26 @@ def main() -> None:
         for p, ref in bad_refs[:10]:
             print(f"  BAD REF {p}: {ref}")
         raise SystemExit(f"{len(bad_refs)} search-index refs failed the root-relative/existence check")
+
+    # audit: every url() inside inlined <style> blocks must resolve to a
+    # real file inside the bundle (relative to the page's directory depth)
+    bad_css = audit_css_urls(html_files, bundle)
+    if bad_css:
+        for p, url in bad_css[:10]:
+            print(f"  BAD CSS-URL {p}: {url}")
+        raise SystemExit(f"{len(bad_css)} CSS url() refs failed the bundle-existence check")
+
+    # the zip is written only after every audit passed, so exit 0 always
+    # means a verified archive exists in --public-dir
+    zip_path = public / zip_name
+    payload, zips_skipped = payload_files(bundle)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for f in payload:
+            arc = f.relative_to(bundle)
+            info = zipfile.ZipInfo(str(arc), date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, f.read_bytes())
 
     size_mb = zip_path.stat().st_size / 1e6
     print(
