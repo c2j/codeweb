@@ -1733,10 +1733,13 @@ fn cmd_lineage(
         let render = |dir: graph::lineage::LineageDirection| {
             let node = graph::lineage::lineage_column(graph, table_name, column, dir, depth);
             if node.steps.is_empty() {
+                let matched = graph::lineage::resolved_table_label(graph, table_name)
+                    .map(|label| format!(" (matched table '{label}')"))
+                    .unwrap_or_default();
                 eprintln!(
-                    "No column lineage for {}.{} — the column may be unknown, or its writers \
+                    "No column lineage for {}.{}{} — the column may be unknown, or its writers \
                      may not have been analyzed with column mappings.",
-                    table_name, column
+                    table_name, column, matched
                 );
             }
             match format.to_lowercase().as_str() {

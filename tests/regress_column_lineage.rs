@@ -655,6 +655,30 @@ END;
     );
 }
 
+/// #200: a schema-qualified `schema.table.column` target must match column mappings,
+/// which store the bare table name — it used to return an empty tree silently.
+#[test]
+fn schema_qualified_column_target_resolves_lineage() {
+    let dir = TempDir::new().unwrap();
+    let root = project_with_sql(
+        &dir,
+        r#"
+CREATE TABLE public.raw_t(id NUMBER, qty NUMBER);
+CREATE TABLE public.dst_t(id NUMBER, total NUMBER);
+CREATE PROCEDURE prc_qualified AS BEGIN
+  INSERT INTO public.dst_t(id, total)
+  SELECT id, qty * 2 FROM public.raw_t;
+END;
+"#,
+    );
+
+    let out = lineage(&root, "public.dst_t.total", "upstream", "tree");
+    assert!(
+        out.contains("raw_t.qty"),
+        "schema-qualified column lineage missing:\n{out}"
+    );
+}
+
 /// A MERGE statement's WHEN MATCHED UPDATE and WHEN NOT MATCHED INSERT clauses both
 /// produce column mappings.
 #[test]
