@@ -419,6 +419,10 @@ enum Commands {
         #[arg(long)]
         flow_only: bool,
 
+        /// Exit non-zero when the query resolves to no lineage steps
+        #[arg(long)]
+        strict: bool,
+
         /// Project directory (default: current directory)
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
@@ -1008,10 +1012,18 @@ fn run() -> Result<()> {
             format,
             view,
             flow_only,
+            strict,
             project,
-        }) => cmd_lineage(
-            &target, &direction, depth, &format, &view, flow_only, &project,
-        ),
+        }) => cmd_lineage(LineageParams {
+            target: &target,
+            direction: &direction,
+            depth,
+            format: &format,
+            view: &view,
+            flow_only,
+            strict,
+            project: &project,
+        }),
         Some(Commands::Columns {
             procedure,
             package,
@@ -1648,15 +1660,28 @@ fn cmd_trace(
     Ok(())
 }
 
-fn cmd_lineage(
-    target: &str,
-    direction: &str,
+struct LineageParams<'a> {
+    target: &'a str,
+    direction: &'a str,
     depth: usize,
-    format: &str,
-    view: &str,
+    format: &'a str,
+    view: &'a str,
     flow_only: bool,
-    project: &Path,
-) -> Result<()> {
+    strict: bool,
+    project: &'a Path,
+}
+
+fn cmd_lineage(p: LineageParams<'_>) -> Result<()> {
+    let LineageParams {
+        target,
+        direction,
+        depth,
+        format,
+        view,
+        flow_only,
+        strict,
+        project,
+    } = p;
     let mut proj = project::Project::find(project)?;
     let cfg = graph::lineage::LineageConfig {
         flow_min_overlap: proj.config().lineage.flow_min_overlap,
@@ -1690,7 +1715,9 @@ fn cmd_lineage(
             } else {
                 eprintln!("{}", message);
             }
-            return Ok(());
+            // Same convention as ambiguous/unresolvable node lookups: a target
+            // that cannot be parsed is a query error, not an empty result.
+            std::process::exit(2);
         }
     };
     let (table_name, column_name) = match &parsed_target {
@@ -1730,13 +1757,18 @@ fn cmd_lineage(
     };
 
     if let Some(column) = column_name {
-        let render = |dir: graph::lineage::LineageDirection| {
+        let mut found_any = false;
+        let mut render = |dir: graph::lineage::LineageDirection| {
             let node = graph::lineage::lineage_column(graph, table_name, column, dir, depth);
+            found_any |= !node.steps.is_empty();
             if node.steps.is_empty() {
+                let matched = graph::lineage::resolved_table_label(graph, table_name)
+                    .map(|label| format!(" (matched table '{label}')"))
+                    .unwrap_or_default();
                 eprintln!(
-                    "No column lineage for {}.{} — the column may be unknown, or its writers \
+                    "No column lineage for {}.{}{} — the column may be unknown, or its writers \
                      may not have been analyzed with column mappings.",
-                    table_name, column
+                    table_name, column, matched
                 );
             }
             match format.to_lowercase().as_str() {
@@ -1767,6 +1799,13 @@ fn cmd_lineage(
                     render(dir);
                 }
             }
+        }
+        if strict && !found_any {
+            eprintln!(
+                "error: no column lineage found for {}.{} (--strict)",
+                table_name, column
+            );
+            std::process::exit(1);
         }
         return Ok(());
     }
@@ -1850,6 +1889,15 @@ fn cmd_lineage(
                 ),
             }
         }
+    }
+
+    if strict
+        && roots
+            .iter()
+            .all(|(node, _)| node.steps.is_empty() && node.children.is_empty())
+    {
+        eprintln!("error: no lineage found for '{}' (--strict)", table_name);
+        std::process::exit(1);
     }
 
     // Format and output

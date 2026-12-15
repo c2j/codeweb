@@ -1556,6 +1556,52 @@ fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// Split a possibly schema-qualified table reference into `(schema, bare_name)`.
+/// `schema.table` → `(Some("schema"), "table")`; a bare `table` → `(None, "table")`.
+fn split_table_ref(name: &str) -> (Option<&str>, &str) {
+    match name.rsplit_once('.') {
+        Some((schema, table)) if !schema.is_empty() && !table.is_empty() => (Some(schema), table),
+        _ => (None, name),
+    }
+}
+
+/// Whether a stored table reference (`mapping.target_table` or a
+/// [`ColumnSource::Column`] table) names the resolved table/view node
+/// `(node_schema, node_name)`.
+///
+/// The extractor stores bare table names while queries may be schema-qualified
+/// (`schema.table.column`), so the bare name is compared case-insensitively and the
+/// schema acts only as a filter: a qualified reference must agree with the node's
+/// schema, a bare one matches any schema (issue #200).
+fn table_ref_matches(table_ref: &str, node_schema: Option<&str>, node_name: &str) -> bool {
+    let (ref_schema, ref_name) = split_table_ref(table_ref);
+    if !ref_name.eq_ignore_ascii_case(node_name) {
+        return false;
+    }
+    match (ref_schema, node_schema) {
+        (Some(rs), Some(ns)) => eq(rs, ns),
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+/// Canonical `schema.name` label of the table/view node `name` resolves to, for
+/// diagnostics. `None` when the name is missing or ambiguous.
+pub fn resolved_table_label(graph: &CodeGraph, name: &str) -> Option<String> {
+    match lookup_table_node(graph, name) {
+        TableLookup::Found(idx) => match &graph[idx] {
+            Node::Table { schema, name, .. } | Node::View { schema, name, .. } => Some(
+                schema
+                    .as_deref()
+                    .map(|s| format!("{s}.{name}"))
+                    .unwrap_or_else(|| name.clone()),
+            ),
+            _ => None,
+        },
+        TableLookup::Ambiguous | TableLookup::Missing => None,
+    }
+}
+
 /// Trace one column's data flow.
 ///
 /// Upstream answers "what feeds this column": for each routine writing the table, the
@@ -1595,6 +1641,15 @@ fn lineage_column_inner(
     let Some(table_idx) = find_table_node(graph, table) else {
         return node;
     };
+    // Canonical (schema, name) of the resolved node: stored mappings carry bare table
+    // names while the query may be schema-qualified, so all table comparisons below go
+    // through `table_ref_matches` instead of comparing against the raw `table` string.
+    let (node_schema, node_name) = match &graph[table_idx] {
+        Node::Table { schema, name, .. } | Node::View { schema, name, .. } => {
+            (schema.as_deref(), name.as_str())
+        }
+        _ => return node,
+    };
 
     // Routines on the relevant side of this table: writers for upstream, readers for
     // downstream.
@@ -1618,7 +1673,7 @@ fn lineage_column_inner(
                     let targets_this_column = mapping
                         .target_table
                         .as_deref()
-                        .is_some_and(|t| eq(t, table))
+                        .is_some_and(|t| table_ref_matches(t, node_schema, node_name))
                         && eq(&mapping.target_column, column);
                     if !targets_this_column {
                         continue;
@@ -1653,7 +1708,7 @@ fn lineage_column_inner(
                         ColumnSource::Column {
                             table: Some(t),
                             column: c,
-                        } => eq(t, table) && eq(c, column),
+                        } => table_ref_matches(t, node_schema, node_name) && eq(c, column),
                         _ => false,
                     });
                     if !consumes_this_column {
@@ -1700,7 +1755,7 @@ fn lineage_column_inner(
                         let targets_this = mapping
                             .target_table
                             .as_deref()
-                            .is_some_and(|t| eq(t, table))
+                            .is_some_and(|t| table_ref_matches(t, node_schema, node_name))
                             && eq(&mapping.target_column, column);
                         if !targets_this {
                             continue;
@@ -1745,7 +1800,7 @@ fn lineage_column_inner(
                             ColumnSource::Column {
                                 table: Some(t),
                                 column: c,
-                            } => eq(t, table) && eq(c, column),
+                            } => table_ref_matches(t, node_schema, node_name) && eq(c, column),
                             _ => false,
                         });
                         if !consumes_this {
@@ -2181,6 +2236,182 @@ mod tests {
 
     fn cfg() -> LineageConfig {
         LineageConfig::default()
+    }
+
+    fn schema_table_node(schema: &str, name: &str) -> Node {
+        Node::Table {
+            schema: Some(schema.to_string()),
+            name: name.to_string(),
+            explicit: true,
+            system: false,
+            location: None,
+            columns: Box::new(Vec::new()),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        }
+    }
+
+    fn target_mapping(
+        target_table: &str,
+        target_column: &str,
+        source_table: &str,
+        source_column: &str,
+    ) -> ColumnMapping {
+        ColumnMapping {
+            target_table: Some(target_table.to_string()),
+            target_column: target_column.to_string(),
+            position: None,
+            sources: vec![ColumnSource::Column {
+                table: Some(source_table.to_string()),
+                column: source_column.to_string(),
+            }],
+            kind: MappingKind::Direct,
+            expression: None,
+        }
+    }
+
+    fn column_analysis(mappings: Vec<ColumnMapping>) -> Box<ColumnAnalysis> {
+        Box::new(ColumnAnalysis {
+            alias_map: BTreeMap::new(),
+            column_refs: Vec::new(),
+            join_conditions: Vec::new(),
+            cross_table_equalities: Vec::new(),
+            hard_filters: Vec::new(),
+            enum_mappings: Vec::new(),
+            select_into: Vec::new(),
+            insert_columns: Vec::new(),
+            update_columns: Vec::new(),
+            column_mappings: mappings,
+            read_tables: None,
+        })
+    }
+
+    /// #200: the extractor stores `target_table` as the bare table name, so a
+    /// schema-qualified `schema.table.column` query must still match — it used to
+    /// compare "schema.table" against "table" and silently return zero steps.
+    #[test]
+    fn column_lineage_qualified_target_matches_bare_mapping_table() {
+        let mut graph = CodeGraph::new();
+        graph.add_node(schema_table_node("public", "src_t"));
+        let out = graph.add_node(schema_table_node("public", "orders"));
+        let prc = graph.add_node(proc_node("prc_load"));
+        write_edge(
+            &mut graph,
+            prc,
+            out,
+            vec![target_mapping("orders", "amt", "src_t", "amt")],
+            &[WriteKind::InsertSelect],
+        );
+
+        let node = lineage_column(
+            &graph,
+            "public.orders",
+            "amt",
+            LineageDirection::Upstream,
+            5,
+        );
+        assert_eq!(
+            node.steps.len(),
+            1,
+            "schema-qualified target must match the bare target_table mapping"
+        );
+    }
+
+    /// #200 guard: the bare `table.column` form keeps working against the same graph.
+    #[test]
+    fn column_lineage_bare_target_still_matches() {
+        let mut graph = CodeGraph::new();
+        graph.add_node(schema_table_node("public", "src_t"));
+        let out = graph.add_node(schema_table_node("public", "orders"));
+        let prc = graph.add_node(proc_node("prc_load"));
+        write_edge(
+            &mut graph,
+            prc,
+            out,
+            vec![target_mapping("orders", "amt", "src_t", "amt")],
+            &[WriteKind::InsertSelect],
+        );
+
+        let node = lineage_column(&graph, "orders", "amt", LineageDirection::Upstream, 5);
+        assert_eq!(node.steps.len(), 1);
+    }
+
+    /// #200: a qualified reference naming a different schema must not match.
+    #[test]
+    fn column_lineage_wrong_schema_does_not_match() {
+        let mut graph = CodeGraph::new();
+        graph.add_node(schema_table_node("public", "src_t"));
+        let out = graph.add_node(schema_table_node("public", "orders"));
+        let prc = graph.add_node(proc_node("prc_load"));
+        write_edge(
+            &mut graph,
+            prc,
+            out,
+            vec![target_mapping("other.orders", "amt", "src_t", "amt")],
+            &[WriteKind::InsertSelect],
+        );
+
+        let node = lineage_column(
+            &graph,
+            "public.orders",
+            "amt",
+            LineageDirection::Upstream,
+            5,
+        );
+        assert!(
+            node.steps.is_empty(),
+            "a mapping qualified to another schema must not match"
+        );
+    }
+
+    /// #200 view path: a `schema.view.column` query resolves through the view's
+    /// DependsOn mappings, whose `target_table` is likewise the bare view name.
+    #[test]
+    fn column_lineage_qualified_view_target_matches() {
+        let mut graph = CodeGraph::new();
+        let base = graph.add_node(schema_table_node("public", "base_t"));
+        let view = graph.add_node(Node::View {
+            schema: Some("public".to_string()),
+            name: "v_q".to_string(),
+            explicit: true,
+            system: false,
+            location: None,
+            columns: Box::new(Vec::new()),
+            ddl_source: None,
+        });
+        graph.add_edge(
+            view,
+            base,
+            Edge::DependsOn {
+                location: loc(),
+                column_analysis: Some(column_analysis(vec![target_mapping(
+                    "v_q", "x", "base_t", "a",
+                )])),
+            },
+        );
+
+        let node = lineage_column(&graph, "public.v_q", "x", LineageDirection::Upstream, 5);
+        assert_eq!(
+            node.steps.len(),
+            1,
+            "schema-qualified view target must match the bare target_table mapping"
+        );
+    }
+
+    /// #200: bare names compare case-insensitively; a qualified reference must agree
+    /// with the node's schema, while a bare one matches any schema.
+    #[test]
+    fn table_ref_matches_compares_bare_name_and_filters_schema() {
+        assert!(table_ref_matches("orders", Some("public"), "orders"));
+        assert!(table_ref_matches("ORDERS", Some("public"), "orders"));
+        assert!(table_ref_matches("public.orders", Some("public"), "orders"));
+        assert!(!table_ref_matches("other.orders", Some("public"), "orders"));
+        assert!(!table_ref_matches("orders", Some("public"), "order_items"));
+        assert!(!table_ref_matches("public.orders", None, "orders"));
     }
 
     /// Wide target: 12 columns; a source feeding 10 is flow (≥ max(8, ceil(12×0.15))),
