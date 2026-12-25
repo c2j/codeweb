@@ -1,4 +1,7 @@
 pub mod config;
+pub mod runtime;
+
+pub use runtime::{configured_worker_stack_size_bytes, ensure_rayon_pool_initialized};
 
 use crate::error::{CodeWebError, Result};
 use crate::graph::builder::{GraphBuildContext, GraphBuilder};
@@ -138,6 +141,8 @@ impl Project {
 
     pub fn analyze(&mut self) -> Result<AnalyzeReport> {
         let start = std::time::Instant::now();
+        ensure_rayon_pool_initialized();
+        let rss_warn_threshold = runtime::configured_rss_warn_threshold_bytes();
 
         let codeweb_dir = self.root.join(".codeweb");
         crate::parse_log::init(&codeweb_dir);
@@ -161,6 +166,7 @@ impl Project {
         };
 
         // Phase 1: Scan files
+        let scan_start = std::time::Instant::now();
         let pb = indicatif::ProgressBar::new_spinner();
         pb.set_style(
             indicatif::ProgressStyle::default_spinner()
@@ -176,11 +182,11 @@ impl Project {
         let existing_manifest: HashMap<PathBuf, FileRecord> = self.load_manifest_only();
 
         let changes = compute_changes(&current_files, &existing_manifest);
+        runtime::log_stage_metrics("scan", scan_start.elapsed().as_millis(), rss_warn_threshold);
 
         let is_up_to_date = changes.is_empty() && self.store_is_current();
-        let is_full_build = existing_manifest.is_empty();
 
-        if is_up_to_date && !is_full_build {
+        if is_up_to_date && !existing_manifest.is_empty() {
             return Ok(AnalyzeReport {
                 files_scanned,
                 files_unchanged: changes.unchanged.len(),
@@ -230,15 +236,124 @@ impl Project {
         #[cfg(feature = "jsp")]
         all_jsp_paths.sort();
 
+        let mut incremental_fallback = should_use_incremental_build(
+            &existing_manifest,
+            self.store_is_current(),
+            &changes,
+            &current_files,
+        );
+        let existing_store = if incremental_fallback.is_none() {
+            match self.take_or_load_store() {
+                Some(store) => Some(store),
+                None => {
+                    incremental_fallback = Some("failed to load existing store");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        struct IncrementalCarry {
+            manifest: HashMap<PathBuf, FileRecord>,
+            preserved_indexes: crate::graph::store::PreservedSqlIndexes,
+            stashed_edges: Vec<crate::graph::store::StashedBoundaryEdge>,
+            reindexed_files: std::collections::HashSet<PathBuf>,
+        }
+
+        let is_full_build = existing_store.is_none();
+        let (mut ctx, incremental_carry): (GraphBuildContext, Option<IncrementalCarry>) =
+            if let Some(prev_store) = existing_store {
+                use crate::parser::fingerprint::canonical_key;
+                use std::collections::HashSet;
+
+                let mut evict_paths: HashSet<PathBuf> = HashSet::new();
+                for p in changes.modified.iter().chain(changes.deleted.iter()) {
+                    evict_paths.insert(p.clone());
+                }
+                let snapshot = prev_store.prepare_incremental_update(&evict_paths);
+
+                let deleted_canon: HashSet<PathBuf> =
+                    changes.deleted.iter().map(|p| canonical_key(p)).collect();
+                let mut reparse_exact: HashSet<PathBuf> = HashSet::new();
+                let mut reparse_canon: HashSet<PathBuf> = HashSet::new();
+                for p in snapshot
+                    .expanded_evict_paths
+                    .iter()
+                    .chain(changes.added.iter())
+                {
+                    let ck = canonical_key(p);
+                    if !deleted_canon.contains(&ck) {
+                        reparse_exact.insert(p.clone());
+                        reparse_canon.insert(ck);
+                    }
+                }
+                let should_reparse = |p: &PathBuf| {
+                    reparse_exact.contains(p) || reparse_canon.contains(&canonical_key(p))
+                };
+
+                all_sql_paths.retain(should_reparse);
+                all_java_paths.retain(should_reparse);
+                all_xml_paths.retain(should_reparse);
+                #[cfg(feature = "jsp")]
+                all_jsp_paths.retain(should_reparse);
+
+                let mut reindexed_files: HashSet<PathBuf> = HashSet::new();
+                reindexed_files.extend(all_sql_paths.iter().cloned());
+                reindexed_files.extend(all_java_paths.iter().cloned());
+                reindexed_files.extend(all_xml_paths.iter().cloned());
+                #[cfg(feature = "jsp")]
+                reindexed_files.extend(all_jsp_paths.iter().cloned());
+
+                let ctx = GraphBuildContext::from_existing(
+                    snapshot.graph,
+                    snapshot.procedure_predicates,
+                    snapshot.routine_parameters,
+                );
+                let carry = IncrementalCarry {
+                    manifest: snapshot.manifest,
+                    preserved_indexes: snapshot.preserved_indexes,
+                    stashed_edges: snapshot.stashed_edges,
+                    reindexed_files,
+                };
+                (ctx, Some(carry))
+            } else {
+                (GraphBuildContext::new(), None)
+            };
+
         #[cfg(feature = "jsp")]
         let total =
             all_sql_paths.len() + all_java_paths.len() + all_xml_paths.len() + all_jsp_paths.len();
         #[cfg(not(feature = "jsp"))]
         let total = all_sql_paths.len() + all_java_paths.len() + all_xml_paths.len();
 
+        if is_full_build {
+            crate::parse_log::info(
+                "analyze",
+                &format!(
+                    "full build (reason: {}): parsing {} file(s)",
+                    incremental_fallback.unwrap_or("full rebuild"),
+                    total
+                ),
+            );
+        } else {
+            crate::parse_log::info(
+                "analyze",
+                &format!(
+                    "incremental update: {} dirty ({} modified, {} added, {} deleted), reparsing {} file(s)",
+                    changes.total_changes(),
+                    changes.modified.len(),
+                    changes.added.len(),
+                    changes.deleted.len(),
+                    total
+                ),
+            );
+        }
+
         // Phase 3-4: Chunked parsing + streaming graph building
         // SQL files are parsed in chunks to bound peak memory. Each chunk's
         // parsed AST is dropped before the next chunk begins.
+        let parse_build_start = std::time::Instant::now();
         let pb = indicatif::ProgressBar::new(total as u64);
         pb.set_style(
             indicatif::ProgressStyle::with_template(
@@ -258,7 +373,6 @@ impl Project {
         let total_sql = all_sql_paths.len();
         let sql_chunks = total_sql.div_ceil(sql_chunk_size);
 
-        let mut ctx = GraphBuildContext::new();
         let mut all_hashes: Vec<(PathBuf, String, parser::fingerprint::FileType)> = Vec::new();
 
         pb.set_message(format!("Parsing SQL (1/{})...", sql_chunks));
@@ -304,6 +418,14 @@ impl Project {
         let mut java_files_count = 0usize;
         #[cfg(feature = "java")]
         let mut simple_to_fqn: HashMap<String, String> = HashMap::new();
+        #[cfg(feature = "java")]
+        if !is_full_build {
+            for idx in ctx.graph.node_indices() {
+                if let crate::graph::Node::JavaClass { name, fqn, .. } = &ctx.graph[idx] {
+                    simple_to_fqn.insert(name.clone(), fqn.clone());
+                }
+            }
+        }
         #[cfg(not(feature = "java"))]
         let java_files_count = 0usize;
         #[cfg(not(feature = "java"))]
@@ -480,14 +602,48 @@ impl Project {
             ibatis_files_count,
         ));
 
+        runtime::log_stage_metrics(
+            "parse_build",
+            parse_build_start.elapsed().as_millis(),
+            rss_warn_threshold,
+        );
+
+        let finalize_start = std::time::Instant::now();
+        let mut incremental_carry = incremental_carry;
+        if let Some(carry) = incremental_carry.as_mut() {
+            GraphBuilder::restore_stashed_boundary_edges(
+                &mut ctx,
+                std::mem::take(&mut carry.stashed_edges),
+            );
+        }
+
         GraphBuilder::finalize_graph(&mut ctx);
+        runtime::log_stage_metrics(
+            "finalize",
+            finalize_start.elapsed().as_millis(),
+            rss_warn_threshold,
+        );
 
         // Phase 6: Build store
+        let save_start = std::time::Instant::now();
         let procedure_predicates = std::mem::take(&mut ctx.procedure_predicates);
         let routine_parameters = std::mem::take(&mut ctx.routine_parameters);
-        let mut new_store = GraphStore::from_graph(&self.config.project.name, ctx.graph);
-        new_store.set_procedure_predicates(procedure_predicates);
-        new_store.set_routine_parameters(routine_parameters);
+        let mut new_store = if let Some(carry) = incremental_carry {
+            GraphStore::from_incremental_graph(
+                &self.config.project.name,
+                ctx.graph,
+                carry.preserved_indexes,
+                &carry.reindexed_files,
+                procedure_predicates,
+                routine_parameters,
+                carry.manifest,
+            )
+        } else {
+            let mut store = GraphStore::from_graph(&self.config.project.name, ctx.graph);
+            store.set_procedure_predicates(procedure_predicates);
+            store.set_routine_parameters(routine_parameters);
+            store
+        };
         new_store.enrich_fingerprint_index_with_variants(&variant_map);
 
         // Build manifest from collected hashes (no re-reading files)
@@ -504,6 +660,7 @@ impl Project {
         let edges = new_store.graph().edge_count();
 
         self.save_store(&new_store)?;
+        runtime::log_stage_metrics("save", save_start.elapsed().as_millis(), rss_warn_threshold);
         self.store = Some(new_store);
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -641,6 +798,102 @@ impl Project {
         }
         self.store.as_ref()
     }
+
+    fn take_or_load_store(&mut self) -> Option<GraphStore> {
+        if let Some(store) = self.store.take() {
+            return Some(store);
+        }
+        let store_path = self.store_path();
+        if !store_path.exists() {
+            return None;
+        }
+        match self.config.store.format {
+            config::StoreFormat::Bincode => GraphStore::load_bincode(&store_path).ok(),
+            config::StoreFormat::Json => GraphStore::load_json(&store_path).ok(),
+        }
+    }
+}
+
+const INCREMENTAL_MAX_DIRTY_FILES: usize = 200;
+
+/// Returns `None` when incremental analysis is safe and profitable, or
+/// `Some(reason)` explaining why `Project::analyze` must run a full rebuild.
+fn should_use_incremental_build(
+    existing_manifest: &HashMap<PathBuf, FileRecord>,
+    store_is_current: bool,
+    changes: &FileChangeSet,
+    current_files: &[(PathBuf, FileType)],
+) -> Option<&'static str> {
+    if existing_manifest.is_empty() {
+        return Some("empty manifest");
+    }
+    if !store_is_current {
+        return Some("store missing or stale version");
+    }
+    let dirty_count = changes.total_changes();
+    if dirty_count == 0 {
+        return Some("no file changes");
+    }
+    if dirty_count > INCREMENTAL_MAX_DIRTY_FILES {
+        return Some("dirty file count exceeds incremental threshold");
+    }
+    if dirty_count > 2 && dirty_count * 4 > current_files.len() {
+        return Some("dirty file ratio exceeds incremental threshold");
+    }
+
+    let mut type_by_path: HashMap<&Path, FileType> = HashMap::with_capacity(current_files.len());
+    let mut repo_has_java = false;
+    let mut repo_has_xml = false;
+    #[cfg(feature = "jsp")]
+    let mut repo_has_jsp = false;
+    #[cfg(not(feature = "jsp"))]
+    let repo_has_jsp = false;
+    for (path, ft) in current_files {
+        type_by_path.insert(path.as_path(), *ft);
+        match ft {
+            FileType::Java => repo_has_java = true,
+            FileType::Xml => repo_has_xml = true,
+            #[cfg(feature = "jsp")]
+            FileType::Jsp => repo_has_jsp = true,
+            FileType::Sql => {}
+        }
+    }
+    for rec in existing_manifest.values() {
+        match rec.file_type {
+            FileType::Java => repo_has_java = true,
+            FileType::Xml => repo_has_xml = true,
+            #[cfg(feature = "jsp")]
+            FileType::Jsp => repo_has_jsp = true,
+            FileType::Sql => {}
+        }
+    }
+
+    let mut dirty_has_java = false;
+    let mut dirty_has_xml = false;
+    for path in changes
+        .modified
+        .iter()
+        .chain(changes.added.iter())
+        .chain(changes.deleted.iter())
+    {
+        let ft = type_by_path
+            .get(path.as_path())
+            .copied()
+            .or_else(|| existing_manifest.get(path).map(|r| r.file_type));
+        match ft {
+            Some(FileType::Java) => dirty_has_java = true,
+            Some(FileType::Xml) => dirty_has_xml = true,
+            _ => {}
+        }
+    }
+
+    if dirty_has_xml && repo_has_java {
+        return Some("XML changed in mixed Java+XML project");
+    }
+    if dirty_has_java && (repo_has_xml || repo_has_jsp) {
+        return Some("Java changed in mixed Java/XML/JSP project");
+    }
+    None
 }
 
 fn scan_with_fingerprints(paths: &[PathBuf], exclude: &[String]) -> Vec<(PathBuf, FileType)> {
@@ -960,6 +1213,450 @@ OrderDao.loadById(42);
         assert!(
             fp_hits >= 2,
             "dynamic XML mapper must index at least 2 distinct SQL variant fingerprints, got {fp_hits}"
+        );
+    }
+
+    fn canonical_graph_signature(
+        store: &GraphStore,
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<(String, String, String)>,
+    ) {
+        use crate::graph::key::NodeKey;
+        let graph = store.graph();
+        let nodes = graph
+            .node_indices()
+            .map(|idx| NodeKey::from_node(&graph[idx]).to_string())
+            .collect();
+        let edges = graph
+            .edge_indices()
+            .map(|eidx| {
+                let (src, dst) = graph.edge_endpoints(eidx).unwrap();
+                let edge_tag = match &graph[eidx] {
+                    crate::graph::Edge::DirectCall { .. } => "DirectCall",
+                    crate::graph::Edge::DynamicCall { .. } => "DynamicCall",
+                    crate::graph::Edge::CallsProcedure { .. } => "CallsProcedure",
+                    crate::graph::Edge::InvokesMapper { .. } => "InvokesMapper",
+                    crate::graph::Edge::CallsJava { .. } => "CallsJava",
+                    crate::graph::Edge::UsesBuiltinFunction { .. } => "UsesBuiltinFunction",
+                    crate::graph::Edge::ContainsMethod => "ContainsMethod",
+                    crate::graph::Edge::ContainsSql => "ContainsSql",
+                    crate::graph::Edge::Extends { .. } => "Extends",
+                    crate::graph::Edge::Implements { .. } => "Implements",
+                    crate::graph::Edge::TableAccess { .. } => "TableAccess",
+                    crate::graph::Edge::DependsOn { .. } => "DependsOn",
+                    crate::graph::Edge::ContainsRoutine => "ContainsRoutine",
+                    crate::graph::Edge::TriggersRoutine { .. } => "TriggersRoutine",
+                    crate::graph::Edge::ReferencesType { .. } => "ReferencesType",
+                    crate::graph::Edge::UsesSequence { .. } => "UsesSequence",
+                    crate::graph::Edge::IndexesTable { .. } => "IndexesTable",
+                    crate::graph::Edge::AliasesObject { .. } => "AliasesObject",
+                    crate::graph::Edge::CustomEdge { .. } => "CustomEdge",
+                    crate::graph::Edge::AnchorsOn { .. } => "AnchorsOn",
+                };
+                (
+                    NodeKey::from_node(&graph[src]).to_string(),
+                    edge_tag.to_string(),
+                    NodeKey::from_node(&graph[dst]).to_string(),
+                )
+            })
+            .collect();
+        (nodes, edges)
+    }
+
+    #[test]
+    fn should_decide_incremental_eligibility_and_safe_fallbacks() {
+        let mut manifest = HashMap::new();
+        manifest.insert(
+            PathBuf::from("/repo/a.sql"),
+            FileRecord {
+                path: PathBuf::from("/repo/a.sql"),
+                content_hash: "h".to_string(),
+                mtime_ns: 1,
+                size: 10,
+                file_type: FileType::Sql,
+                parse_ok: true,
+                node_count: 1,
+            },
+        );
+        let one_sql = FileChangeSet {
+            unchanged: vec![PathBuf::from("/repo/b.sql"), PathBuf::from("/repo/c.sql")],
+            modified: vec![PathBuf::from("/repo/a.sql")],
+            added: vec![],
+            deleted: vec![],
+        };
+        let files = vec![
+            (PathBuf::from("/repo/a.sql"), FileType::Sql),
+            (PathBuf::from("/repo/b.sql"), FileType::Sql),
+            (PathBuf::from("/repo/c.sql"), FileType::Sql),
+        ];
+
+        assert_eq!(
+            should_use_incremental_build(&manifest, true, &one_sql, &files),
+            None,
+            "single SQL edit on current store must take incremental path"
+        );
+        assert!(
+            should_use_incremental_build(&HashMap::new(), true, &one_sql, &files).is_some(),
+            "empty manifest must require full build"
+        );
+        assert!(
+            should_use_incremental_build(&manifest, false, &one_sql, &files).is_some(),
+            "stale store must require full build"
+        );
+
+        // >25% dirty ratio with >2 dirty files must fall back to full build.
+        let high_dirty = FileChangeSet {
+            unchanged: vec![PathBuf::from("/repo/d.sql")],
+            modified: vec![
+                PathBuf::from("/repo/a.sql"),
+                PathBuf::from("/repo/b.sql"),
+                PathBuf::from("/repo/c.sql"),
+            ],
+            added: vec![],
+            deleted: vec![],
+        };
+        assert!(
+            should_use_incremental_build(&manifest, true, &high_dirty, &files).is_some(),
+            "high dirty ratio with >2 dirty files must fall back to full build"
+        );
+
+        // Cross-language bridge hazard: Java edit in a Java+XML repo must fall back.
+        let mixed_files = vec![
+            (PathBuf::from("/repo/Dao.java"), FileType::Java),
+            (PathBuf::from("/repo/Mapper.xml"), FileType::Xml),
+            (PathBuf::from("/repo/a.sql"), FileType::Sql),
+        ];
+        let java_change = FileChangeSet {
+            unchanged: vec![
+                PathBuf::from("/repo/Mapper.xml"),
+                PathBuf::from("/repo/a.sql"),
+            ],
+            modified: vec![PathBuf::from("/repo/Dao.java")],
+            added: vec![],
+            deleted: vec![],
+        };
+        assert!(
+            should_use_incremental_build(&manifest, true, &java_change, &mixed_files).is_some(),
+            "Java change in mixed Java+XML repo must fall back to full build"
+        );
+        // SQL-only edit in the same mixed repo remains incrementally eligible.
+        assert_eq!(
+            should_use_incremental_build(&manifest, true, &one_sql, &mixed_files),
+            None,
+            "SQL-only edit in mixed repo must stay incremental"
+        );
+    }
+
+    #[test]
+    fn should_incrementally_analyze_single_sql_edit_and_match_full_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("sql");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(
+            src.join("a.sql"),
+            "CREATE OR REPLACE PROCEDURE s.proc_a() AS $$\nBEGIN\n    PERFORM * FROM s.t_old;\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("b.sql"),
+            "CREATE OR REPLACE PROCEDURE s.proc_b() AS $$\nBEGIN\n    CALL s.proc_a();\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("c.sql"),
+            "CREATE OR REPLACE PROCEDURE s.proc_c() AS $$\nBEGIN\n    CALL s.proc_b();\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+
+        let mut proj = Project::init_at(tmp.path(), &[PathBuf::from("sql")], "inc-edit").unwrap();
+        let first = proj.analyze().unwrap();
+        assert!(first.is_full_build);
+
+        // Edit only a.sql: switch table access from t_old to t_new + add FOR UPDATE lock.
+        fs::write(
+            src.join("a.sql"),
+            "CREATE OR REPLACE PROCEDURE s.proc_a() AS $$\nBEGIN\n    SELECT * FROM s.t_new WHERE id = 1 FOR UPDATE;\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+
+        // Reload from disk (store = None) to exercise the real CLI/embedder reopen path.
+        let mut reopened = Project::find(tmp.path()).unwrap();
+        let second = reopened.analyze().unwrap();
+        assert!(!second.is_up_to_date);
+        assert!(
+            !second.is_full_build,
+            "single SQL edit must run true incremental analyze (is_full_build = false)"
+        );
+        assert_eq!(second.files_changed, 1);
+        assert_eq!(second.files_unchanged, 2);
+
+        let inc_store = reopened.load_store().unwrap();
+        assert!(
+            !inc_store.lock_clause_index().is_empty(),
+            "reparsed proc_a must update lock_clause_index with FOR UPDATE"
+        );
+
+        // Compare incremental graph against a brand-new full build on the exact same final files.
+        let fresh_tmp = tempfile::tempdir().unwrap();
+        let mut fresh_proj =
+            Project::init_at(fresh_tmp.path(), std::slice::from_ref(&src), "inc-edit").unwrap();
+        let fresh_report = fresh_proj.analyze().unwrap();
+        assert!(fresh_report.is_full_build);
+        let fresh_store = fresh_proj.load_store().unwrap();
+
+        assert_eq!(
+            canonical_graph_signature(inc_store),
+            canonical_graph_signature(fresh_store),
+            "incremental single-file edit graph must match fresh full build"
+        );
+
+        // A third analyze with no changes must report up-to-date.
+        let third = reopened.analyze().unwrap();
+        assert!(third.is_up_to_date);
+    }
+
+    #[test]
+    fn should_incrementally_resolve_unresolved_call_when_sql_file_added() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("sql");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(
+            src.join("caller.sql"),
+            "CREATE OR REPLACE PROCEDURE s.p_caller() AS $$\nBEGIN\n    CALL s.p_added();\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+        fs::write(src.join("keep.sql"), "CREATE TABLE s.t_keep (id INT);\n").unwrap();
+
+        let mut proj = Project::init_at(tmp.path(), &[PathBuf::from("sql")], "inc-add").unwrap();
+        proj.analyze().unwrap();
+        {
+            let store = proj.load_store().unwrap();
+            let has_unresolved = store
+                .graph()
+                .node_indices()
+                .any(|idx| matches!(store.graph()[idx], crate::graph::Node::Unresolved { .. }));
+            assert!(has_unresolved, "initial build must contain Unresolved call");
+        }
+
+        fs::write(
+            src.join("added.sql"),
+            "CREATE OR REPLACE PROCEDURE s.p_added() AS $$\nBEGIN\n    SELECT * FROM s.t_keep;\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+
+        let second = proj.analyze().unwrap();
+        assert!(!second.is_full_build);
+        assert_eq!(second.files_added, 1);
+
+        let store = proj.load_store().unwrap();
+        let has_unresolved = store
+            .graph()
+            .node_indices()
+            .any(|idx| matches!(store.graph()[idx], crate::graph::Node::Unresolved { .. }));
+        assert!(
+            !has_unresolved,
+            "adding callee file incrementally must resolve previously Unresolved call"
+        );
+
+        let fresh_tmp = tempfile::tempdir().unwrap();
+        let mut fresh_proj =
+            Project::init_at(fresh_tmp.path(), std::slice::from_ref(&src), "inc-add").unwrap();
+        fresh_proj.analyze().unwrap();
+        assert_eq!(
+            canonical_graph_signature(store),
+            canonical_graph_signature(fresh_proj.load_store().unwrap())
+        );
+    }
+
+    #[test]
+    fn should_incrementally_handle_deleted_sql_file_by_demoting_table_and_unresolving_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("sql");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(
+            src.join("ddl.sql"),
+            "CREATE TABLE s.t_orders (id INT);\nCREATE OR REPLACE PROCEDURE s.p_target() AS $$\nBEGIN\n    SELECT 1;\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("caller.sql"),
+            "CREATE OR REPLACE PROCEDURE s.p_caller() AS $$\nBEGIN\n    CALL s.p_target();\n    SELECT * FROM s.t_orders;\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+        fs::write(src.join("keep.sql"), "CREATE TABLE s.t_keep (id INT);\n").unwrap();
+
+        let mut proj = Project::init_at(tmp.path(), &[PathBuf::from("sql")], "inc-del").unwrap();
+        proj.analyze().unwrap();
+
+        fs::remove_file(src.join("ddl.sql")).unwrap();
+
+        let second = proj.analyze().unwrap();
+        assert!(!second.is_full_build);
+        assert_eq!(second.files_deleted, 1);
+
+        let store = proj.load_store().unwrap();
+        let orders_node = store
+            .graph()
+            .node_indices()
+            .find_map(|idx| match &store.graph()[idx] {
+                crate::graph::Node::Table {
+                    name,
+                    explicit,
+                    location,
+                    ..
+                } if name == "t_orders" => Some((*explicit, location.is_some())),
+                _ => None,
+            });
+        assert_eq!(
+            orders_node,
+            Some((false, false)),
+            "deleted explicit table still referenced by surviving proc must be demoted to implicit"
+        );
+
+        let fresh_tmp = tempfile::tempdir().unwrap();
+        let mut fresh_proj =
+            Project::init_at(fresh_tmp.path(), std::slice::from_ref(&src), "inc-del").unwrap();
+        fresh_proj.analyze().unwrap();
+        assert_eq!(
+            canonical_graph_signature(store),
+            canonical_graph_signature(fresh_proj.load_store().unwrap())
+        );
+    }
+
+    #[test]
+    fn should_incrementally_reparse_package_spec_and_body_peers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("sql");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(
+            src.join("pkg_spec.sql"),
+            "CREATE OR REPLACE PACKAGE s.billing_pkg IS\n    PROCEDURE run_bill();\nEND billing_pkg;\n/\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("pkg_body.sql"),
+            "CREATE OR REPLACE PACKAGE BODY s.billing_pkg IS\n    PROCEDURE run_bill() IS\n    BEGIN\n        SELECT * FROM s.t_v1;\n    END;\nEND billing_pkg;\n/\n",
+        )
+        .unwrap();
+        fs::write(src.join("other.sql"), "CREATE TABLE s.t_other (id INT);\n").unwrap();
+
+        let mut proj = Project::init_at(tmp.path(), &[PathBuf::from("sql")], "inc-pkg").unwrap();
+        proj.analyze().unwrap();
+
+        // Edit only pkg_body.sql; peer expansion must reparse pkg_spec.sql + pkg_body.sql together.
+        fs::write(
+            src.join("pkg_body.sql"),
+            "CREATE OR REPLACE PACKAGE BODY s.billing_pkg IS\n    PROCEDURE run_bill() IS\n    BEGIN\n        SELECT * FROM s.t_v2;\n    END;\nEND billing_pkg;\n/\n",
+        )
+        .unwrap();
+
+        let second = proj.analyze().unwrap();
+        assert!(!second.is_full_build);
+
+        let store = proj.load_store().unwrap();
+        let fresh_tmp = tempfile::tempdir().unwrap();
+        let mut fresh_proj =
+            Project::init_at(fresh_tmp.path(), std::slice::from_ref(&src), "inc-pkg").unwrap();
+        fresh_proj.analyze().unwrap();
+
+        assert_eq!(
+            canonical_graph_signature(store),
+            canonical_graph_signature(fresh_proj.load_store().unwrap()),
+            "split package incremental update must match fresh full build"
+        );
+    }
+
+    #[cfg(feature = "jsp")]
+    #[test]
+    fn should_preserve_xml_dynamic_variants_and_jsp_bridge_during_sql_only_incremental_analyze() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(
+            src.join("OrderDao.java"),
+            "package com.demo;\npublic class OrderDao {\n    public static void loadById(int id) {}\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("OrderMapper.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.demo.OrderMapper">
+  <select id="searchOrders">
+    SELECT id, amount FROM orders WHERE tenant_id = #{tenantId}
+    <if test="status != null">
+      AND status = #{status}
+    </if>
+  </select>
+</mapper>
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("orders.jsp"),
+            "<%@ page import=\"com.demo.OrderDao\" %>\n<%\nOrderDao dao = new OrderDao();\nOrderDao.loadById(42);\n%>\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("proc.sql"),
+            "CREATE OR REPLACE PROCEDURE s.p_sync() AS $$\nBEGIN\n    SELECT * FROM orders;\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+
+        let mut proj = Project::init_at(tmp.path(), &[PathBuf::from("src")], "inc-mixed").unwrap();
+        proj.analyze().unwrap();
+
+        // Modify only the SQL file; XML dynamic variants + JSP->Java bridge must survive intact.
+        fs::write(
+            src.join("proc.sql"),
+            "CREATE OR REPLACE PROCEDURE s.p_sync() AS $$\nBEGIN\n    SELECT * FROM orders WHERE id = 1;\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+
+        let second = proj.analyze().unwrap();
+        assert!(!second.is_full_build);
+
+        let store = proj.load_store().unwrap();
+        let mapper_idx = store
+            .graph()
+            .node_indices()
+            .find(|&idx| {
+                matches!(
+                    &store.graph()[idx],
+                    crate::graph::Node::MappedStatement {
+                        namespace,
+                        statement_id,
+                        ..
+                    } if namespace == "com.demo.OrderMapper" && statement_id == "searchOrders"
+                )
+            })
+            .expect("OrderMapper.searchOrders must survive SQL-only incremental analyze");
+
+        let fp_hits = store
+            .sql_fingerprint_index()
+            .values()
+            .filter(|entries| entries.iter().any(|(idx, _)| *idx == mapper_idx))
+            .count();
+        assert!(
+            fp_hits >= 2,
+            "unchanged dynamic XML mapper must keep >= 2 variant fingerprints, got {fp_hits}"
+        );
+
+        let has_jsp_java_edge = store.graph().edge_indices().any(|e| {
+            matches!(store.graph()[e], crate::graph::Edge::CallsJava { .. })
+                && matches!(
+                    store.graph()[store.graph().edge_endpoints(e).unwrap().0],
+                    crate::graph::Node::JspPage { .. }
+                )
+        });
+        assert!(
+            has_jsp_java_edge,
+            "unchanged JSP->Java CallsJava edge must survive SQL-only incremental analyze"
         );
     }
 }
