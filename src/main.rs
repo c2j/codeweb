@@ -863,9 +863,9 @@ fn main() {
     // ogsql-parser uses a recursive descent walker that recurses deeply on
     // PL/pgSQL with nested SELECT/subquery expressions, which overflows the
     // 1 MB stack on Windows (regress_where_subquery). 8 MB matches the Unix
-    // default and is also what rayon worker threads already use (see above).
+    // default and is shared with rayon worker threads via WORKER_STACK_SIZE.
     let exit_code = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(WORKER_STACK_SIZE)
         .spawn(|| {
             if let Err(e) = run() {
                 eprintln!("error: {}", e);
@@ -881,6 +881,8 @@ fn main() {
     std::process::exit(exit_code);
 }
 
+const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 fn init_thread_pool(cli_threads: Option<usize>) {
     let threads = resolve_thread_count(cli_threads);
 
@@ -890,7 +892,7 @@ fn init_thread_pool(cli_threads: Option<usize>) {
         .spawn_handler(|thread| {
             std::thread::Builder::new()
                 .name(thread.name().unwrap_or_default().to_string())
-                .stack_size(4 * 1024 * 1024)
+                .stack_size(WORKER_STACK_SIZE)
                 .spawn(move || {
                     #[cfg(target_os = "macos")]
                     {

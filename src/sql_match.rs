@@ -215,10 +215,46 @@ impl LockKind {
     }
 }
 
+fn is_sql_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_ascii_keyword(bytes: &[u8], start: usize, kw_lower: &[u8]) -> Option<usize> {
+    let klen = kw_lower.len();
+    if bytes.len() < start + klen {
+        return None;
+    }
+    let last = bytes.len() - klen;
+    let mut i = start;
+    while i <= last {
+        if bytes[i].to_ascii_lowercase() == kw_lower[0]
+            && (i == 0 || !is_sql_ident_byte(bytes[i - 1]))
+            && (i + klen == bytes.len() || !is_sql_ident_byte(bytes[i + klen]))
+            && bytes[i..i + klen].eq_ignore_ascii_case(kw_lower)
+        {
+            return Some(i + klen);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn may_contain_lock_clause(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let Some(after_for) = find_ascii_keyword(bytes, 0, b"for") else {
+        return false;
+    };
+    find_ascii_keyword(bytes, after_for, b"update").is_some()
+        || find_ascii_keyword(bytes, after_for, b"share").is_some()
+}
+
 /// Parse SQL text through ogsql-parser and detect any lock clause.
 /// Returns the first lock clause kind found, or None.
 /// Used at build time to populate the lock clause index.
 pub(crate) fn detect_lock_clause_in_sql(sql: &str) -> Option<LockKind> {
+    if !may_contain_lock_clause(sql) {
+        return None;
+    }
     let (stmts, _errors) = ogsql_parser::Parser::parse_sql(sql);
     for info in &stmts {
         if let ogsql_parser::ast::Statement::Select(select) = &info.statement {
@@ -677,4 +713,69 @@ fn find_sql_segments_in_query(sql: &str, query: &str, query_has_wildcard: bool) 
 fn sql_text_matches(sql_text: &str, query_lower: &str) -> bool {
     let prepared = PreparedQuery::new(query_lower);
     prepared.matches(sql_text)
+}
+
+#[cfg(test)]
+mod lock_clause_prefilter_tests {
+    use super::*;
+
+    #[test]
+    fn should_prefilter_non_lock_sql_without_false_negatives() {
+        // Must skip parsing for common non-lock SQL (including word-substring decoys
+        // and statements where UPDATE/SHARE appears before FOR).
+        let skip_cases = [
+            "SELECT id, name FROM orders WHERE status = 'OPEN'",
+            "INSERT INTO orders (id, format_code) VALUES (1, 'A')",
+            "UPDATE orders SET status = 'DONE' WHERE before_date < SYSDATE",
+            "UPDATE orders SET note = 'for' WHERE id = 1",
+            "DELETE FROM share_holdings WHERE inform_flag = 0",
+            "SELECT * FROM perform_log WHERE format = 'json'",
+            "SELECT * FROM t WHERE a = 'before update' AND b = 'key_share'",
+        ];
+        for sql in skip_cases {
+            assert!(
+                !may_contain_lock_clause(sql),
+                "expected prefilter to reject non-lock SQL: {sql}"
+            );
+            assert_eq!(detect_lock_clause_in_sql(sql), None, "SQL: {sql}");
+        }
+
+        // Must pass through every valid lock clause form regardless of casing,
+        // whitespace, newlines, or inline comments.
+        let lock_cases = [
+            ("SELECT * FROM t WHERE id = 1 FOR UPDATE", LockKind::Update),
+            (
+                "select * from t where id = 1\n  for\t/* lock */ update nowait",
+                LockKind::Update,
+            ),
+            (
+                "SELECT * FROM t/*c*/FOR/*c*/NO KEY UPDATE",
+                LockKind::NoKeyUpdate,
+            ),
+            (
+                "SELECT * FROM t WHERE id = 1 For\n  Share SKIP LOCKED",
+                LockKind::Share,
+            ),
+            (
+                "SELECT * FROM t WHERE id = 1 -- trailing\nFOR KEY SHARE",
+                LockKind::KeyShare,
+            ),
+        ];
+        for (sql, expected) in lock_cases {
+            assert!(
+                may_contain_lock_clause(sql),
+                "prefilter must not reject valid lock SQL: {sql}"
+            );
+            assert_eq!(
+                detect_lock_clause_in_sql(sql),
+                Some(expected),
+                "detect_lock_clause_in_sql mismatch for: {sql}"
+            );
+        }
+
+        // String-literal decoy containing "for update" may pass the prefilter,
+        // and the AST parser fallback must still accurately return None.
+        let literal_decoy = "SELECT * FROM t WHERE note = 'for update'";
+        assert_eq!(detect_lock_clause_in_sql(literal_decoy), None);
+    }
 }

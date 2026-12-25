@@ -231,7 +231,34 @@ impl GraphStore {
                 .push(edge_idx);
         }
 
-        let mut sql_fingerprint_index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
+        let sql_fingerprint_index = Self::build_sql_fingerprint_index(&graph);
+        let lock_clause_index = Self::build_lock_clause_index(&graph);
+
+        Self {
+            version: STORE_VERSION,
+            project_name: project_name.to_string(),
+            created_at: now,
+            updated_at: now,
+            graph,
+            node_key_index,
+            node_summaries,
+            file_nodes,
+            file_edges,
+            reverse_deps,
+            manifest: HashMap::new(),
+            type_tag_index,
+            name_index,
+            schema_index,
+            edge_category_index,
+            sql_fingerprint_index,
+            lock_clause_index,
+            procedure_predicates: HashMap::new(),
+            routine_parameters: HashMap::new(),
+        }
+    }
+
+    fn build_sql_fingerprint_index(graph: &CodeGraph) -> HashMap<String, Vec<(NodeIndex, String)>> {
+        let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
         for idx in graph.node_indices() {
             match &graph[idx] {
                 Node::MappedStatement {
@@ -242,10 +269,7 @@ impl GraphStore {
                 } => {
                     let fp = sql_match::sql_fingerprint(sql_text);
                     let display_key = format!("mapper:{}.{}", namespace, statement_id);
-                    sql_fingerprint_index
-                        .entry(fp)
-                        .or_default()
-                        .push((idx, display_key));
+                    index.entry(fp).or_default().push((idx, display_key));
                 }
                 Node::JavaSql {
                     sql: Some(sql_text),
@@ -262,38 +286,44 @@ impl GraphStore {
                         (None, None) => "?".to_string(),
                     };
                     let display_key = format!("javasql:{}:{}", ctx, line);
-                    sql_fingerprint_index
-                        .entry(fp)
-                        .or_default()
-                        .push((idx, display_key));
+                    index.entry(fp).or_default().push((idx, display_key));
                 }
                 Node::Procedure { id, body_sql, .. } => {
+                    if body_sql.is_empty() {
+                        continue;
+                    }
+                    let display_key = format!("proc:{}", id);
                     for sql in body_sql {
                         let fp = sql_match::sql_fingerprint(&sql.sql_text);
-                        let display_key = format!("proc:{}", id);
-                        sql_fingerprint_index
+                        index
                             .entry(fp)
                             .or_default()
-                            .push((idx, display_key));
+                            .push((idx, display_key.clone()));
                     }
                 }
                 Node::Function { id, body_sql, .. } => {
+                    if body_sql.is_empty() {
+                        continue;
+                    }
+                    let display_key = format!("func:{}", id);
                     for sql in body_sql {
                         let fp = sql_match::sql_fingerprint(&sql.sql_text);
-                        let display_key = format!("func:{}", id);
-                        sql_fingerprint_index
+                        index
                             .entry(fp)
                             .or_default()
-                            .push((idx, display_key));
+                            .push((idx, display_key.clone()));
                     }
                 }
                 _ => {}
             }
         }
+        index
+    }
 
-        let mut lock_clause_index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
+    fn build_lock_clause_index(graph: &CodeGraph) -> HashMap<String, Vec<(NodeIndex, String)>> {
+        let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
         for idx in graph.node_indices() {
-            let (display_key, sql_texts) = match &graph[idx] {
+            let (display_key, sql_texts): (String, Vec<&str>) = match &graph[idx] {
                 Node::MappedStatement {
                     sql: Some(sql_text),
                     namespace,
@@ -330,35 +360,14 @@ impl GraphStore {
             };
             for sql in sql_texts {
                 if let Some(kind) = sql_match::detect_lock_clause_in_sql(sql) {
-                    lock_clause_index
+                    index
                         .entry(kind.index_key().to_string())
                         .or_default()
                         .push((idx, display_key.clone()));
                 }
             }
         }
-
-        Self {
-            version: STORE_VERSION,
-            project_name: project_name.to_string(),
-            created_at: now,
-            updated_at: now,
-            graph,
-            node_key_index,
-            node_summaries,
-            file_nodes,
-            file_edges,
-            reverse_deps,
-            manifest: HashMap::new(),
-            type_tag_index,
-            name_index,
-            schema_index,
-            edge_category_index,
-            sql_fingerprint_index,
-            lock_clause_index,
-            procedure_predicates: HashMap::new(),
-            routine_parameters: HashMap::new(),
-        }
+        index
     }
 
     pub fn set_procedure_predicates(
@@ -494,93 +503,10 @@ impl GraphStore {
         }
 
         pb.set_message("fingerprint index...");
-        self.sql_fingerprint_index.clear();
-        for idx in self.graph.node_indices() {
-            match &self.graph[idx] {
-                Node::MappedStatement {
-                    sql: Some(sql_text),
-                    namespace,
-                    statement_id,
-                    ..
-                } => {
-                    let fp = sql_match::sql_fingerprint(sql_text);
-                    let display_key = format!("mapper:{}.{}", namespace, statement_id);
-                    self.sql_fingerprint_index
-                        .entry(fp)
-                        .or_default()
-                        .push((idx, display_key));
-                }
-                Node::JavaSql {
-                    sql: Some(sql_text),
-                    class_name,
-                    method_name,
-                    line,
-                    ..
-                } => {
-                    let fp = sql_match::sql_fingerprint(sql_text);
-                    let ctx = match (class_name, method_name) {
-                        (Some(c), Some(m)) => format!("{}.{}", c, m),
-                        (Some(c), None) => c.clone(),
-                        (None, Some(m)) => m.clone(),
-                        (None, None) => "?".to_string(),
-                    };
-                    let display_key = format!("javasql:{}:{}", ctx, line);
-                    self.sql_fingerprint_index
-                        .entry(fp)
-                        .or_default()
-                        .push((idx, display_key));
-                }
-                _ => {}
-            }
-        }
+        self.sql_fingerprint_index = Self::build_sql_fingerprint_index(&self.graph);
 
         pb.set_message("lock clause index...");
-        self.lock_clause_index.clear();
-        for idx in self.graph.node_indices() {
-            let (display_key, sql_texts) = match &self.graph[idx] {
-                Node::MappedStatement {
-                    sql: Some(sql_text),
-                    namespace,
-                    statement_id,
-                    ..
-                } => (
-                    format!("mapper:{}.{}", namespace, statement_id),
-                    vec![sql_text.as_str()],
-                ),
-                Node::JavaSql {
-                    sql: Some(sql_text),
-                    class_name,
-                    method_name,
-                    line,
-                    ..
-                } => {
-                    let ctx = match (class_name, method_name) {
-                        (Some(c), Some(m)) => format!("{}.{}", c, m),
-                        (Some(c), None) => c.clone(),
-                        (None, Some(m)) => m.clone(),
-                        (None, None) => "?".to_string(),
-                    };
-                    (format!("javasql:{}:{}", ctx, line), vec![sql_text.as_str()])
-                }
-                Node::Procedure { id, body_sql, .. } => (
-                    format!("proc:{}", id),
-                    body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
-                ),
-                Node::Function { id, body_sql, .. } => (
-                    format!("func:{}", id),
-                    body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
-                ),
-                _ => continue,
-            };
-            for sql in sql_texts {
-                if let Some(kind) = sql_match::detect_lock_clause_in_sql(sql) {
-                    self.lock_clause_index
-                        .entry(kind.index_key().to_string())
-                        .or_default()
-                        .push((idx, display_key.clone()));
-                }
-            }
-        }
+        self.lock_clause_index = Self::build_lock_clause_index(&self.graph);
 
         pb.finish_with_message(format!(
             "Indexes rebuilt ({} nodes, {} edges)",
@@ -1137,27 +1063,76 @@ impl GraphStore {
     }
 
     pub fn save_bincode(&self, path: &Path) -> crate::error::Result<()> {
+        use std::io::{BufWriter, Write};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| crate::error::CodeWebError::FileRead {
                 path: parent.to_path_buf(),
                 source: e,
             })?;
         }
-        // Prepend the magic + version header so load_bincode can validate the file
-        // and diagnose version mismatches BEFORE bincode deserialization (which
-        // fails opaquely on cross-version layout drift). See issue #110.
-        let mut bytes: Vec<u8> = Vec::with_capacity(13 + 1024);
-        bytes.extend_from_slice(&STORE_MAGIC);
-        bytes.extend_from_slice(&STORE_VERSION.to_le_bytes());
-        bincode::serialize_into(&mut bytes, self).map_err(|e| {
-            crate::error::CodeWebError::ExportError {
-                message: format!("bincode serialize: {}", e),
-            }
-        })?;
-        std::fs::write(path, bytes).map_err(|e| crate::error::CodeWebError::FileRead {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
+
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "store".to_string());
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path =
+            path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+
+        let write_result: crate::error::Result<()> = (|| {
+            let file = std::fs::File::create(&tmp_path).map_err(|e| {
+                crate::error::CodeWebError::FileRead {
+                    path: tmp_path.clone(),
+                    source: e,
+                }
+            })?;
+            // Prepend the magic + version header and stream directly to disk so
+            // large stores never duplicate their full serialized size in RAM.
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            writer
+                .write_all(&STORE_MAGIC)
+                .and_then(|()| writer.write_all(&STORE_VERSION.to_le_bytes()))
+                .map_err(|e| crate::error::CodeWebError::FileRead {
+                    path: tmp_path.clone(),
+                    source: e,
+                })?;
+            bincode::serialize_into(&mut writer, self).map_err(|e| {
+                crate::error::CodeWebError::ExportError {
+                    message: format!("bincode serialize: {}", e),
+                }
+            })?;
+            writer
+                .flush()
+                .map_err(|e| crate::error::CodeWebError::FileRead {
+                    path: tmp_path.clone(),
+                    source: e,
+                })?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let rename_res = std::fs::rename(&tmp_path, path);
+        #[cfg(windows)]
+        let rename_res = rename_res.or_else(|_| {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp_path, path)
+        });
+        if let Err(e) = rename_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(crate::error::CodeWebError::FileRead {
+                path: path.to_path_buf(),
+                source: e,
+            });
+        }
+
         Self::save_manifest_sidecar(path, &self.manifest)?;
         Ok(())
     }
@@ -1166,35 +1141,56 @@ impl GraphStore {
         store_path: &Path,
         manifest: &HashMap<PathBuf, FileRecord>,
     ) -> crate::error::Result<()> {
+        use std::io::{BufWriter, Write};
+
         let manifest_path = Self::manifest_sidecar_path(store_path);
-        let bytes =
-            bincode::serialize(manifest).map_err(|e| crate::error::CodeWebError::ExportError {
-                message: format!("manifest bincode serialize: {}", e),
-            })?;
-        std::fs::write(&manifest_path, bytes).map_err(|e| {
+        let file = std::fs::File::create(&manifest_path).map_err(|e| {
             crate::error::CodeWebError::FileRead {
-                path: manifest_path,
+                path: manifest_path.clone(),
                 source: e,
             }
         })?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        bincode::serialize_into(&mut writer, manifest).map_err(|e| {
+            crate::error::CodeWebError::ExportError {
+                message: format!("manifest bincode serialize: {}", e),
+            }
+        })?;
+        writer
+            .flush()
+            .map_err(|e| crate::error::CodeWebError::FileRead {
+                path: manifest_path,
+                source: e,
+            })?;
         Ok(())
     }
 
     pub fn load_manifest_sidecar(
         store_path: &Path,
     ) -> crate::error::Result<HashMap<PathBuf, FileRecord>> {
+        use bincode::Options;
+        use std::io::BufReader;
+
         let manifest_path = Self::manifest_sidecar_path(store_path);
         if !manifest_path.exists() {
             return Ok(HashMap::new());
         }
-        let bytes =
-            std::fs::read(&manifest_path).map_err(|e| crate::error::CodeWebError::FileRead {
-                path: manifest_path.clone(),
+        let file = std::fs::File::open(&manifest_path).map_err(|e| {
+            crate::error::CodeWebError::FileRead {
+                path: manifest_path,
                 source: e,
-            })?;
-        bincode::deserialize(&bytes).map_err(|e| crate::error::CodeWebError::ExportError {
-            message: format!("manifest bincode deserialize: {}", e),
-        })
+            }
+        })?;
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(file_len)
+            .deserialize_from(&mut reader)
+            .map_err(|e| crate::error::CodeWebError::ExportError {
+                message: format!("manifest bincode deserialize: {}", e),
+            })
     }
 
     fn manifest_sidecar_path(store_path: &Path) -> PathBuf {
@@ -1206,18 +1202,36 @@ impl GraphStore {
     }
 
     pub fn load_bincode(path: &Path) -> crate::error::Result<Self> {
-        let bytes = std::fs::read(path).map_err(|e| crate::error::CodeWebError::FileRead {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
+        use bincode::Options;
+        use std::io::{BufReader, Read, Seek, SeekFrom};
 
-        // Probe for the magic + version header (post-issue-#110 files).
-        // If present, validate version up front so a cross-version file yields an
-        // actionable message instead of a cryptic bincode deserialize failure.
-        // If absent, fall back to legacy whole-buffer deserialization (pre-header
-        // stores from v0.8.x and earlier). See issue #110.
-        let payload: &[u8] = if bytes.len() >= 13 && bytes[..9] == STORE_MAGIC {
-            let stored_ver = u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
+        let mut file =
+            std::fs::File::open(path).map_err(|e| crate::error::CodeWebError::FileRead {
+                path: path.to_path_buf(),
+                source: e,
+            })?;
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+
+        // Probe the first 13 bytes for the magic + version header without loading
+        // the whole store into an extra Vec<u8> in RAM.
+        let mut header = [0u8; 13];
+        let mut read_len = 0;
+        while read_len < header.len() {
+            let n = file.read(&mut header[read_len..]).map_err(|e| {
+                crate::error::CodeWebError::FileRead {
+                    path: path.to_path_buf(),
+                    source: e,
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            read_len += n;
+        }
+
+        let has_valid_magic = read_len == 13 && header[..9] == STORE_MAGIC;
+        let payload_limit = if has_valid_magic {
+            let stored_ver = u32::from_le_bytes([header[9], header[10], header[11], header[12]]);
             if stored_ver != STORE_VERSION {
                 return Err(crate::error::CodeWebError::StoreVersionMismatch {
                     path: path.to_path_buf(),
@@ -1225,29 +1239,39 @@ impl GraphStore {
                     expected: STORE_VERSION,
                 });
             }
-            &bytes[13..]
+            file_len.saturating_sub(13)
         } else {
-            // Legacy headerless file — best-effort whole-buffer deserialize.
-            // The post-deserialize version check below still applies.
-            &bytes[..]
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| crate::error::CodeWebError::FileRead {
+                    path: path.to_path_buf(),
+                    source: e,
+                })?;
+            file_len
         };
 
-        let store_result: Result<Self, _> = bincode::deserialize(payload);
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        // Bound bincode allocations to the remaining file size so corrupted or
+        // non-store files fail immediately instead of attempting huge allocations.
+        let store_result: Result<Self, _> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(payload_limit)
+            .deserialize_from(&mut reader);
         let store: Self = match store_result {
             Ok(s) => s,
             Err(e) => {
                 // If deserialization failed and the file looks like it has a header
                 // (13+ bytes) but the magic didn't match, give a friendly error.
-                if bytes.len() >= 13 && bytes[..9] != STORE_MAGIC {
+                if read_len == 13 && header[..9] != STORE_MAGIC {
                     return Err(crate::error::CodeWebError::ExportError {
                         message: format!(
                             "not a codeweb store (bad magic: expected CWEBSTORE, got {:?})",
-                            &bytes[..9]
+                            &header[..9]
                         ),
                     });
                 }
                 return Err(crate::error::CodeWebError::ExportError {
-                    message: format!("bincode deserialize: {} ({} bytes)", e, bytes.len()),
+                    message: format!("bincode deserialize: {} ({} bytes)", e, file_len),
                 });
             }
         };
@@ -1600,92 +1624,8 @@ impl GraphStore {
                 .push(edge_idx);
         }
 
-        self.sql_fingerprint_index.clear();
-        for idx in self.graph.node_indices() {
-            match &self.graph[idx] {
-                Node::MappedStatement {
-                    sql: Some(sql_text),
-                    namespace,
-                    statement_id,
-                    ..
-                } => {
-                    let fp = sql_match::sql_fingerprint(sql_text);
-                    let display_key = format!("mapper:{}.{}", namespace, statement_id);
-                    self.sql_fingerprint_index
-                        .entry(fp)
-                        .or_default()
-                        .push((idx, display_key));
-                }
-                Node::JavaSql {
-                    sql: Some(sql_text),
-                    class_name,
-                    method_name,
-                    line,
-                    ..
-                } => {
-                    let fp = sql_match::sql_fingerprint(sql_text);
-                    let ctx = match (class_name, method_name) {
-                        (Some(c), Some(m)) => format!("{}.{}", c, m),
-                        (Some(c), None) => c.clone(),
-                        (None, Some(m)) => m.clone(),
-                        (None, None) => "?".to_string(),
-                    };
-                    let display_key = format!("javasql:{}:{}", ctx, line);
-                    self.sql_fingerprint_index
-                        .entry(fp)
-                        .or_default()
-                        .push((idx, display_key));
-                }
-                _ => {}
-            }
-        }
-
-        self.lock_clause_index.clear();
-        for idx in self.graph.node_indices() {
-            let (display_key, sql_texts) = match &self.graph[idx] {
-                Node::MappedStatement {
-                    sql: Some(sql_text),
-                    namespace,
-                    statement_id,
-                    ..
-                } => (
-                    format!("mapper:{}.{}", namespace, statement_id),
-                    vec![sql_text.as_str()],
-                ),
-                Node::JavaSql {
-                    sql: Some(sql_text),
-                    class_name,
-                    method_name,
-                    line,
-                    ..
-                } => {
-                    let ctx = match (class_name, method_name) {
-                        (Some(c), Some(m)) => format!("{}.{}", c, m),
-                        (Some(c), None) => c.clone(),
-                        (None, Some(m)) => m.clone(),
-                        (None, None) => "?".to_string(),
-                    };
-                    (format!("javasql:{}:{}", ctx, line), vec![sql_text.as_str()])
-                }
-                Node::Procedure { id, body_sql, .. } => (
-                    format!("proc:{}", id),
-                    body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
-                ),
-                Node::Function { id, body_sql, .. } => (
-                    format!("func:{}", id),
-                    body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
-                ),
-                _ => continue,
-            };
-            for sql in sql_texts {
-                if let Some(kind) = sql_match::detect_lock_clause_in_sql(sql) {
-                    self.lock_clause_index
-                        .entry(kind.index_key().to_string())
-                        .or_default()
-                        .push((idx, display_key.clone()));
-                }
-            }
-        }
+        self.sql_fingerprint_index = Self::build_sql_fingerprint_index(&self.graph);
+        self.lock_clause_index = Self::build_lock_clause_index(&self.graph);
     }
 
     fn rebuild_reverse_deps(&mut self) {
@@ -7104,6 +7044,102 @@ mod tests {
 
         let limited = store.search_nodes_limit("proc_", Some(3));
         assert_eq!(limited.len(), 3, "limit 3 should return 3 results");
+    }
+
+    #[test]
+    fn should_preserve_procedure_body_sql_fingerprints_on_index_rebuild() {
+        let mut graph = CodeGraph::new();
+        graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: Some("app".to_string()),
+                package: None,
+                name: "p_find_order".to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: crate::graph::SourceLocation {
+                file: std::sync::Arc::new(PathBuf::from("orders.sql")),
+                line: 1,
+            },
+            partial: false,
+            body_sql: vec![crate::graph::ProcedureBodySql {
+                sql_text: "SELECT order_id FROM orders WHERE status = 'OPEN'".to_string(),
+                kind: "SELECT".to_string(),
+                line: Some(5),
+            }],
+        });
+        let mut store = GraphStore::from_graph("test", graph);
+        assert!(
+            !store.sql_fingerprint_index().is_empty(),
+            "from_graph should index Procedure body_sql fingerprints"
+        );
+
+        // Simulate stale/empty derived indexes that trigger rebuild_secondary_indexes.
+        store.node_summaries.clear();
+        store.name_index.clear();
+        store.type_tag_index.clear();
+        store.sql_fingerprint_index.clear();
+
+        store.ensure_consistency();
+
+        assert!(
+            !store.sql_fingerprint_index().is_empty(),
+            "rebuild_secondary_indexes must re-index Procedure/Function body_sql fingerprints"
+        );
+    }
+
+    #[test]
+    fn should_stream_save_and_load_bincode_without_leftover_temp_files() {
+        let dir = TempDir::new().unwrap();
+        let store_path = dir.path().join("graph.bincode");
+
+        let mut graph = CodeGraph::new();
+        graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: Some("app".to_string()),
+                package: None,
+                name: "p_stream_roundtrip".to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: crate::graph::SourceLocation {
+                file: std::sync::Arc::new(PathBuf::from("stream.sql")),
+                line: 1,
+            },
+            partial: false,
+            body_sql: vec![crate::graph::ProcedureBodySql {
+                sql_text: "SELECT id FROM orders FOR UPDATE".to_string(),
+                kind: "SELECT".to_string(),
+                line: Some(3),
+            }],
+        });
+
+        let store = GraphStore::from_graph("stream-v1", graph);
+        store.save_bincode(&store_path).unwrap();
+
+        // Overwriting an existing store must also succeed cleanly and leave no temp files.
+        let mut store2 = GraphStore::from_graph("stream-v2", store.graph().clone());
+        store2.update_manifest(vec![]);
+        store2.save_bincode(&store_path).unwrap();
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name.ends_with(".tmp")),
+            "save_bincode must not leave behind temporary files: {:?}",
+            entries
+        );
+
+        let loaded = GraphStore::load_bincode(&store_path).unwrap();
+        assert_eq!(loaded.project_name, "stream-v2");
+        assert_eq!(loaded.graph().node_count(), 1);
+        assert_eq!(loaded.lock_clause_index().len(), 1);
+        assert_eq!(loaded.sql_fingerprint_index().len(), 1);
+
+        // Short (<13 byte) corrupted file must error cleanly rather than panic.
+        let tiny_path = dir.path().join("tiny.bincode");
+        std::fs::write(&tiny_path, b"short").unwrap();
+        assert!(GraphStore::load_bincode(&tiny_path).is_err());
     }
 
     #[cfg(feature = "search-sql-v2")]
