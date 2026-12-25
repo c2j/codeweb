@@ -363,19 +363,20 @@ impl Project {
             }
         }
 
-        // XML: chunked combined parse (flat + structured in one read) → build → drop
+        // XML: chunked combined parse (flat + structured in one read) → build → expand variants → drop
         // feature 门控：mapper 链归属 `jsp`（jdp 蕴含 java，见 Cargo.toml features）。
         #[cfg(feature = "jsp")]
         const XML_CHUNK_SIZE: usize = 50;
         #[cfg(feature = "jsp")]
         let mut ibatis_files_count = 0usize;
-        #[cfg(feature = "jsp")]
-        let mut all_structured: Vec<parser::ibatis_loader::IbatisStructuredFile> = Vec::new();
         #[cfg(not(feature = "jsp"))]
-        let (ibatis_files_count, _all_structured): (
-            usize,
-            Vec<parser::ibatis_loader::IbatisStructuredFile>,
-        ) = (0usize, Vec::new());
+        let ibatis_files_count = 0usize;
+        #[cfg(feature = "jsp")]
+        let mut variant_map: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        #[cfg(not(feature = "jsp"))]
+        let variant_map: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
 
         #[cfg(feature = "jsp")]
         if !all_xml_paths.is_empty() {
@@ -391,6 +392,8 @@ impl Project {
 
                 let mut flat_chunk: Vec<parser::ibatis_loader::IbatisParsedFile> =
                     Vec::with_capacity(combined.len());
+                let mut structured_chunk: Vec<parser::ibatis_loader::IbatisStructuredFile> =
+                    Vec::with_capacity(combined.len());
 
                 for cf in combined {
                     all_hashes.push((cf.path.clone(), cf.content_hash.clone(), FileType::Xml));
@@ -399,7 +402,7 @@ impl Project {
                         result: cf.flat,
                         content_hash: cf.content_hash,
                     });
-                    all_structured.push(parser::ibatis_loader::IbatisStructuredFile {
+                    structured_chunk.push(parser::ibatis_loader::IbatisStructuredFile {
                         path: PathBuf::new(),
                         result: cf.structured,
                         content_hash: String::new(),
@@ -416,17 +419,23 @@ impl Project {
                     &mut ctx.builtin_index,
                     &source_paths,
                 );
+                GraphBuilder::append_ibatis_structured_variants(
+                    &structured_chunk,
+                    &ctx.mapper_index,
+                    &mut variant_map,
+                );
+                // flat_chunk + structured_chunk dropped here
             }
         }
 
-        // JSP: chunked parse → build → drop
+        // JSP: chunked parse → build → bridge → drop
         #[cfg(feature = "jsp")]
         {
             const JSP_CHUNK_SIZE: usize = 50;
             let mut jsp_files_count = 0usize;
-            let mut all_jsp_results: Vec<crate::parser::jsp_loader::JspFileResult> = Vec::new();
 
             if !all_jsp_paths.is_empty() {
+                let jsp_bridge = crate::graph::builder::JspJavaBridgeIndex::from_graph(&ctx.graph);
                 let jsp_chunks = all_jsp_paths.len().div_ceil(JSP_CHUNK_SIZE);
                 for (chunk_idx, chunk) in all_jsp_paths.chunks(JSP_CHUNK_SIZE).enumerate() {
                     pb.set_message(format!("Parsing JSP ({}/{})...", chunk_idx + 1, jsp_chunks));
@@ -442,16 +451,16 @@ impl Project {
                         all_hashes.push((result.file.clone(), hash, FileType::Jsp));
                     }
 
-                    GraphBuilder::add_jsp_nodes_from_parsed(&results, &mut ctx);
-                    all_jsp_results.extend(results);
+                    let page_indices = GraphBuilder::add_jsp_nodes_from_parsed(&results, &mut ctx);
+                    jsp_bridge.bridge_chunk(
+                        &mut ctx.graph,
+                        &results,
+                        &page_indices,
+                        &simple_to_fqn,
+                    );
+                    // results dropped here
                 }
             }
-
-            GraphBuilder::bridge_jsp_to_java_methods(
-                &mut ctx.graph,
-                &all_jsp_results,
-                &simple_to_fqn,
-            );
 
             pb.finish_with_message(format!(
                 "Parsed {} files ({} SQL, {} Java, {} XML, {} JSP)",
@@ -472,18 +481,6 @@ impl Project {
         ));
 
         GraphBuilder::finalize_graph(&mut ctx);
-
-        // Expand dynamic SQL variants for fingerprint index.
-        // Must run AFTER finalize_graph because dedup/merge may change node indices.
-        #[cfg(feature = "jsp")]
-        let variant_map = GraphBuilder::add_ibatis_structured_variants(
-            &all_structured,
-            &ctx.mapper_index,
-            &source_paths,
-        );
-        #[cfg(not(feature = "jsp"))]
-        let variant_map: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
 
         // Phase 6: Build store
         let procedure_predicates = std::mem::take(&mut ctx.procedure_predicates);
@@ -859,6 +856,110 @@ mod tests {
             sql_count, 1,
             "test.sql should appear exactly once even with overlapping scan paths, got {}",
             sql_count
+        );
+    }
+
+    #[cfg(feature = "jsp")]
+    #[test]
+    fn should_analyze_xml_dynamic_variants_and_jsp_java_bridge_end_to_end() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let root = tmpdir.path();
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        fs::write(
+            src_dir.join("OrderDao.java"),
+            r#"package com.demo;
+public class OrderDao {
+    public static void loadById(int id) {}
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            src_dir.join("OrderMapper.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.demo.OrderMapper">
+  <select id="searchOrders">
+    SELECT id, amount FROM orders WHERE tenant_id = #{tenantId}
+    <if test="status != null">
+      AND status = #{status}
+    </if>
+  </select>
+</mapper>
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            src_dir.join("orders.jsp"),
+            r#"<%@ page import="com.demo.OrderDao" %>
+<%
+OrderDao dao = new OrderDao();
+OrderDao.loadById(42);
+%>"#,
+        )
+        .unwrap();
+
+        let mut proj = Project::init_at(root, &[PathBuf::from("src")], "xml-jsp-e2e").unwrap();
+        proj.analyze().unwrap();
+        let store = proj.load_store().unwrap();
+
+        let graph = store.graph();
+        let has_method_call = graph.edge_indices().any(|e| {
+            matches!(graph[e], crate::graph::Edge::CallsJava { .. })
+                && matches!(graph[graph.edge_endpoints(e).unwrap().0], crate::graph::Node::JspPage { .. })
+                && matches!(
+                    graph[graph.edge_endpoints(e).unwrap().1],
+                    crate::graph::Node::JavaMethod { ref fqn, .. } if fqn == "com.demo.OrderDao.loadById"
+                )
+        });
+        let has_ctor_call = graph.edge_indices().any(|e| {
+            matches!(graph[e], crate::graph::Edge::CallsJava { .. })
+                && matches!(
+                    graph[graph.edge_endpoints(e).unwrap().0],
+                    crate::graph::Node::JspPage { .. }
+                )
+                && matches!(
+                    graph[graph.edge_endpoints(e).unwrap().1],
+                    crate::graph::Node::JavaClass { ref fqn, .. } if fqn == "com.demo.OrderDao"
+                )
+        });
+        assert!(
+            has_method_call,
+            "JSP static method call must bridge to JavaMethod"
+        );
+        assert!(
+            has_ctor_call,
+            "JSP constructor call must bridge to JavaClass"
+        );
+
+        // Dynamic <if> expands into at least 2 distinct SQL variants (with and without `status = ?`),
+        // producing distinct fingerprints referencing the mapper node in sql_fingerprint_index.
+        let mapper_idx = store
+            .graph()
+            .node_indices()
+            .find(|&idx| {
+                matches!(
+                    &store.graph()[idx],
+                    crate::graph::Node::MappedStatement {
+                        namespace,
+                        statement_id,
+                        ..
+                    } if namespace == "com.demo.OrderMapper" && statement_id == "searchOrders"
+                )
+            })
+            .expect("OrderMapper.searchOrders node must exist");
+
+        let fp_hits = store
+            .sql_fingerprint_index()
+            .values()
+            .filter(|entries| entries.iter().any(|(idx, _)| *idx == mapper_idx))
+            .count();
+        assert!(
+            fp_hits >= 2,
+            "dynamic XML mapper must index at least 2 distinct SQL variant fingerprints, got {fp_hits}"
         );
     }
 }

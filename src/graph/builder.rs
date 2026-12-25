@@ -983,7 +983,10 @@ impl GraphBuilder {
                         let view_column_analysis = if view_analysis.column_mappings.is_empty() {
                             None
                         } else {
-                            Some(Box::new(view_analysis))
+                            Some(Box::new(crate::parser::ColumnAnalysis {
+                                column_mappings: view_analysis.column_mappings,
+                                ..Default::default()
+                            }))
                         };
 
                         for access in &extractor.accesses {
@@ -1690,7 +1693,10 @@ impl GraphBuilder {
                         let view_column_analysis = if view_analysis.column_mappings.is_empty() {
                             None
                         } else {
-                            Some(Box::new(view_analysis))
+                            Some(Box::new(crate::parser::ColumnAnalysis {
+                                column_mappings: view_analysis.column_mappings,
+                                ..Default::default()
+                            }))
                         };
 
                         for access in &extractor.accesses {
@@ -3295,14 +3301,12 @@ impl GraphBuilder {
     }
 
     #[cfg(feature = "jsp")]
-    pub(crate) fn add_ibatis_structured_variants(
+    pub(crate) fn append_ibatis_structured_variants(
         structured_files: &[crate::parser::ibatis_loader::IbatisStructuredFile],
         mapper_index: &HashMap<String, petgraph::graph::NodeIndex>,
-        _source_paths: &[PathBuf],
-    ) -> HashMap<String, Vec<String>> {
+        variant_map: &mut HashMap<String, Vec<String>>,
+    ) {
         use ogsql_parser::ibatis::{ExpandConfig, IfExpandStrategy, PlaceholderStrategy};
-
-        let mut variant_map: HashMap<String, Vec<String>> = HashMap::new();
 
         let config = ExpandConfig {
             max_depth: 8,
@@ -3338,8 +3342,6 @@ impl GraphBuilder {
                 }
             }
         }
-
-        variant_map
     }
 
     #[cfg(feature = "java")]
@@ -3691,7 +3693,7 @@ impl GraphBuilder {
                 None => crate::parser::ColumnAccessExtractor::new(),
             };
             walk_statement(&mut column_extractor, &info.statement);
-            let column_analysis = column_extractor.finish();
+            let mut column_analysis = column_extractor.finish();
             let has_column_data = !column_analysis.column_refs.is_empty()
                 || !column_analysis.join_conditions.is_empty()
                 || !column_analysis.hard_filters.is_empty()
@@ -3700,6 +3702,11 @@ impl GraphBuilder {
                 || !column_analysis.update_columns.is_empty()
                 || !column_analysis.select_into.is_empty()
                 || !column_analysis.column_mappings.is_empty();
+
+            // Strip fields that no graph consumer (`columns`, `lineage`, `mcp`, `serve`)
+            // reads from `Edge::TableAccess` before cloning across multi-table edges.
+            column_analysis.column_refs.clear();
+            column_analysis.alias_map.clear();
 
             // Tables the statement's column analysis resolves to (issue #147): the
             // cursor/FETCH chain and record variables feed this statement's values from
@@ -3720,6 +3727,8 @@ impl GraphBuilder {
                     }
                 }
             }
+
+            let mut read_only_template: Option<crate::parser::ColumnAnalysis> = None;
 
             for access in &extractor.accesses {
                 let key = if access.schema.is_none() && owner_schema.is_some() {
@@ -3782,15 +3791,26 @@ impl GraphBuilder {
                             line: info.start_line,
                         },
                         column_analysis: if has_column_data || !read_tables.is_empty() {
-                            // Column mappings describe how the *written* table's
-                            // columns are produced. Attaching them to every read edge
-                            // of the statement duplicates them (one per source table)
-                            // and bloats the store for no benefit; the lineage walk
-                            // only needs them on the write edge.
-                            let mut ca = column_analysis.clone();
-                            if !access.modes.contains(AccessMode::Write) {
-                                ca.column_mappings.clear();
-                            }
+                            // Column mappings, insert_columns, and update_columns describe
+                            // the *written* target table. Build a read-only template once
+                            // per statement so read edges omit write-only payloads while
+                            // retaining statement-level joins/filters/read_tables.
+                            let mut ca = if access.modes.contains(AccessMode::Write) {
+                                column_analysis.clone()
+                            } else {
+                                read_only_template
+                                    .get_or_insert_with(|| crate::parser::ColumnAnalysis {
+                                        join_conditions: column_analysis.join_conditions.clone(),
+                                        hard_filters: column_analysis.hard_filters.clone(),
+                                        enum_mappings: column_analysis.enum_mappings.clone(),
+                                        select_into: column_analysis.select_into.clone(),
+                                        cross_table_equalities: column_analysis
+                                            .cross_table_equalities
+                                            .clone(),
+                                        ..Default::default()
+                                    })
+                                    .clone()
+                            };
                             ca.read_tables = Some(read_tables);
                             Some(Box::new(ca))
                         } else {
@@ -3808,9 +3828,10 @@ impl GraphBuilder {
     pub(crate) fn add_jsp_nodes_from_parsed(
         jsp_results: &[crate::parser::jsp_loader::JspFileResult],
         ctx: &mut GraphBuildContext,
-    ) {
+    ) -> Vec<petgraph::graph::NodeIndex> {
         use crate::parser::jsp_loader::infer_kind;
 
+        let mut page_indices = Vec::with_capacity(jsp_results.len());
         for file_result in jsp_results {
             let jsp_path: Arc<PathBuf> = Arc::new(file_result.file.clone());
 
@@ -3821,6 +3842,7 @@ impl GraphBuilder {
                 url_pattern: None,
             };
             let page_idx = ctx.graph.add_node(page_node);
+            page_indices.push(page_idx);
 
             let mut seen_sql: HashSet<String> = HashSet::new();
             for extraction in &file_result.extractions {
@@ -3940,6 +3962,7 @@ impl GraphBuilder {
                 );
             }
         }
+        page_indices
     }
 
     fn dedup_table_view_nodes(graph: &mut CodeGraph) {
@@ -4817,21 +4840,11 @@ impl GraphBuilder {
         jsp_files: &[crate::parser::jsp_loader::JspFileResult],
         simple_to_fqn: &HashMap<String, String>,
     ) {
-        let mut method_index: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
-        let mut class_index: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
-        for idx in graph.node_indices() {
-            match &graph[idx] {
-                Node::JavaMethod { ref fqn, .. } => {
-                    method_index.insert(fqn.clone(), idx);
-                }
-                Node::JavaClass { ref fqn, .. } => {
-                    class_index.insert(fqn.clone(), idx);
-                }
-                _ => {}
-            }
+        if jsp_files.is_empty() {
+            return;
         }
+        let bridge = JspJavaBridgeIndex::from_graph(graph);
 
-        // Map file path → JspPage node index
         let mut file_to_jsp: HashMap<PathBuf, petgraph::graph::NodeIndex> = HashMap::new();
         for idx in graph.node_indices() {
             if let Node::JspPage { ref path, .. } = graph[idx] {
@@ -4846,26 +4859,78 @@ impl GraphBuilder {
             let Some(&jsp_idx) = file_to_jsp.get(&jsp_file.file) else {
                 continue;
             };
-            for r in &jsp_file.java_refs {
-                let class_fqn = simple_to_fqn
-                    .get(&r.class_name)
-                    .cloned()
-                    .unwrap_or_else(|| r.class_name.clone());
-                let location = crate::graph::SourceLocation {
-                    file: Arc::new(PathBuf::new()),
-                    line: r.line,
-                };
-                if r.method_name == "<init>" {
-                    // Constructor → edge to JavaClass
-                    if let Some(&class_idx) = class_index.get(&class_fqn) {
-                        graph.add_edge(jsp_idx, class_idx, Edge::CallsJava { location });
-                    }
-                } else {
-                    // Static method call → edge to JavaMethod
-                    let method_fqn = format!("{}.{}", class_fqn, r.method_name);
-                    if let Some(&method_idx) = method_index.get(&method_fqn) {
-                        graph.add_edge(jsp_idx, method_idx, Edge::CallsJava { location });
-                    }
+            bridge.bridge_file(graph, jsp_idx, &jsp_file.java_refs, simple_to_fqn);
+        }
+    }
+}
+
+#[cfg(feature = "jsp")]
+pub(crate) struct JspJavaBridgeIndex {
+    method_index: HashMap<String, petgraph::graph::NodeIndex>,
+    class_index: HashMap<String, petgraph::graph::NodeIndex>,
+}
+
+#[cfg(feature = "jsp")]
+impl JspJavaBridgeIndex {
+    pub(crate) fn from_graph(graph: &CodeGraph) -> Self {
+        let mut method_index: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
+        let mut class_index: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
+        for idx in graph.node_indices() {
+            match &graph[idx] {
+                Node::JavaMethod { ref fqn, .. } => {
+                    method_index.insert(fqn.clone(), idx);
+                }
+                Node::JavaClass { ref fqn, .. } => {
+                    class_index.insert(fqn.clone(), idx);
+                }
+                _ => {}
+            }
+        }
+        Self {
+            method_index,
+            class_index,
+        }
+    }
+
+    pub(crate) fn bridge_chunk(
+        &self,
+        graph: &mut CodeGraph,
+        jsp_files: &[crate::parser::jsp_loader::JspFileResult],
+        page_indices: &[petgraph::graph::NodeIndex],
+        simple_to_fqn: &HashMap<String, String>,
+    ) {
+        for (jsp_file, &jsp_idx) in jsp_files.iter().zip(page_indices.iter()) {
+            if jsp_file.java_refs.is_empty() {
+                continue;
+            }
+            self.bridge_file(graph, jsp_idx, &jsp_file.java_refs, simple_to_fqn);
+        }
+    }
+
+    fn bridge_file(
+        &self,
+        graph: &mut CodeGraph,
+        jsp_idx: petgraph::graph::NodeIndex,
+        java_refs: &[crate::parser::jsp_types::JspJavaRef],
+        simple_to_fqn: &HashMap<String, String>,
+    ) {
+        for r in java_refs {
+            let class_fqn = simple_to_fqn
+                .get(&r.class_name)
+                .cloned()
+                .unwrap_or_else(|| r.class_name.clone());
+            let location = crate::graph::SourceLocation {
+                file: Arc::new(PathBuf::new()),
+                line: r.line,
+            };
+            if r.method_name == "<init>" {
+                if let Some(&class_idx) = self.class_index.get(&class_fqn) {
+                    graph.add_edge(jsp_idx, class_idx, Edge::CallsJava { location });
+                }
+            } else {
+                let method_fqn = format!("{}.{}", class_fqn, r.method_name);
+                if let Some(&method_idx) = self.method_index.get(&method_fqn) {
+                    graph.add_edge(jsp_idx, method_idx, Edge::CallsJava { location });
                 }
             }
         }
@@ -10532,5 +10597,251 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
         assert_eq!(rt[1], "src_0");
         // alias_map keeps first-wins
         assert_eq!(ca.alias_map.get("a").unwrap().table, "tbl_0");
+    }
+
+    #[test]
+    fn should_strip_unused_refs_and_write_only_fields_from_read_table_access_edges() {
+        let sql = r#"
+CREATE PROCEDURE p_etl AS
+BEGIN
+    INSERT INTO dst_tbl (c1, c2)
+    SELECT a.x, b.y
+    FROM src_a a
+    JOIN src_b b ON a.id = b.id
+    WHERE a.flag = '1';
+END;
+"#;
+        let graph = build_from_sql(sql);
+
+        let mut saw_dst = false;
+        let mut saw_src_a = false;
+        let mut saw_src_b = false;
+
+        for edge_idx in graph.edge_indices() {
+            let Edge::TableAccess {
+                modes,
+                column_analysis: Some(ca),
+                ..
+            } = &graph[edge_idx]
+            else {
+                continue;
+            };
+            let (_, dst) = graph.edge_endpoints(edge_idx).unwrap();
+            let Node::Table { name, .. } = &graph[dst] else {
+                continue;
+            };
+            assert!(
+                ca.column_refs.is_empty(),
+                "TableAccess edge to `{name}` must not retain unused column_refs"
+            );
+            assert!(
+                ca.alias_map.is_empty(),
+                "TableAccess edge to `{name}` must not retain unused alias_map"
+            );
+
+            match name.as_str() {
+                "dst_tbl" => {
+                    saw_dst = true;
+                    assert!(modes.contains(crate::graph::AccessMode::Write));
+                    assert!(
+                        !ca.column_mappings.is_empty(),
+                        "write edge must keep column_mappings"
+                    );
+                    assert!(
+                        !ca.insert_columns.is_empty(),
+                        "write edge must keep insert_columns"
+                    );
+                    assert!(!ca.join_conditions.is_empty());
+                    assert!(!ca.hard_filters.is_empty());
+                    let rt = ca.read_tables.as_ref().expect("write edge read_tables");
+                    assert!(rt.contains(&"src_a".to_string()));
+                    assert!(rt.contains(&"src_b".to_string()));
+                }
+                "src_a" | "src_b" => {
+                    if name == "src_a" {
+                        saw_src_a = true;
+                    } else {
+                        saw_src_b = true;
+                    }
+                    assert!(!modes.contains(crate::graph::AccessMode::Write));
+                    assert!(
+                        ca.column_mappings.is_empty(),
+                        "read-only edge to `{name}` must not duplicate column_mappings"
+                    );
+                    assert!(
+                        ca.insert_columns.is_empty(),
+                        "read-only edge to `{name}` must not duplicate insert_columns"
+                    );
+                    assert!(
+                        ca.update_columns.is_empty(),
+                        "read-only edge to `{name}` must not duplicate update_columns"
+                    );
+                    assert!(
+                        !ca.join_conditions.is_empty(),
+                        "read-only edge to `{name}` must preserve join_conditions for --table queries"
+                    );
+                    assert!(
+                        !ca.hard_filters.is_empty(),
+                        "read-only edge to `{name}` must preserve hard_filters for --table queries"
+                    );
+                    assert!(ca.read_tables.is_some());
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_dst && saw_src_a && saw_src_b);
+    }
+
+    #[test]
+    fn should_keep_only_column_mappings_on_view_depends_on_edges() {
+        let sql = r#"
+CREATE VIEW v_joined AS
+SELECT a.x, b.y
+FROM t_left a
+JOIN t_right b ON a.id = b.id
+WHERE a.status = 'ACTIVE';
+"#;
+        let graph = build_from_sql(sql);
+
+        let mut depends_on_count = 0usize;
+        for edge_idx in graph.edge_indices() {
+            if let Edge::DependsOn {
+                column_analysis: Some(ca),
+                ..
+            } = &graph[edge_idx]
+            {
+                depends_on_count += 1;
+                assert!(!ca.column_mappings.is_empty());
+                assert!(ca.column_refs.is_empty());
+                assert!(ca.alias_map.is_empty());
+                assert!(ca.join_conditions.is_empty());
+                assert!(ca.hard_filters.is_empty());
+            }
+        }
+        assert_eq!(depends_on_count, 2);
+    }
+
+    #[cfg(feature = "jsp")]
+    #[test]
+    fn should_expand_ibatis_variants_incrementally_across_chunks() {
+        use ogsql_parser::ibatis::parse_mapper_bytes_structured_with_path;
+
+        let xml_a = br#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.demo.MapperA">
+  <select id="findA">
+    SELECT id FROM orders WHERE 1 = 1
+    <if test="status != null">AND status = #{status}</if>
+  </select>
+</mapper>"#;
+        let xml_b = br#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.demo.MapperB">
+  <select id="findB">
+    SELECT id FROM items WHERE 1 = 1
+    <if test="kind != null">AND kind = #{kind}</if>
+  </select>
+</mapper>"#;
+
+        let s_a = crate::parser::ibatis_loader::IbatisStructuredFile {
+            path: PathBuf::new(),
+            result: parse_mapper_bytes_structured_with_path(xml_a, Some("a.xml")),
+            content_hash: String::new(),
+        };
+        let s_b = crate::parser::ibatis_loader::IbatisStructuredFile {
+            path: PathBuf::new(),
+            result: parse_mapper_bytes_structured_with_path(xml_b, Some("b.xml")),
+            content_hash: String::new(),
+        };
+
+        let mut mapper_index = HashMap::new();
+        mapper_index.insert(
+            "com.demo.MapperA.findA".to_string(),
+            petgraph::graph::NodeIndex::new(0),
+        );
+        mapper_index.insert(
+            "com.demo.MapperB.findB".to_string(),
+            petgraph::graph::NodeIndex::new(1),
+        );
+
+        let mut incremental = HashMap::new();
+        GraphBuilder::append_ibatis_structured_variants(
+            std::slice::from_ref(&s_a),
+            &mapper_index,
+            &mut incremental,
+        );
+        GraphBuilder::append_ibatis_structured_variants(
+            std::slice::from_ref(&s_b),
+            &mapper_index,
+            &mut incremental,
+        );
+
+        let mut combined = HashMap::new();
+        GraphBuilder::append_ibatis_structured_variants(&[s_a, s_b], &mapper_index, &mut combined);
+        assert_eq!(incremental, combined);
+        assert!(incremental["com.demo.MapperA.findA"].len() >= 2);
+        assert!(incremental["com.demo.MapperB.findB"].len() >= 2);
+    }
+
+    #[cfg(feature = "jsp")]
+    #[test]
+    fn should_bridge_jsp_to_java_methods_per_chunk_via_bridge_index() {
+        use crate::graph::builder::{GraphBuildContext, JspJavaBridgeIndex};
+        use crate::parser::jsp_loader::load_jsp_string;
+        use ogsql_parser::java::JavaExtractConfig;
+
+        let mut ctx = GraphBuildContext::new();
+        let java_file = PathBuf::from("src/OrderDao.java");
+        let class_idx = ctx.graph.add_node(Node::JavaClass {
+            fqn: "com.demo.OrderDao".to_string(),
+            name: "OrderDao".to_string(),
+            package: Some("com.demo".to_string()),
+            file: java_file.clone(),
+            line: 1,
+        });
+        let method_idx = ctx.graph.add_node(Node::JavaMethod {
+            fqn: "com.demo.OrderDao.loadById".to_string(),
+            class_fqn: "com.demo.OrderDao".to_string(),
+            name: "loadById".to_string(),
+            signature: "loadById(int)".to_string(),
+            file: java_file,
+            line: 5,
+        });
+
+        let mut simple_to_fqn = HashMap::new();
+        simple_to_fqn.insert("OrderDao".to_string(), "com.demo.OrderDao".to_string());
+
+        let config = JavaExtractConfig {
+            extra_sql_methods: vec![],
+            extra_sql_var_patterns: vec![],
+        };
+        let chunk_1 = vec![load_jsp_string(
+            "<% OrderDao.loadById(1); %>".to_string(),
+            std::path::Path::new("/web/list.jsp"),
+            &config,
+        )];
+        let chunk_2 = vec![load_jsp_string(
+            "<% OrderDao dao = new OrderDao(); %>".to_string(),
+            std::path::Path::new("/web/create.jsp"),
+            &config,
+        )];
+
+        let bridge = JspJavaBridgeIndex::from_graph(&ctx.graph);
+        let pages_1 = GraphBuilder::add_jsp_nodes_from_parsed(&chunk_1, &mut ctx);
+        bridge.bridge_chunk(&mut ctx.graph, &chunk_1, &pages_1, &simple_to_fqn);
+        let pages_2 = GraphBuilder::add_jsp_nodes_from_parsed(&chunk_2, &mut ctx);
+        bridge.bridge_chunk(&mut ctx.graph, &chunk_2, &pages_2, &simple_to_fqn);
+
+        assert!(
+            ctx.graph
+                .edges_connecting(pages_1[0], method_idx)
+                .any(|e| matches!(e.weight(), Edge::CallsJava { .. })),
+            "chunk 1 JSP static call must bridge to JavaMethod"
+        );
+        assert!(
+            ctx.graph
+                .edges_connecting(pages_2[0], class_idx)
+                .any(|e| matches!(e.weight(), Edge::CallsJava { .. })),
+            "chunk 2 JSP constructor call must bridge to JavaClass"
+        );
     }
 }
