@@ -141,6 +141,13 @@ impl Project {
 
         let codeweb_dir = self.root.join(".codeweb");
         crate::parse_log::init(&codeweb_dir);
+        struct ParseLogFlushGuard;
+        impl Drop for ParseLogFlushGuard {
+            fn drop(&mut self) {
+                crate::parse_log::flush();
+            }
+        }
+        let _log_flush_guard = ParseLogFlushGuard;
 
         let input_paths: Vec<PathBuf> = if self.config.analysis.paths.is_empty() {
             vec![self.root.clone()]

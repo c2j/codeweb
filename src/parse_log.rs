@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -9,7 +9,9 @@ use std::sync::Mutex;
 /// phase (`builder::create_sql_edges`).
 pub const SLOW_FILE_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(2);
 
-static LOG: Mutex<Option<File>> = Mutex::new(None);
+const LOG_BUF_CAPACITY: usize = 64 * 1024;
+
+static LOG: Mutex<Option<BufWriter<File>>> = Mutex::new(None);
 static WARN_COUNT: Mutex<usize> = Mutex::new(0);
 static ERROR_COUNT: Mutex<usize> = Mutex::new(0);
 
@@ -21,9 +23,13 @@ pub fn init(log_dir: &Path) {
         .write(true)
         .truncate(true)
         .open(&log_path)
-        .ok();
+        .ok()
+        .map(|f| BufWriter::with_capacity(LOG_BUF_CAPACITY, f));
 
     if let Ok(mut guard) = LOG.lock() {
+        if let Some(ref mut prev) = *guard {
+            let _ = prev.flush();
+        }
         *guard = file;
     }
     if let Ok(mut w) = WARN_COUNT.lock() {
@@ -31,6 +37,14 @@ pub fn init(log_dir: &Path) {
     }
     if let Ok(mut e) = ERROR_COUNT.lock() {
         *e = 0;
+    }
+}
+
+pub fn flush() {
+    if let Ok(mut guard) = LOG.lock() {
+        if let Some(ref mut f) = *guard {
+            let _ = f.flush();
+        }
     }
 }
 
@@ -54,18 +68,17 @@ pub fn info(file: &str, message: &str) {
 }
 
 pub fn summary() -> (usize, usize) {
+    flush();
     let w = WARN_COUNT.lock().map(|g| *g).unwrap_or(0);
     let e = ERROR_COUNT.lock().map(|g| *g).unwrap_or(0);
     (w, e)
 }
 
 fn log_entry(level: &str, file: &str, message: &str) {
-    let timestamp = chrono_now();
-    let line = format!("[{}] {} {}: {}\n", level, timestamp, file, message);
-
     if let Ok(mut guard) = LOG.lock() {
         if let Some(ref mut f) = *guard {
-            let _ = f.write_all(line.as_bytes());
+            let timestamp = chrono_now();
+            let _ = writeln!(f, "[{}] {} {}: {}", level, timestamp, file, message);
         }
     }
 }
