@@ -241,3 +241,132 @@ SELECT c1, c2 FROM app.dst_tbl WHERE c1 = 'OK';
         "expected src_b in upstream lineage of dst_tbl, got {upstream_names:?}"
     );
 }
+
+#[test]
+fn should_log_stage_timings_and_rss_observability_in_parse_log() {
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("sql");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    fs::write(
+        src_dir.join("a.sql"),
+        "CREATE OR REPLACE PROCEDURE s.p_obs() AS $$\nBEGIN\n    SELECT * FROM s.t_obs;\nEND;\n$$ LANGUAGE plpgsql;\n",
+    )
+    .unwrap();
+
+    // Library exposes configurable worker stack size (default 16 MiB, clamped to [4, 256] MiB).
+    let default_stack = codeweb::project::configured_worker_stack_size_bytes();
+    assert!(
+        default_stack >= 4 * 1024 * 1024,
+        "worker stack size must be at least 4 MiB, got {default_stack}"
+    );
+
+    let mut project = Project::init_at(tmp.path(), &[src_dir], "issue-202-obs").unwrap();
+    project.analyze().unwrap();
+
+    let log_path = tmp.path().join(".codeweb").join("parse.log");
+    let log = fs::read_to_string(&log_path).expect("parse.log should exist");
+
+    for stage in [
+        "stage=scan",
+        "stage=parse_build",
+        "stage=finalize",
+        "stage=save",
+    ] {
+        assert!(
+            log.contains(stage),
+            "expected parse.log to record {stage}, got:\n{log}"
+        );
+    }
+    assert!(
+        log.contains("elapsed_ms=") && log.contains("rss_mb="),
+        "expected stage lines to include elapsed_ms and rss_mb metrics, got:\n{log}"
+    );
+}
+
+#[test]
+fn should_incrementally_refresh_single_file_on_large_corpus_and_match_full_build() {
+    use codeweb::graph::key::NodeKey;
+    use std::collections::BTreeSet;
+
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("sql");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // 250 files forming a chain + shared target procedure.
+    for i in 0..249 {
+        let sql = format!(
+            "CREATE OR REPLACE PROCEDURE s.p_{i:03}() AS $$\n\
+             BEGIN\n\
+                 CALL s.p_shared();\n\
+             END;\n\
+             $$ LANGUAGE plpgsql;\n"
+        );
+        fs::write(src_dir.join(format!("f_{i:03}.sql")), sql).unwrap();
+    }
+    fs::write(
+        src_dir.join("shared.sql"),
+        "CREATE OR REPLACE PROCEDURE s.p_shared() AS $$\nBEGIN\n    SELECT * FROM s.t_before;\nEND;\n$$ LANGUAGE plpgsql;\n",
+    )
+    .unwrap();
+
+    let mut project =
+        Project::init_at(tmp.path(), &[src_dir.clone()], "issue-202-inc-scale").unwrap();
+    let first = project.analyze().unwrap();
+    assert!(first.is_full_build);
+
+    // Edit only shared.sql (1 out of 250 files).
+    fs::write(
+        src_dir.join("shared.sql"),
+        "CREATE OR REPLACE PROCEDURE s.p_shared() AS $$\nBEGIN\n    SELECT * FROM s.t_after WHERE status = 'OK';\nEND;\n$$ LANGUAGE plpgsql;\n",
+    )
+    .unwrap();
+
+    let mut reopened = Project::find(tmp.path()).unwrap();
+    let second = reopened.analyze().unwrap();
+    assert!(!second.is_up_to_date);
+    assert!(
+        !second.is_full_build,
+        "editing 1 of 250 files must take incremental path"
+    );
+    assert_eq!(second.files_changed, 1);
+    assert_eq!(second.files_unchanged, 249);
+
+    let log_path = tmp.path().join(".codeweb").join("parse.log");
+    let log = fs::read_to_string(&log_path).expect("parse.log should exist");
+    assert!(
+        log.contains("incremental update:") && log.contains("reparsing 1 file(s)"),
+        "expected parse.log to confirm incremental update reparsing 1 file, got:\n{log}"
+    );
+
+    // Verify graph equivalence against a fresh full build on the same final corpus.
+    let fresh_tmp = TempDir::new().unwrap();
+    let mut fresh = Project::init_at(
+        fresh_tmp.path(),
+        std::slice::from_ref(&src_dir),
+        "issue-202-inc-scale",
+    )
+    .unwrap();
+    fresh.analyze().unwrap();
+
+    let inc_store = reopened.load_store().unwrap();
+    let fresh_store = fresh.load_store().unwrap();
+
+    let inc_nodes: BTreeSet<String> = inc_store
+        .graph()
+        .node_indices()
+        .map(|i| NodeKey::from_node(&inc_store.graph()[i]).to_string())
+        .collect();
+    let fresh_nodes: BTreeSet<String> = fresh_store
+        .graph()
+        .node_indices()
+        .map(|i| NodeKey::from_node(&fresh_store.graph()[i]).to_string())
+        .collect();
+    assert_eq!(inc_nodes, fresh_nodes);
+    assert_eq!(
+        inc_store.graph().edge_count(),
+        fresh_store.graph().edge_count()
+    );
+}

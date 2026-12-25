@@ -54,6 +54,37 @@ const STORE_MAGIC: [u8; 9] = *b"CWEBSTORE";
 /// `column_refs`/`alias_map` and write-only fields on read `TableAccess` edges
 /// (issue #202 Tier 2). v16 stores are rejected (re-analyze to rebuild).
 pub const STORE_VERSION: u32 = 17;
+/// An incoming edge crossing from a surviving (unchanged) node into an evicted
+/// (modified/deleted) node, stashed so incremental analysis can re-attach it
+/// once dirty files are reparsed.
+#[derive(Debug, Clone)]
+pub struct StashedBoundaryEdge {
+    pub src_key: NodeKey,
+    pub dst_key: NodeKey,
+    pub dst_node: Node,
+    pub edge: crate::graph::Edge,
+}
+
+/// Surviving `sql_fingerprint_index` and `lock_clause_index` entries keyed by
+/// `NodeKey` so petgraph `swap_remove` during node eviction never invalidates them.
+#[derive(Debug, Clone, Default)]
+pub struct PreservedSqlIndexes {
+    pub sql_fingerprints: HashMap<String, Vec<(NodeKey, String)>>,
+    pub lock_clauses: HashMap<String, Vec<(NodeKey, String)>>,
+}
+
+/// Surviving state produced by evicting dirty files from an existing `GraphStore`.
+#[derive(Debug)]
+pub struct IncrementalSnapshot {
+    pub graph: CodeGraph,
+    pub manifest: HashMap<PathBuf, FileRecord>,
+    pub procedure_predicates: HashMap<String, Vec<crate::parser::PlPredicate>>,
+    pub routine_parameters: HashMap<String, Vec<crate::parser::RoutineParameter>>,
+    pub preserved_indexes: PreservedSqlIndexes,
+    pub stashed_edges: Vec<StashedBoundaryEdge>,
+    pub expanded_evict_paths: HashSet<PathBuf>,
+}
+
 /// Pre-computed lightweight summary of a graph node for fast listing/filtering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeSummary {
@@ -243,114 +274,411 @@ impl GraphStore {
     fn build_sql_fingerprint_index(graph: &CodeGraph) -> HashMap<String, Vec<(NodeIndex, String)>> {
         let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
         for idx in graph.node_indices() {
-            match &graph[idx] {
-                Node::MappedStatement {
-                    sql: Some(sql_text),
-                    namespace,
-                    statement_id,
-                    ..
-                } => {
-                    let fp = sql_match::sql_fingerprint(sql_text);
-                    let display_key = format!("mapper:{}.{}", namespace, statement_id);
-                    index.entry(fp).or_default().push((idx, display_key));
-                }
-                Node::JavaSql {
-                    sql: Some(sql_text),
-                    class_name,
-                    method_name,
-                    line,
-                    ..
-                } => {
-                    let fp = sql_match::sql_fingerprint(sql_text);
-                    let ctx = match (class_name, method_name) {
-                        (Some(c), Some(m)) => format!("{}.{}", c, m),
-                        (Some(c), None) => c.clone(),
-                        (None, Some(m)) => m.clone(),
-                        (None, None) => "?".to_string(),
-                    };
-                    let display_key = format!("javasql:{}:{}", ctx, line);
-                    index.entry(fp).or_default().push((idx, display_key));
-                }
-                Node::Procedure { id, body_sql, .. } => {
-                    if body_sql.is_empty() {
-                        continue;
-                    }
-                    let display_key = format!("proc:{}", id);
-                    for sql in body_sql {
-                        let fp = sql_match::sql_fingerprint(&sql.sql_text);
-                        index
-                            .entry(fp)
-                            .or_default()
-                            .push((idx, display_key.clone()));
-                    }
-                }
-                Node::Function { id, body_sql, .. } => {
-                    if body_sql.is_empty() {
-                        continue;
-                    }
-                    let display_key = format!("func:{}", id);
-                    for sql in body_sql {
-                        let fp = sql_match::sql_fingerprint(&sql.sql_text);
-                        index
-                            .entry(fp)
-                            .or_default()
-                            .push((idx, display_key.clone()));
-                    }
-                }
-                _ => {}
-            }
+            Self::index_sql_fingerprint_for_node(graph, idx, &mut index);
         }
         index
+    }
+
+    fn index_sql_fingerprint_for_node(
+        graph: &CodeGraph,
+        idx: NodeIndex,
+        index: &mut HashMap<String, Vec<(NodeIndex, String)>>,
+    ) {
+        match &graph[idx] {
+            Node::MappedStatement {
+                sql: Some(sql_text),
+                namespace,
+                statement_id,
+                ..
+            } => {
+                let fp = sql_match::sql_fingerprint(sql_text);
+                let display_key = format!("mapper:{}.{}", namespace, statement_id);
+                index.entry(fp).or_default().push((idx, display_key));
+            }
+            Node::JavaSql {
+                sql: Some(sql_text),
+                class_name,
+                method_name,
+                line,
+                ..
+            } => {
+                let fp = sql_match::sql_fingerprint(sql_text);
+                let ctx = match (class_name, method_name) {
+                    (Some(c), Some(m)) => format!("{}.{}", c, m),
+                    (Some(c), None) => c.clone(),
+                    (None, Some(m)) => m.clone(),
+                    (None, None) => "?".to_string(),
+                };
+                let display_key = format!("javasql:{}:{}", ctx, line);
+                index.entry(fp).or_default().push((idx, display_key));
+            }
+            Node::Procedure { id, body_sql, .. } => {
+                if body_sql.is_empty() {
+                    return;
+                }
+                let display_key = format!("proc:{}", id);
+                for sql in body_sql {
+                    let fp = sql_match::sql_fingerprint(&sql.sql_text);
+                    index
+                        .entry(fp)
+                        .or_default()
+                        .push((idx, display_key.clone()));
+                }
+            }
+            Node::Function { id, body_sql, .. } => {
+                if body_sql.is_empty() {
+                    return;
+                }
+                let display_key = format!("func:{}", id);
+                for sql in body_sql {
+                    let fp = sql_match::sql_fingerprint(&sql.sql_text);
+                    index
+                        .entry(fp)
+                        .or_default()
+                        .push((idx, display_key.clone()));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn build_lock_clause_index(graph: &CodeGraph) -> HashMap<String, Vec<(NodeIndex, String)>> {
         let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
         for idx in graph.node_indices() {
-            let (display_key, sql_texts): (String, Vec<&str>) = match &graph[idx] {
-                Node::MappedStatement {
-                    sql: Some(sql_text),
-                    namespace,
-                    statement_id,
-                    ..
-                } => (
-                    format!("mapper:{}.{}", namespace, statement_id),
-                    vec![sql_text.as_str()],
-                ),
-                Node::JavaSql {
-                    sql: Some(sql_text),
-                    class_name,
-                    method_name,
-                    line,
-                    ..
-                } => {
-                    let ctx = match (class_name, method_name) {
-                        (Some(c), Some(m)) => format!("{}.{}", c, m),
-                        (Some(c), None) => c.clone(),
-                        (None, Some(m)) => m.clone(),
-                        (None, None) => "?".to_string(),
-                    };
-                    (format!("javasql:{}:{}", ctx, line), vec![sql_text.as_str()])
+            Self::index_lock_clause_for_node(graph, idx, &mut index);
+        }
+        index
+    }
+
+    fn index_lock_clause_for_node(
+        graph: &CodeGraph,
+        idx: NodeIndex,
+        index: &mut HashMap<String, Vec<(NodeIndex, String)>>,
+    ) {
+        let (display_key, sql_texts): (String, Vec<&str>) = match &graph[idx] {
+            Node::MappedStatement {
+                sql: Some(sql_text),
+                namespace,
+                statement_id,
+                ..
+            } => (
+                format!("mapper:{}.{}", namespace, statement_id),
+                vec![sql_text.as_str()],
+            ),
+            Node::JavaSql {
+                sql: Some(sql_text),
+                class_name,
+                method_name,
+                line,
+                ..
+            } => {
+                let ctx = match (class_name, method_name) {
+                    (Some(c), Some(m)) => format!("{}.{}", c, m),
+                    (Some(c), None) => c.clone(),
+                    (None, Some(m)) => m.clone(),
+                    (None, None) => "?".to_string(),
+                };
+                (format!("javasql:{}:{}", ctx, line), vec![sql_text.as_str()])
+            }
+            Node::Procedure { id, body_sql, .. } => (
+                format!("proc:{}", id),
+                body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
+            ),
+            Node::Function { id, body_sql, .. } => (
+                format!("func:{}", id),
+                body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
+            ),
+            _ => return,
+        };
+        for sql in sql_texts {
+            if let Some(kind) = sql_match::detect_lock_clause_in_sql(sql) {
+                index
+                    .entry(kind.index_key().to_string())
+                    .or_default()
+                    .push((idx, display_key.clone()));
+            }
+        }
+    }
+
+    /// Evict nodes/edges belonging to `dirty_paths` (plus package spec/body peer
+    /// files sharing a `Node::Package`), stash incoming boundary edges from
+    /// surviving nodes, prune orphaned implicit/unresolved/builtin nodes, and
+    /// preserve surviving SQL/lock indexes keyed by `NodeKey`.
+    pub fn prepare_incremental_update(
+        mut self,
+        dirty_paths: &HashSet<PathBuf>,
+    ) -> IncrementalSnapshot {
+        use crate::parser::fingerprint::canonical_key;
+
+        let mut expanded_evict_paths = dirty_paths.clone();
+        let mut expanded_evict_canon: HashSet<PathBuf> = expanded_evict_paths
+            .iter()
+            .map(|p| canonical_key(p))
+            .collect();
+        let is_evicted_path = |p: &Path, exact: &HashSet<PathBuf>, canon: &HashSet<PathBuf>| {
+            exact.contains(p) || canon.contains(&canonical_key(p))
+        };
+
+        for pkg_idx in self.graph.node_indices() {
+            if !matches!(&self.graph[pkg_idx], Node::Package { .. }) {
+                continue;
+            }
+            let mut peer_files: HashSet<PathBuf> = HashSet::new();
+            if let Some(f) = node_source_file(&self.graph[pkg_idx]) {
+                peer_files.insert(f);
+            }
+            for edge_ref in self
+                .graph
+                .edges_directed(pkg_idx, petgraph::Direction::Outgoing)
+            {
+                if matches!(edge_ref.weight(), crate::graph::Edge::ContainsRoutine) {
+                    if let Some(f) = node_source_file(&self.graph[edge_ref.target()]) {
+                        peer_files.insert(f);
+                    }
                 }
-                Node::Procedure { id, body_sql, .. } => (
-                    format!("proc:{}", id),
-                    body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
-                ),
-                Node::Function { id, body_sql, .. } => (
-                    format!("func:{}", id),
-                    body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
-                ),
-                _ => continue,
-            };
-            for sql in sql_texts {
-                if let Some(kind) = sql_match::detect_lock_clause_in_sql(sql) {
-                    index
-                        .entry(kind.index_key().to_string())
-                        .or_default()
-                        .push((idx, display_key.clone()));
+            }
+            if peer_files
+                .iter()
+                .any(|p| is_evicted_path(p, &expanded_evict_paths, &expanded_evict_canon))
+            {
+                for peer in peer_files {
+                    expanded_evict_canon.insert(canonical_key(&peer));
+                    expanded_evict_paths.insert(peer);
                 }
             }
         }
-        index
+
+        let mut evict_nodes: HashSet<NodeIndex> = HashSet::new();
+        let mut evicted_key_strings: HashSet<String> = HashSet::new();
+        for idx in self.graph.node_indices() {
+            let node = &self.graph[idx];
+            if matches!(node, Node::BuiltinFunction { .. } | Node::Unresolved { .. }) {
+                continue;
+            }
+            if let Some(file) = node_source_file(node) {
+                if is_evicted_path(&file, &expanded_evict_paths, &expanded_evict_canon) {
+                    evict_nodes.insert(idx);
+                    evicted_key_strings.insert(NodeKey::from_node(node).to_string());
+                }
+            }
+        }
+
+        let mut preserved_fingerprints: HashMap<String, Vec<(NodeKey, String)>> = HashMap::new();
+        for (fp, entries) in self.sql_fingerprint_index {
+            let kept: Vec<(NodeKey, String)> = entries
+                .into_iter()
+                .filter_map(|(idx, display)| {
+                    if evict_nodes.contains(&idx) {
+                        return None;
+                    }
+                    let node = self.graph.node_weight(idx)?;
+                    Some((NodeKey::from_node(node), display))
+                })
+                .collect();
+            if !kept.is_empty() {
+                preserved_fingerprints.insert(fp, kept);
+            }
+        }
+
+        let mut preserved_locks: HashMap<String, Vec<(NodeKey, String)>> = HashMap::new();
+        for (kind, entries) in self.lock_clause_index {
+            let kept: Vec<(NodeKey, String)> = entries
+                .into_iter()
+                .filter_map(|(idx, display)| {
+                    if evict_nodes.contains(&idx) {
+                        return None;
+                    }
+                    let node = self.graph.node_weight(idx)?;
+                    Some((NodeKey::from_node(node), display))
+                })
+                .collect();
+            if !kept.is_empty() {
+                preserved_locks.insert(kind, kept);
+            }
+        }
+
+        self.procedure_predicates
+            .retain(|k, _| !evicted_key_strings.contains(k));
+        self.routine_parameters
+            .retain(|k, _| !evicted_key_strings.contains(k));
+
+        let mut stashed_edges: Vec<StashedBoundaryEdge> = Vec::new();
+        let mut dirty_file_edges: Vec<petgraph::graph::EdgeIndex> = Vec::new();
+        for edge_idx in self.graph.edge_indices() {
+            let Some((src, dst)) = self.graph.edge_endpoints(edge_idx) else {
+                continue;
+            };
+            let edge_from_dirty_file = edge_source_file(&self.graph[edge_idx])
+                .is_some_and(|p| is_evicted_path(p, &expanded_evict_paths, &expanded_evict_canon));
+            if edge_from_dirty_file {
+                dirty_file_edges.push(edge_idx);
+                continue;
+            }
+            if !evict_nodes.contains(&src) && evict_nodes.contains(&dst) {
+                stashed_edges.push(StashedBoundaryEdge {
+                    src_key: NodeKey::from_node(&self.graph[src]),
+                    dst_key: NodeKey::from_node(&self.graph[dst]),
+                    dst_node: self.graph[dst].clone(),
+                    edge: self.graph[edge_idx].clone(),
+                });
+            }
+        }
+
+        crate::graph::remove_edges_descending(&mut self.graph, dirty_file_edges);
+
+        // Descending index order keeps every pending NodeIndex valid under petgraph swap-remove.
+        let mut evict_list: Vec<NodeIndex> = evict_nodes.into_iter().collect();
+        evict_list.sort_unstable_by_key(|a| std::cmp::Reverse(a.index()));
+        for idx in evict_list {
+            self.graph.remove_node(idx);
+        }
+
+        loop {
+            let mut orphans: Vec<NodeIndex> = self
+                .graph
+                .node_indices()
+                .filter(|&idx| {
+                    let is_prunable = matches!(
+                        &self.graph[idx],
+                        Node::Unresolved { .. }
+                            | Node::BuiltinFunction { .. }
+                            | Node::Table {
+                                explicit: false,
+                                location: None,
+                                ..
+                            }
+                            | Node::View {
+                                explicit: false,
+                                location: None,
+                                ..
+                            }
+                            | Node::Sequence {
+                                explicit: false,
+                                location: None,
+                                ..
+                            }
+                    );
+                    if !is_prunable {
+                        return false;
+                    }
+                    self.graph
+                        .neighbors_directed(idx, petgraph::Direction::Incoming)
+                        .next()
+                        .is_none()
+                        && self
+                            .graph
+                            .neighbors_directed(idx, petgraph::Direction::Outgoing)
+                            .next()
+                            .is_none()
+                })
+                .collect();
+            if orphans.is_empty() {
+                break;
+            }
+            orphans.sort_unstable_by_key(|a| std::cmp::Reverse(a.index()));
+            for idx in orphans {
+                self.graph.remove_node(idx);
+            }
+        }
+
+        IncrementalSnapshot {
+            graph: self.graph,
+            manifest: self.manifest,
+            procedure_predicates: self.procedure_predicates,
+            routine_parameters: self.routine_parameters,
+            preserved_indexes: PreservedSqlIndexes {
+                sql_fingerprints: preserved_fingerprints,
+                lock_clauses: preserved_locks,
+            },
+            stashed_edges,
+            expanded_evict_paths,
+        }
+    }
+
+    /// Reconstruct a `GraphStore` after incremental graph updates: rebuilds
+    /// linear derived graph indexes, remaps preserved SQL/lock indexes by
+    /// `NodeKey`, and indexes only nodes belonging to `reindexed_files`.
+    pub fn from_incremental_graph(
+        project_name: &str,
+        graph: CodeGraph,
+        preserved_indexes: PreservedSqlIndexes,
+        reindexed_files: &HashSet<PathBuf>,
+        procedure_predicates: HashMap<String, Vec<crate::parser::PlPredicate>>,
+        routine_parameters: HashMap<String, Vec<crate::parser::RoutineParameter>>,
+        manifest: HashMap<PathBuf, FileRecord>,
+    ) -> Self {
+        let now = timestamp_ms();
+        let mut store = Self {
+            version: STORE_VERSION,
+            project_name: project_name.to_string(),
+            created_at: now,
+            updated_at: now,
+            graph,
+            node_key_index: HashMap::new(),
+            node_summaries: Vec::new(),
+            file_nodes: HashMap::new(),
+            manifest,
+            type_tag_index: HashMap::new(),
+            name_index: Vec::new(),
+            schema_index: HashMap::new(),
+            edge_category_index: HashMap::new(),
+            sql_fingerprint_index: HashMap::new(),
+            lock_clause_index: HashMap::new(),
+            procedure_predicates,
+            routine_parameters,
+        };
+        store.rebuild_graph_indexes();
+
+        for (fp, entries) in preserved_indexes.sql_fingerprints {
+            for (key, display) in entries {
+                if let Some(&idx) = store.node_key_index.get(&key) {
+                    store
+                        .sql_fingerprint_index
+                        .entry(fp.clone())
+                        .or_default()
+                        .push((idx, display));
+                }
+            }
+        }
+        for (kind, entries) in preserved_indexes.lock_clauses {
+            for (key, display) in entries {
+                if let Some(&idx) = store.node_key_index.get(&key) {
+                    store
+                        .lock_clause_index
+                        .entry(kind.clone())
+                        .or_default()
+                        .push((idx, display));
+                }
+            }
+        }
+
+        if !reindexed_files.is_empty() {
+            let reindexed_canon: HashSet<PathBuf> = reindexed_files
+                .iter()
+                .map(|p| crate::parser::fingerprint::canonical_key(p))
+                .collect();
+            for idx in store.graph.node_indices() {
+                if let Some(file) = node_source_file(&store.graph[idx]) {
+                    if reindexed_files.contains(&file)
+                        || reindexed_canon
+                            .contains(&crate::parser::fingerprint::canonical_key(&file))
+                    {
+                        Self::index_sql_fingerprint_for_node(
+                            &store.graph,
+                            idx,
+                            &mut store.sql_fingerprint_index,
+                        );
+                        Self::index_lock_clause_for_node(
+                            &store.graph,
+                            idx,
+                            &mut store.lock_clause_index,
+                        );
+                    }
+                }
+            }
+        }
+
+        store
     }
 
     pub fn set_procedure_predicates(
@@ -1702,6 +2030,33 @@ pub fn node_source_file(node: &Node) -> Option<PathBuf> {
         Node::Custom { location, .. } => location.as_ref().map(|l| l.file.to_path_buf()),
         Node::JspPage { path, .. } => Some(path.clone()),
         Node::JspSql { file, .. } => Some(file.clone()),
+    }
+}
+
+fn edge_source_file(edge: &crate::graph::Edge) -> Option<&Path> {
+    match edge {
+        crate::graph::Edge::DirectCall { location, .. }
+        | crate::graph::Edge::DynamicCall { location, .. }
+        | crate::graph::Edge::CallsProcedure { location }
+        | crate::graph::Edge::InvokesMapper { location }
+        | crate::graph::Edge::CallsJava { location }
+        | crate::graph::Edge::UsesBuiltinFunction { location }
+        | crate::graph::Edge::Extends { location }
+        | crate::graph::Edge::Implements { location }
+        | crate::graph::Edge::TableAccess { location, .. }
+        | crate::graph::Edge::DependsOn { location, .. }
+        | crate::graph::Edge::TriggersRoutine { location }
+        | crate::graph::Edge::ReferencesType { location }
+        | crate::graph::Edge::UsesSequence { location }
+        | crate::graph::Edge::IndexesTable { location }
+        | crate::graph::Edge::AliasesObject { location }
+        | crate::graph::Edge::AnchorsOn { location, .. } => Some(location.file.as_path()),
+        crate::graph::Edge::CustomEdge { location, .. } => {
+            location.as_ref().map(|l| l.file.as_path())
+        }
+        crate::graph::Edge::ContainsMethod
+        | crate::graph::Edge::ContainsSql
+        | crate::graph::Edge::ContainsRoutine => None,
     }
 }
 
@@ -7171,6 +7526,260 @@ mod tests {
             assert_eq!(loaded.edges_by_category("dataflow").len(), 1);
             assert_eq!(loaded.sql_fingerprint_index().len(), 1);
             assert_eq!(loaded.lock_clause_index().len(), 1);
+        }
+    }
+
+    #[test]
+    fn should_evict_dirty_files_stash_boundary_edges_and_preserve_unchanged_sql_indexes() {
+        let a_file = Arc::new(PathBuf::from("a.sql"));
+        let b_file = Arc::new(PathBuf::from("b.sql"));
+        let pkg_spec_file = Arc::new(PathBuf::from("pkg_spec.sql"));
+
+        let loc_a = crate::graph::SourceLocation {
+            file: a_file.clone(),
+            line: 1,
+        };
+        let loc_b = crate::graph::SourceLocation {
+            file: b_file.clone(),
+            line: 1,
+        };
+        let loc_spec = crate::graph::SourceLocation {
+            file: pkg_spec_file.clone(),
+            line: 1,
+        };
+
+        let mut graph = CodeGraph::new();
+        let proc_a = graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: Some("s".to_string()),
+                package: None,
+                name: "proc_a".to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: loc_a.clone(),
+            partial: false,
+            body_sql: vec![crate::graph::ProcedureBodySql {
+                sql_text: "SELECT id FROM t_a FOR UPDATE".to_string(),
+                kind: "SELECT".to_string(),
+                line: Some(3),
+            }],
+        });
+        let proc_b = graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: Some("s".to_string()),
+                package: None,
+                name: "proc_b".to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: loc_b.clone(),
+            partial: false,
+            body_sql: vec![crate::graph::ProcedureBodySql {
+                sql_text: "SELECT name FROM t_b FOR SHARE".to_string(),
+                kind: "SELECT".to_string(),
+                line: Some(3),
+            }],
+        });
+        let table_a = graph.add_node(Node::Table {
+            schema: Some("s".to_string()),
+            name: "t_a".to_string(),
+            explicit: true,
+            system: false,
+            location: Some(loc_a.clone()),
+            columns: Box::new(vec![]),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        });
+        let pkg_demo = graph.add_node(Node::Package {
+            schema: Some("s".to_string()),
+            name: "pkg_demo".to_string(),
+            location: loc_spec.clone(),
+        });
+        let proc_pkg = graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: Some("s".to_string()),
+                package: Some("pkg_demo".to_string()),
+                name: "p_inner".to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: loc_a.clone(),
+            partial: false,
+            body_sql: Vec::new(),
+        });
+        let builtin_substr = graph.add_node(Node::BuiltinFunction {
+            name: "substr".to_string(),
+            category: "String".to_string(),
+            domain: "SQL".to_string(),
+            location: loc_a.clone(),
+        });
+        let orphan_unresolved = graph.add_node(Node::Unresolved {
+            raw_expr: Box::new("only_from_a".to_string()),
+            context: Box::new("proc:s.proc_a".to_string()),
+        });
+        let orphan_implicit_tbl = graph.add_node(Node::Table {
+            schema: Some("s".to_string()),
+            name: "only_from_a_tbl".to_string(),
+            explicit: false,
+            system: false,
+            location: None,
+            columns: Box::new(vec![]),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        });
+
+        graph.add_edge(pkg_demo, proc_pkg, crate::graph::Edge::ContainsRoutine);
+        graph.add_edge(
+            proc_b,
+            proc_a,
+            crate::graph::Edge::DirectCall {
+                scope: crate::graph::CallScope::External,
+                location: loc_b.clone(),
+            },
+        );
+        graph.add_edge(
+            proc_b,
+            table_a,
+            crate::graph::Edge::TableAccess {
+                flow_kind: crate::graph::DataFlowKind::DmlAccess,
+                modes: crate::graph::AccessMode::Read,
+                write_kinds: HashSet::new(),
+                location: loc_b.clone(),
+                column_analysis: None,
+            },
+        );
+        graph.add_edge(
+            proc_b,
+            builtin_substr,
+            crate::graph::Edge::UsesBuiltinFunction {
+                location: loc_b.clone(),
+            },
+        );
+        graph.add_edge(
+            proc_a,
+            orphan_unresolved,
+            crate::graph::Edge::DirectCall {
+                scope: crate::graph::CallScope::External,
+                location: loc_a.clone(),
+            },
+        );
+        graph.add_edge(
+            proc_a,
+            orphan_implicit_tbl,
+            crate::graph::Edge::TableAccess {
+                flow_kind: crate::graph::DataFlowKind::DmlAccess,
+                modes: crate::graph::AccessMode::Read,
+                write_kinds: HashSet::new(),
+                location: loc_a.clone(),
+                column_analysis: None,
+            },
+        );
+
+        let key_a = NodeKey::from_node(&graph[proc_a]).to_string();
+        let key_b = NodeKey::from_node(&graph[proc_b]).to_string();
+
+        let mut store = GraphStore::from_graph("inc-evict", graph);
+        store.set_routine_parameters(HashMap::from([
+            (key_a.clone(), vec![param("p_a")]),
+            (key_b.clone(), vec![param("p_b")]),
+        ]));
+
+        let dirty = HashSet::from([PathBuf::from("a.sql")]);
+        let snapshot = store.prepare_incremental_update(&dirty);
+
+        // Package peer expansion: modifying a.sql (package body) must also include pkg_spec.sql.
+        assert!(snapshot
+            .expanded_evict_paths
+            .contains(&PathBuf::from("a.sql")));
+        assert!(snapshot
+            .expanded_evict_paths
+            .contains(&PathBuf::from("pkg_spec.sql")));
+
+        // Surviving nodes: proc_b and shared BuiltinFunction("substr") only.
+        assert_eq!(snapshot.graph.node_count(), 2);
+        assert!(snapshot
+            .graph
+            .node_weights()
+            .any(|n| matches!(n, Node::Procedure { id, .. } if id.name == "proc_b")));
+        assert!(snapshot
+            .graph
+            .node_weights()
+            .any(|n| matches!(n, Node::BuiltinFunction { name, .. } if name == "substr")));
+
+        // Incoming boundary edges from proc_b -> proc_a and proc_b -> table_a must be stashed.
+        assert_eq!(snapshot.stashed_edges.len(), 2);
+        assert!(snapshot
+            .stashed_edges
+            .iter()
+            .any(|e| matches!(e.edge, crate::graph::Edge::DirectCall { .. })));
+        assert!(snapshot
+            .stashed_edges
+            .iter()
+            .any(|e| matches!(e.edge, crate::graph::Edge::TableAccess { .. })));
+
+        // Routine side-tables keep proc_b and evict proc_a.
+        assert!(!snapshot.routine_parameters.contains_key(&key_a));
+        assert!(snapshot.routine_parameters.contains_key(&key_b));
+
+        // Preserved SQL/lock indexes retain proc_b (FOR SHARE) and drop proc_a (FOR UPDATE).
+        assert_eq!(snapshot.preserved_indexes.lock_clauses.len(), 1);
+        assert!(snapshot
+            .preserved_indexes
+            .lock_clauses
+            .contains_key("for_share"));
+        assert!(!snapshot
+            .preserved_indexes
+            .lock_clauses
+            .contains_key("for_update"));
+        assert_eq!(snapshot.preserved_indexes.sql_fingerprints.len(), 1);
+
+        // Rebuilding store incrementally remaps preserved indexes to new NodeIndex and indexes only reindexed files.
+        let mut updated_graph = snapshot.graph;
+        updated_graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: Some("s".to_string()),
+                package: None,
+                name: "proc_a_v2".to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: loc_a,
+            partial: false,
+            body_sql: vec![crate::graph::ProcedureBodySql {
+                sql_text: "SELECT id FROM t_a_v2 FOR NO KEY UPDATE".to_string(),
+                kind: "SELECT".to_string(),
+                line: Some(3),
+            }],
+        });
+        let reindexed = HashSet::from([PathBuf::from("a.sql")]);
+        let rebuilt = GraphStore::from_incremental_graph(
+            "inc-evict",
+            updated_graph,
+            snapshot.preserved_indexes,
+            &reindexed,
+            snapshot.procedure_predicates,
+            snapshot.routine_parameters,
+            snapshot.manifest,
+        );
+        assert!(rebuilt.lock_clause_index().contains_key("for_share"));
+        assert!(rebuilt
+            .lock_clause_index()
+            .contains_key("for_no_key_update"));
+        assert!(!rebuilt.lock_clause_index().contains_key("for_update"));
+        assert_eq!(rebuilt.sql_fingerprint_index().len(), 2);
+        // Every NodeIndex stored in lock_clause_index must point to the right surviving node.
+        for entries in rebuilt.lock_clause_index().values() {
+            for (idx, display) in entries {
+                assert_eq!(
+                    NodeKey::from_node(&rebuilt.graph()[*idx]).to_string(),
+                    *display
+                );
+            }
         }
     }
 

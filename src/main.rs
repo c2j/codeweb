@@ -861,11 +861,12 @@ fn main() {
     //
     // Windows main thread default stack = 1 MB (Linux/macOS = 8 MB).
     // ogsql-parser uses a recursive descent walker that recurses deeply on
-    // PL/pgSQL with nested SELECT/subquery expressions, which overflows the
-    // 1 MB stack on Windows (regress_where_subquery). 8 MB matches the Unix
-    // default and is shared with rayon worker threads via WORKER_STACK_SIZE.
+    // PL/pgSQL with nested SELECT/subquery expressions. Shared with rayon
+    // worker threads via project::configured_worker_stack_size_bytes()
+    // (default 16 MiB, overridable via CODEWEB_STACK_SIZE_MB).
+    let stack_size = project::configured_worker_stack_size_bytes();
     let exit_code = std::thread::Builder::new()
-        .stack_size(WORKER_STACK_SIZE)
+        .stack_size(stack_size)
         .spawn(|| {
             if let Err(e) = run() {
                 eprintln!("error: {}", e);
@@ -881,18 +882,17 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
-
 fn init_thread_pool(cli_threads: Option<usize>) {
     let threads = resolve_thread_count(cli_threads);
+    let stack_size = project::configured_worker_stack_size_bytes();
 
     let builder = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|idx| format!("codeweb-worker-{idx}"))
-        .spawn_handler(|thread| {
+        .spawn_handler(move |thread| {
             std::thread::Builder::new()
                 .name(thread.name().unwrap_or_default().to_string())
-                .stack_size(WORKER_STACK_SIZE)
+                .stack_size(stack_size)
                 .spawn(move || {
                     #[cfg(target_os = "macos")]
                     {

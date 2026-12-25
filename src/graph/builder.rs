@@ -179,6 +179,115 @@ impl GraphBuildContext {
             deferred_column_comments: Vec::new(),
         }
     }
+
+    /// Seed a `GraphBuildContext` from a surviving `CodeGraph` and routine
+    /// side-tables so dirty files can be parsed and merged incrementally.
+    pub fn from_existing(
+        graph: CodeGraph,
+        procedure_predicates: HashMap<String, Vec<crate::parser::PlPredicate>>,
+        routine_parameters: HashMap<String, Vec<crate::parser::RoutineParameter>>,
+    ) -> Self {
+        let mut ctx = Self {
+            graph,
+            proc_index: HashMap::new(),
+            package_index: HashMap::new(),
+            mapper_index: HashMap::new(),
+            table_index: HashMap::new(),
+            type_index: HashMap::new(),
+            sequence_index: HashMap::new(),
+            inferred_sequence_index: HashMap::new(),
+            builtin_index: HashMap::new(),
+            procedure_predicates,
+            routine_parameters,
+            deferred_column_comments: Vec::new(),
+        };
+
+        for idx in ctx.graph.node_indices() {
+            match &ctx.graph[idx] {
+                Node::Procedure { id, .. } | Node::Function { id, .. } => {
+                    ctx.proc_index.insert(id.normalized(), idx);
+                }
+                Node::Package { schema, name, .. } => {
+                    let key = normalize_object_key(schema.as_deref(), name);
+                    ctx.package_index.insert(key, idx);
+                }
+                Node::MappedStatement {
+                    namespace,
+                    statement_id,
+                    ..
+                } => {
+                    ctx.mapper_index
+                        .insert(format!("{}.{}", namespace, statement_id), idx);
+                }
+                Node::Table {
+                    schema,
+                    name,
+                    explicit,
+                    ..
+                } => {
+                    let full_key = normalize_table_key(schema.as_deref(), name);
+                    if *explicit {
+                        ctx.table_index.insert(full_key, idx);
+                    } else {
+                        ctx.table_index.entry(full_key).or_insert(idx);
+                    }
+                    if schema.is_some() {
+                        ctx.table_index.entry(name.to_lowercase()).or_insert(idx);
+                    }
+                }
+                Node::View {
+                    schema,
+                    name,
+                    explicit,
+                    ..
+                } => {
+                    let full_key = normalize_table_key(schema.as_deref(), name);
+                    if *explicit {
+                        ctx.table_index.insert(full_key, idx);
+                    } else {
+                        ctx.table_index.entry(full_key).or_insert(idx);
+                    }
+                    if schema.is_some() {
+                        ctx.table_index.entry(name.to_lowercase()).or_insert(idx);
+                    }
+                }
+                Node::MaterializedView { schema, name, .. } => {
+                    let full_key = normalize_table_key(schema.as_deref(), name);
+                    ctx.table_index.insert(full_key, idx);
+                    if schema.is_some() {
+                        ctx.table_index.entry(name.to_lowercase()).or_insert(idx);
+                    }
+                }
+                Node::Type { schema, name, .. } => {
+                    let short_key = normalize_object_key(None, name);
+                    let full_key = normalize_object_key(schema.as_deref(), name);
+                    ctx.type_index.entry(short_key).or_insert(idx);
+                    ctx.type_index.insert(full_key, idx);
+                }
+                Node::Sequence {
+                    schema,
+                    name,
+                    explicit,
+                    ..
+                } => {
+                    let short_key = normalize_object_key(None, name);
+                    let full_key = normalize_object_key(schema.as_deref(), name);
+                    if *explicit {
+                        ctx.sequence_index.entry(short_key).or_insert(idx);
+                        ctx.sequence_index.insert(full_key, idx);
+                    } else {
+                        ctx.inferred_sequence_index.insert(full_key, idx);
+                    }
+                }
+                Node::BuiltinFunction { name, .. } => {
+                    ctx.builtin_index.insert(name.to_lowercase(), idx);
+                }
+                _ => {}
+            }
+        }
+
+        ctx
+    }
 }
 
 /// A call extracted from a SQL statement (XML-mapper / Java / JSP path).
@@ -651,6 +760,163 @@ impl GraphBuilder {
         Self::drop_identical_duplicate_edges(&mut ctx.graph);
     }
 
+    /// Re-attach incoming boundary edges stashed before incremental eviction.
+    ///
+    /// If the target symbol survived or was recreated during reparse, the edge
+    /// reconnects directly; if the target was deleted or renamed, routine calls
+    /// fall back to `Node::Unresolved` (so `finalize_graph` can re-resolve if
+    /// another schema defines it) and table/sequence references demote cleanly
+    /// to implicit nodes.
+    pub fn restore_stashed_boundary_edges(
+        ctx: &mut GraphBuildContext,
+        stashed: Vec<crate::graph::store::StashedBoundaryEdge>,
+    ) {
+        if stashed.is_empty() {
+            return;
+        }
+        let mut key_to_idx: HashMap<crate::graph::key::NodeKey, petgraph::graph::NodeIndex> = ctx
+            .graph
+            .node_indices()
+            .map(|idx| (crate::graph::key::NodeKey::from_node(&ctx.graph[idx]), idx))
+            .collect();
+
+        for item in stashed {
+            let Some(&src_idx) = key_to_idx.get(&item.src_key) else {
+                continue;
+            };
+            if let Some(&dst_idx) = key_to_idx.get(&item.dst_key) {
+                ctx.graph.add_edge(src_idx, dst_idx, item.edge);
+                continue;
+            }
+
+            match (&item.dst_node, &item.edge) {
+                (
+                    Node::Procedure { id, .. } | Node::Function { id, .. },
+                    Edge::DirectCall { .. }
+                    | Edge::CallsProcedure { .. }
+                    | Edge::TriggersRoutine { .. }
+                    | Edge::DynamicCall { .. },
+                ) => {
+                    let raw_expr = match &item.edge {
+                        Edge::DynamicCall { raw_expr, .. } => raw_expr.clone(),
+                        _ => id.to_string(),
+                    };
+                    let context = match &ctx.graph[src_idx] {
+                        Node::Procedure { id, .. } | Node::Function { id, .. } => id.to_string(),
+                        Node::MappedStatement {
+                            namespace,
+                            statement_id,
+                            ..
+                        } => format!("{namespace}.{statement_id}"),
+                        Node::Trigger { name, .. } => name.clone(),
+                        Node::JavaMethod { fqn, .. } => fqn.clone(),
+                        _ => item.src_key.to_string(),
+                    };
+                    let unresolved_idx = ctx.graph.add_node(Node::Unresolved {
+                        raw_expr: Box::new(raw_expr),
+                        context: Box::new(context),
+                    });
+                    ctx.graph.add_edge(src_idx, unresolved_idx, item.edge);
+                }
+                (
+                    Node::Table {
+                        schema,
+                        name,
+                        system,
+                        ..
+                    }
+                    | Node::View {
+                        schema,
+                        name,
+                        system,
+                        ..
+                    },
+                    Edge::TableAccess { .. }
+                    | Edge::DependsOn { .. }
+                    | Edge::AnchorsOn { .. }
+                    | Edge::IndexesTable { .. },
+                ) => {
+                    let table_key = normalize_table_key(schema.as_deref(), name);
+                    let dst_idx = *ctx.table_index.entry(table_key).or_insert_with(|| {
+                        let node = Node::Table {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            explicit: false,
+                            system: *system,
+                            location: None,
+                            columns: Box::new(Vec::new()),
+                            partition_by: None,
+                            distribute_by: None,
+                            tablespace: None,
+                            temporary: false,
+                            unlogged: false,
+                            ddl_source: None,
+                        };
+                        let key = crate::graph::key::NodeKey::from_node(&node);
+                        let idx = ctx.graph.add_node(node);
+                        key_to_idx.insert(key, idx);
+                        idx
+                    });
+                    ctx.graph.add_edge(src_idx, dst_idx, item.edge);
+                }
+                (
+                    Node::MaterializedView { schema, name, .. },
+                    Edge::TableAccess { .. }
+                    | Edge::DependsOn { .. }
+                    | Edge::AnchorsOn { .. }
+                    | Edge::IndexesTable { .. },
+                ) => {
+                    let table_key = normalize_table_key(schema.as_deref(), name);
+                    let dst_idx = *ctx.table_index.entry(table_key).or_insert_with(|| {
+                        let node = Node::Table {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            explicit: false,
+                            system: false,
+                            location: None,
+                            columns: Box::new(Vec::new()),
+                            partition_by: None,
+                            distribute_by: None,
+                            tablespace: None,
+                            temporary: false,
+                            unlogged: false,
+                            ddl_source: None,
+                        };
+                        let key = crate::graph::key::NodeKey::from_node(&node);
+                        let idx = ctx.graph.add_node(node);
+                        key_to_idx.insert(key, idx);
+                        idx
+                    });
+                    ctx.graph.add_edge(src_idx, dst_idx, item.edge);
+                }
+                (Node::Sequence { schema, name, .. }, Edge::UsesSequence { .. }) => {
+                    let seq_key = normalize_object_key(schema.as_deref(), name);
+                    let dst_idx = if let Some(&idx) = ctx
+                        .sequence_index
+                        .get(&seq_key)
+                        .or_else(|| ctx.inferred_sequence_index.get(&seq_key))
+                    {
+                        idx
+                    } else {
+                        let node = Node::Sequence {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            explicit: false,
+                            location: None,
+                        };
+                        let key = crate::graph::key::NodeKey::from_node(&node);
+                        let idx = ctx.graph.add_node(node);
+                        ctx.inferred_sequence_index.insert(seq_key, idx);
+                        key_to_idx.insert(key, idx);
+                        idx
+                    };
+                    ctx.graph.add_edge(src_idx, dst_idx, item.edge);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Drop edges that are indistinguishable from an earlier one: same endpoints,
     /// same type and same serialized payload. Edges that differ in any payload
     /// field survive, since the payload is part of the key.
@@ -761,17 +1027,17 @@ impl GraphBuilder {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        proc_index.entry(id.normalized()).or_insert_with(|| {
-                            let node = Node::Procedure {
-                                id: id.normalized(),
+                        let norm_id = id.normalized();
+                        Self::upsert_routine_node(graph, proc_index, norm_id.clone(), || {
+                            Node::Procedure {
+                                id: norm_id,
                                 location: SourceLocation {
                                     file: file_arc.clone(),
                                     line: info.start_line,
                                 },
                                 partial: false,
                                 body_sql,
-                            };
-                            graph.add_node(node)
+                            }
                         });
                     }
                     Statement::CreateFunction(f) => {
@@ -790,17 +1056,17 @@ impl GraphBuilder {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        proc_index.entry(id.normalized()).or_insert_with(|| {
-                            let node = Node::Function {
-                                id: id.normalized(),
+                        let norm_id = id.normalized();
+                        Self::upsert_routine_node(graph, proc_index, norm_id.clone(), || {
+                            Node::Function {
+                                id: norm_id,
                                 location: SourceLocation {
                                     file: file_arc.clone(),
                                     line: info.start_line,
                                 },
                                 partial: false,
                                 body_sql,
-                            };
-                            graph.add_node(node)
+                            }
                         });
                     }
                     Statement::CreatePackage(pkg) => {
@@ -1861,9 +2127,11 @@ impl GraphBuilder {
                         name: routine_name.clone(),
                         kind: *kind,
                     };
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        proc_index.entry(routine_id.normalized())
-                    {
+                    let norm_id = routine_id.normalized();
+                    let needs_insert = proc_index
+                        .get(&norm_id)
+                        .is_none_or(|&idx| matches!(graph[idx], Node::Unresolved { .. }));
+                    if needs_insert {
                         let file_str = file.path.to_string_lossy().to_string();
                         crate::parse_log::warn(
                             &file_str,
@@ -1874,7 +2142,7 @@ impl GraphBuilder {
                         );
                         let node = match kind {
                             RoutineKind::Procedure => Node::Procedure {
-                                id: routine_id.clone().normalized(),
+                                id: norm_id.clone(),
                                 location: SourceLocation {
                                     file: file_arc.clone(),
                                     line: 0,
@@ -1883,7 +2151,7 @@ impl GraphBuilder {
                                 body_sql: Vec::new(),
                             },
                             RoutineKind::Function => Node::Function {
-                                id: routine_id.clone().normalized(),
+                                id: norm_id.clone(),
                                 location: SourceLocation {
                                     file: file_arc.clone(),
                                     line: 0,
@@ -1893,7 +2161,7 @@ impl GraphBuilder {
                             },
                         };
                         let idx = graph.add_node(node);
-                        e.insert(idx);
+                        proc_index.insert(norm_id, idx);
 
                         if let Some(&pkg_idx) = package_index.get(pkg_name) {
                             graph.add_edge(pkg_idx, idx, Edge::ContainsRoutine);
@@ -2000,10 +2268,11 @@ impl GraphBuilder {
                 name: proc_name,
                 kind,
             };
-            let proc_idx = proc_index.entry(proc_id.normalized()).or_insert_with(|| {
-                let node = match kind {
+            let norm_id = proc_id.normalized();
+            let proc_idx =
+                Self::upsert_routine_node(graph, proc_index, norm_id.clone(), || match kind {
                     RoutineKind::Procedure => Node::Procedure {
-                        id: proc_id.clone().normalized(),
+                        id: norm_id,
                         location: SourceLocation {
                             file: file_path.clone(),
                             line: start_line,
@@ -2012,7 +2281,7 @@ impl GraphBuilder {
                         body_sql,
                     },
                     RoutineKind::Function => Node::Function {
-                        id: proc_id.clone().normalized(),
+                        id: norm_id,
                         location: SourceLocation {
                             file: file_path.clone(),
                             line: start_line,
@@ -2020,11 +2289,25 @@ impl GraphBuilder {
                         partial: false,
                         body_sql,
                     },
-                };
-                graph.add_node(node)
-            });
-            graph.add_edge(pkg_idx, *proc_idx, Edge::ContainsRoutine);
+                });
+            graph.add_edge(pkg_idx, proc_idx, Edge::ContainsRoutine);
         }
+    }
+
+    fn upsert_routine_node(
+        graph: &mut CodeGraph,
+        proc_index: &mut HashMap<RoutineId, petgraph::graph::NodeIndex>,
+        id: RoutineId,
+        make_node: impl FnOnce() -> Node,
+    ) -> petgraph::graph::NodeIndex {
+        if let Some(&existing) = proc_index.get(&id) {
+            if !matches!(graph[existing], Node::Unresolved { .. }) {
+                return existing;
+            }
+        }
+        let idx = graph.add_node(make_node());
+        proc_index.insert(id, idx);
+        idx
     }
 
     // ── Pass 2: Create all SQL edges + table access ─────────────
@@ -10842,6 +11125,196 @@ WHERE a.status = 'ACTIVE';
                 .edges_connecting(pages_2[0], class_idx)
                 .any(|e| matches!(e.weight(), Edge::CallsJava { .. })),
             "chunk 2 JSP constructor call must bridge to JavaClass"
+        );
+    }
+
+    #[test]
+    fn should_seed_context_from_existing_graph_and_restore_boundary_edges() {
+        use crate::graph::builder::GraphBuildContext;
+        use crate::graph::key::NodeKey;
+        use crate::graph::store::StashedBoundaryEdge;
+        use crate::graph::{
+            AccessMode, CallScope, CodeGraph, DataFlowKind, RoutineId, RoutineKind, SourceLocation,
+        };
+        use petgraph::visit::EdgeRef;
+        use std::collections::HashSet;
+
+        let b_file = std::sync::Arc::new(PathBuf::from("b.sql"));
+        let a_file = std::sync::Arc::new(PathBuf::from("a.sql"));
+        let loc_b = SourceLocation {
+            file: b_file.clone(),
+            line: 10,
+        };
+        let loc_a = SourceLocation {
+            file: a_file.clone(),
+            line: 1,
+        };
+
+        // Surviving graph contains proc_b (from unchanged b.sql) and re-parsed proc_a (from a.sql).
+        let mut graph = CodeGraph::new();
+        let proc_b_node = Node::Procedure {
+            id: RoutineId {
+                schema: Some("s".to_string()),
+                package: None,
+                name: "proc_b".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc_b.clone(),
+            partial: false,
+            body_sql: Vec::new(),
+        };
+        let proc_a_node = Node::Procedure {
+            id: RoutineId {
+                schema: Some("s".to_string()),
+                package: None,
+                name: "proc_a".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc_a.clone(),
+            partial: false,
+            body_sql: Vec::new(),
+        };
+        let pkg_node = Node::Package {
+            schema: Some("s".to_string()),
+            name: "pkg_keep".to_string(),
+            location: loc_b.clone(),
+        };
+        let seq_keep = Node::Sequence {
+            schema: Some("s".to_string()),
+            name: "seq_keep".to_string(),
+            explicit: true,
+            location: Some(loc_b.clone()),
+        };
+
+        let proc_b_idx = graph.add_node(proc_b_node.clone());
+        let proc_a_idx = graph.add_node(proc_a_node.clone());
+        let _pkg_idx = graph.add_node(pkg_node);
+        let _seq_idx = graph.add_node(seq_keep);
+
+        let mut ctx = GraphBuildContext::from_existing(graph, HashMap::new(), HashMap::new());
+        assert!(ctx.proc_index.contains_key(&RoutineId {
+            schema: Some("s".to_string()),
+            package: None,
+            name: "proc_b".to_string(),
+            kind: RoutineKind::Procedure,
+        }));
+        assert!(ctx.package_index.contains_key("s.pkg_keep"));
+        assert!(ctx.sequence_index.contains_key("s.seq_keep"));
+
+        let deleted_proc = Node::Procedure {
+            id: RoutineId {
+                schema: Some("s".to_string()),
+                package: None,
+                name: "proc_deleted".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc_a.clone(),
+            partial: false,
+            body_sql: Vec::new(),
+        };
+        let deleted_table = Node::Table {
+            schema: Some("s".to_string()),
+            name: "tbl_deleted".to_string(),
+            explicit: true,
+            system: false,
+            location: Some(loc_a.clone()),
+            columns: Box::new(vec![]),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        };
+        let deleted_seq = Node::Sequence {
+            schema: Some("s".to_string()),
+            name: "seq_deleted".to_string(),
+            explicit: true,
+            location: Some(loc_a.clone()),
+        };
+
+        let src_key = NodeKey::from_node(&proc_b_node);
+        let stashed = vec![
+            // Target still exists -> reattach directly.
+            StashedBoundaryEdge {
+                src_key: src_key.clone(),
+                dst_key: NodeKey::from_node(&proc_a_node),
+                dst_node: proc_a_node,
+                edge: Edge::DirectCall {
+                    scope: CallScope::External,
+                    location: loc_b.clone(),
+                },
+            },
+            // Target routine deleted -> fallback to Unresolved.
+            StashedBoundaryEdge {
+                src_key: src_key.clone(),
+                dst_key: NodeKey::from_node(&deleted_proc),
+                dst_node: deleted_proc,
+                edge: Edge::DirectCall {
+                    scope: CallScope::External,
+                    location: loc_b.clone(),
+                },
+            },
+            // Target explicit table deleted -> demote to implicit Table.
+            StashedBoundaryEdge {
+                src_key: src_key.clone(),
+                dst_key: NodeKey::from_node(&deleted_table),
+                dst_node: deleted_table,
+                edge: Edge::TableAccess {
+                    flow_kind: DataFlowKind::DmlAccess,
+                    modes: AccessMode::Read,
+                    write_kinds: HashSet::new(),
+                    location: loc_b.clone(),
+                    column_analysis: None,
+                },
+            },
+            // Target explicit sequence deleted -> demote to implicit Sequence.
+            StashedBoundaryEdge {
+                src_key,
+                dst_key: NodeKey::from_node(&deleted_seq),
+                dst_node: deleted_seq,
+                edge: Edge::UsesSequence {
+                    location: loc_b.clone(),
+                },
+            },
+        ];
+
+        GraphBuilder::restore_stashed_boundary_edges(&mut ctx, stashed);
+
+        // 1. DirectCall to recreated proc_a reattached.
+        assert!(ctx
+            .graph
+            .edges_connecting(proc_b_idx, proc_a_idx)
+            .any(|e| matches!(e.weight(), Edge::DirectCall { .. })));
+
+        // 2. DirectCall to deleted proc_deleted became Unresolved.
+        let has_unresolved = ctx
+            .graph
+            .edges_directed(proc_b_idx, petgraph::Direction::Outgoing)
+            .any(|e| matches!(&ctx.graph[e.target()], Node::Unresolved { raw_expr, .. } if raw_expr.as_str() == "s.proc_deleted"));
+        assert!(
+            has_unresolved,
+            "deleted callee must fall back to Unresolved"
+        );
+
+        // 3. TableAccess to deleted explicit table demoted to implicit Table.
+        let has_implicit_tbl = ctx
+            .graph
+            .edges_directed(proc_b_idx, petgraph::Direction::Outgoing)
+            .any(|e| matches!(&ctx.graph[e.target()], Node::Table { name, explicit: false, location: None, .. } if name == "tbl_deleted"));
+        assert!(
+            has_implicit_tbl,
+            "deleted explicit table must demote to implicit"
+        );
+
+        // 4. UsesSequence to deleted explicit sequence demoted to implicit Sequence.
+        let has_implicit_seq = ctx
+            .graph
+            .edges_directed(proc_b_idx, petgraph::Direction::Outgoing)
+            .any(|e| matches!(&ctx.graph[e.target()], Node::Sequence { name, explicit: false, location: None, .. } if name == "seq_deleted"));
+        assert!(
+            has_implicit_seq,
+            "deleted explicit sequence must demote to implicit"
         );
     }
 }
