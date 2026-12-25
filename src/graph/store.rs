@@ -47,7 +47,13 @@ const STORE_MAGIC: [u8; 9] = *b"CWEBSTORE";
 /// identical for every feature combination from here on; the guard test
 /// `graph::tests::should_keep_persisted_enum_variants_feature_independent`
 /// pins the variant indices. v15 stores are rejected (re-analyze to rebuild).
-pub const STORE_VERSION: u32 = 16;
+/// v17: removes unused `file_edges` and `reverse_deps` indexes from `GraphStore`,
+/// skips persisting linearly-reconstructible graph indexes (`node_key_index`,
+/// `node_summaries`, `file_nodes`, `type_tag_index`, `name_index`, `schema_index`,
+/// `edge_category_index` — rebuilt on load in a single pass), and trims unused
+/// `column_refs`/`alias_map` and write-only fields on read `TableAccess` edges
+/// (issue #202 Tier 2). v16 stores are rejected (re-analyze to rebuild).
+pub const STORE_VERSION: u32 = 17;
 /// Pre-computed lightweight summary of a graph node for fast listing/filtering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeSummary {
@@ -68,22 +74,27 @@ pub struct GraphStore {
     pub updated_at: u64,
 
     graph: CodeGraph,
+    #[serde(skip)]
     node_key_index: HashMap<NodeKey, NodeIndex>,
+    #[serde(skip)]
     node_summaries: Vec<NodeSummary>,
 
+    #[serde(skip)]
     file_nodes: HashMap<PathBuf, Vec<NodeKey>>,
-    file_edges: HashMap<PathBuf, Vec<(NodeKey, NodeKey)>>,
-    reverse_deps: HashMap<PathBuf, HashSet<PathBuf>>,
 
     manifest: HashMap<PathBuf, FileRecord>,
 
     /// Index: type tag → list of NodeIndex (e.g., "proc" → [idx1, idx2, ...])
+    #[serde(skip)]
     type_tag_index: HashMap<String, Vec<NodeIndex>>,
     /// Index: lowercase name → list of (NodeIndex, display_key) for prefix/substring search
+    #[serde(skip)]
     name_index: Vec<(String, NodeIndex)>,
     /// Index: schema name → list of NodeIndex
+    #[serde(skip)]
     schema_index: HashMap<String, Vec<NodeIndex>>,
     /// Index: EdgeCategory → list of EdgeIndex for fast edge-type filtering
+    #[serde(skip)]
     edge_category_index: HashMap<String, Vec<petgraph::graph::EdgeIndex>>,
     /// Index: normalized SQL fingerprint → list of (NodeIndex, display_key)
     /// Built from MappedStatement and JavaSql nodes for O(1) lookup.
@@ -114,8 +125,6 @@ impl GraphStore {
             node_key_index: HashMap::new(),
             node_summaries: Vec::new(),
             file_nodes: HashMap::new(),
-            file_edges: HashMap::new(),
-            reverse_deps: HashMap::new(),
             manifest: HashMap::new(),
             type_tag_index: HashMap::new(),
             name_index: Vec::new(),
@@ -130,130 +139,104 @@ impl GraphStore {
 
     pub fn from_graph(project_name: &str, graph: CodeGraph) -> Self {
         let now = timestamp_ms();
-
-        let node_key_index: HashMap<NodeKey, NodeIndex> = graph
-            .node_indices()
-            .map(|idx| (NodeKey::from_node(&graph[idx]), idx))
-            .collect();
-
-        let mut node_summaries: Vec<NodeSummary> = Vec::with_capacity(graph.node_count());
-        for idx in graph.node_indices() {
-            let key = NodeKey::from_node(&graph[idx]);
-            let key_str = key.to_string();
-            let in_deg = graph
-                .neighbors_directed(idx, petgraph::Direction::Incoming)
-                .count();
-            let out_deg = graph
-                .neighbors_directed(idx, petgraph::Direction::Outgoing)
-                .count();
-            node_summaries.push(NodeSummary {
-                id: idx.index(),
-                key: key_str.clone(),
-                key_lower: key_str.to_lowercase(),
-                type_tag: node_type_tag(&graph[idx]).to_string(),
-                in_degree: in_deg,
-                out_degree: out_deg,
-            });
-        }
-
-        let mut file_nodes: HashMap<PathBuf, Vec<NodeKey>> = HashMap::new();
-        for idx in graph.node_indices() {
-            let key = NodeKey::from_node(&graph[idx]);
-            if let Some(file) = node_source_file(&graph[idx]) {
-                file_nodes.entry(file).or_default().push(key);
-            }
-        }
-
-        let mut file_edges: HashMap<PathBuf, Vec<(NodeKey, NodeKey)>> = HashMap::new();
-        let mut reverse_deps: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
-
-        // Build type_tag_index
-        let mut type_tag_index: HashMap<String, Vec<NodeIndex>> = HashMap::new();
-        for idx in graph.node_indices() {
-            let tag = node_type_tag(&graph[idx]).to_string();
-            type_tag_index.entry(tag).or_default().push(idx);
-        }
-
-        // Build name_index (sorted by lowercase key for binary search)
-        let mut name_index: Vec<(String, NodeIndex)> = graph
-            .node_indices()
-            .map(|idx| {
-                let key = NodeKey::from_node(&graph[idx]);
-                (key.to_string().to_lowercase(), idx)
-            })
-            .collect();
-        name_index.sort_by(|a, b| a.0.cmp(&b.0));
-
-        // Build schema_index
-        let mut schema_index: HashMap<String, Vec<NodeIndex>> = HashMap::new();
-        for idx in graph.node_indices() {
-            if let Some(schema) = extract_schema(&graph[idx]) {
-                schema_index
-                    .entry(schema.to_lowercase())
-                    .or_default()
-                    .push(idx);
-            }
-        }
-
-        for edge_idx in graph.edge_indices() {
-            let (src, dst) = graph.edge_endpoints(edge_idx).unwrap();
-            let src_key = NodeKey::from_node(&graph[src]);
-            let dst_key = NodeKey::from_node(&graph[dst]);
-
-            if let Some(src_file) = node_source_file(&graph[src]) {
-                file_edges
-                    .entry(src_file.clone())
-                    .or_default()
-                    .push((src_key.clone(), dst_key.clone()));
-
-                if let Some(dst_file) = node_source_file(&graph[dst]) {
-                    if dst_file != src_file {
-                        reverse_deps.entry(dst_file).or_default().insert(src_file);
-                    }
-                }
-            }
-        }
-
-        let mut edge_category_index: HashMap<String, Vec<petgraph::graph::EdgeIndex>> =
-            HashMap::new();
-        for edge_idx in graph.edge_indices() {
-            let cat = graph[edge_idx].category();
-            let key = match cat {
-                crate::graph::EdgeCategory::Call => "call",
-                crate::graph::EdgeCategory::Composition => "composition",
-                crate::graph::EdgeCategory::DataFlow => "dataflow",
-                crate::graph::EdgeCategory::Reference => "reference",
-                crate::graph::EdgeCategory::Inheritance => "inheritance",
-            };
-            edge_category_index
-                .entry(key.to_string())
-                .or_default()
-                .push(edge_idx);
-        }
-
         let sql_fingerprint_index = Self::build_sql_fingerprint_index(&graph);
         let lock_clause_index = Self::build_lock_clause_index(&graph);
 
-        Self {
+        let mut store = Self {
             version: STORE_VERSION,
             project_name: project_name.to_string(),
             created_at: now,
             updated_at: now,
             graph,
-            node_key_index,
-            node_summaries,
-            file_nodes,
-            file_edges,
-            reverse_deps,
+            node_key_index: HashMap::new(),
+            node_summaries: Vec::new(),
+            file_nodes: HashMap::new(),
             manifest: HashMap::new(),
-            type_tag_index,
-            name_index,
-            schema_index,
-            edge_category_index,
+            type_tag_index: HashMap::new(),
+            name_index: Vec::new(),
+            schema_index: HashMap::new(),
+            edge_category_index: HashMap::new(),
             sql_fingerprint_index,
             lock_clause_index,
             procedure_predicates: HashMap::new(),
             routine_parameters: HashMap::new(),
+        };
+        store.rebuild_graph_indexes();
+        store
+    }
+
+    /// Rebuilds the linearly-derivable graph indexes skipped from on-disk storage.
+    fn rebuild_graph_indexes(&mut self) {
+        let node_count = self.graph.node_count();
+        self.node_key_index.clear();
+        self.node_key_index.reserve(node_count);
+        self.node_summaries.clear();
+        self.node_summaries.reserve(node_count);
+        self.file_nodes.clear();
+        self.type_tag_index.clear();
+        self.name_index.clear();
+        self.name_index.reserve(node_count);
+        self.schema_index.clear();
+        self.edge_category_index.clear();
+
+        for idx in self.graph.node_indices() {
+            let node = &self.graph[idx];
+            let key = NodeKey::from_node(node);
+            let key_str = key.to_string();
+            let key_lower = key_str.to_lowercase();
+            let tag = node_type_tag(node).to_string();
+
+            if let Some(file) = node_source_file(node) {
+                self.file_nodes.entry(file).or_default().push(key.clone());
+            }
+            self.node_key_index.insert(key, idx);
+
+            self.type_tag_index
+                .entry(tag.clone())
+                .or_default()
+                .push(idx);
+            self.name_index.push((key_lower.clone(), idx));
+
+            if let Some(schema) = extract_schema(node) {
+                self.schema_index
+                    .entry(schema.to_lowercase())
+                    .or_default()
+                    .push(idx);
+            }
+
+            let in_deg = self
+                .graph
+                .neighbors_directed(idx, petgraph::Direction::Incoming)
+                .count();
+            let out_deg = self
+                .graph
+                .neighbors_directed(idx, petgraph::Direction::Outgoing)
+                .count();
+            self.node_summaries.push(NodeSummary {
+                id: idx.index(),
+                key: key_str,
+                key_lower,
+                type_tag: tag,
+                in_degree: in_deg,
+                out_degree: out_deg,
+            });
+        }
+        self.name_index.sort_by(|a, b| a.0.cmp(&b.0));
+
+        use crate::graph::EdgeCategory;
+        for edge_idx in self.graph.edge_indices() {
+            let cat = self.graph[edge_idx].category();
+            let key = match cat {
+                EdgeCategory::Call => "call",
+                EdgeCategory::Composition => "composition",
+                EdgeCategory::DataFlow => "dataflow",
+                EdgeCategory::Reference => "reference",
+                EdgeCategory::Inheritance => "inheritance",
+            };
+            self.edge_category_index
+                .entry(key.to_string())
+                .or_default()
+                .push(edge_idx);
         }
     }
 
@@ -398,7 +381,8 @@ impl GraphStore {
 
     pub fn ensure_consistency(&mut self) {
         let expected = self.graph.node_count();
-        let needs_rebuild = self.node_summaries.len() != expected
+        let needs_rebuild = self.node_key_index.len() != expected
+            || self.node_summaries.len() != expected
             || self.name_index.len() != expected
             || self.type_tag_index.values().map(|v| v.len()).sum::<usize>() != expected;
 
@@ -416,7 +400,8 @@ impl GraphStore {
 
     pub fn ensure_consistency_with_progress(&mut self) {
         let expected = self.graph.node_count();
-        let needs_rebuild = self.node_summaries.len() != expected
+        let needs_rebuild = self.node_key_index.len() != expected
+            || self.node_summaries.len() != expected
             || self.name_index.len() != expected
             || self.type_tag_index.values().map(|v| v.len()).sum::<usize>() != expected;
 
@@ -434,25 +419,35 @@ impl GraphStore {
         );
         pb.set_message("node indexes...");
 
+        self.node_key_index.clear();
+        self.node_key_index.reserve(expected);
+        self.file_nodes.clear();
         self.type_tag_index.clear();
         self.name_index.clear();
+        self.name_index.reserve(expected);
         self.schema_index.clear();
         self.edge_category_index.clear();
         self.node_summaries.clear();
+        self.node_summaries.reserve(expected);
 
         for idx in self.graph.node_indices() {
-            let tag = node_type_tag(&self.graph[idx]).to_string();
+            let node = &self.graph[idx];
+            let tag = node_type_tag(node).to_string();
             self.type_tag_index
                 .entry(tag.clone())
                 .or_default()
                 .push(idx);
 
-            let key = NodeKey::from_node(&self.graph[idx]);
+            let key = NodeKey::from_node(node);
             let key_str = key.to_string();
             let key_lower = key_str.to_lowercase();
+            if let Some(file) = node_source_file(node) {
+                self.file_nodes.entry(file).or_default().push(key.clone());
+            }
+            self.node_key_index.insert(key, idx);
             self.name_index.push((key_lower.clone(), idx));
 
-            if let Some(schema) = extract_schema(&self.graph[idx]) {
+            if let Some(schema) = extract_schema(node) {
                 self.schema_index
                     .entry(schema.to_lowercase())
                     .or_default()
@@ -529,14 +524,6 @@ impl GraphStore {
 
     pub fn file_nodes(&self) -> &HashMap<PathBuf, Vec<NodeKey>> {
         &self.file_nodes
-    }
-
-    pub fn file_edges(&self) -> &HashMap<PathBuf, Vec<(NodeKey, NodeKey)>> {
-        &self.file_edges
-    }
-
-    pub fn reverse_deps(&self) -> &HashMap<PathBuf, HashSet<PathBuf>> {
-        &self.reverse_deps
     }
 
     pub fn stats(&self) -> StoreStats {
@@ -1257,7 +1244,7 @@ impl GraphStore {
             .allow_trailing_bytes()
             .with_limit(payload_limit)
             .deserialize_from(&mut reader);
-        let store: Self = match store_result {
+        let mut store: Self = match store_result {
             Ok(s) => s,
             Err(e) => {
                 // If deserialization failed and the file looks like it has a header
@@ -1286,6 +1273,7 @@ impl GraphStore {
                 expected: STORE_VERSION,
             });
         }
+        store.rebuild_graph_indexes();
         Ok(store)
     }
 
@@ -1366,7 +1354,7 @@ impl GraphStore {
                 path: path.to_path_buf(),
                 source: e,
             })?;
-        let store: Self =
+        let mut store: Self =
             serde_json::from_str(&json).map_err(|e| crate::error::CodeWebError::ExportError {
                 message: format!("json deserialize: {}", e),
             })?;
@@ -1377,6 +1365,7 @@ impl GraphStore {
                 expected: STORE_VERSION,
             });
         }
+        store.rebuild_graph_indexes();
         Ok(store)
     }
 
@@ -1521,24 +1510,6 @@ impl GraphStore {
 
             Self::merge_duplicate_table_access_edges(&mut merged.graph);
 
-            for (file, keys) in &store.file_nodes {
-                let entry = merged.file_nodes.entry(file.clone()).or_default();
-                for key in keys {
-                    if !entry.contains(key) {
-                        entry.push(key.clone());
-                    }
-                }
-            }
-
-            for (file, edges) in &store.file_edges {
-                let entry = merged.file_edges.entry(file.clone()).or_default();
-                for edge in edges {
-                    if !entry.contains(edge) {
-                        entry.push(edge.clone());
-                    }
-                }
-            }
-
             for (file, records) in &store.manifest {
                 merged.manifest.insert(file.clone(), records.clone());
             }
@@ -1556,99 +1527,15 @@ impl GraphStore {
             }
         }
 
-        merged.rebuild_reverse_deps();
         merged.rebuild_secondary_indexes();
         merged.touch();
         merged
     }
 
     fn rebuild_secondary_indexes(&mut self) {
-        self.type_tag_index.clear();
-        self.name_index.clear();
-        self.schema_index.clear();
-        self.edge_category_index.clear();
-        self.node_summaries.clear();
-        self.lock_clause_index.clear();
-
-        for idx in self.graph.node_indices() {
-            let tag = node_type_tag(&self.graph[idx]).to_string();
-            self.type_tag_index
-                .entry(tag.clone())
-                .or_default()
-                .push(idx);
-
-            let key = NodeKey::from_node(&self.graph[idx]);
-            let key_str = key.to_string();
-            let key_lower = key_str.to_lowercase();
-            self.name_index.push((key_lower.clone(), idx));
-
-            if let Some(schema) = extract_schema(&self.graph[idx]) {
-                self.schema_index
-                    .entry(schema.to_lowercase())
-                    .or_default()
-                    .push(idx);
-            }
-
-            let in_deg = self
-                .graph
-                .neighbors_directed(idx, petgraph::Direction::Incoming)
-                .count();
-            let out_deg = self
-                .graph
-                .neighbors_directed(idx, petgraph::Direction::Outgoing)
-                .count();
-            self.node_summaries.push(NodeSummary {
-                id: idx.index(),
-                key: key_str,
-                key_lower,
-                type_tag: tag,
-                in_degree: in_deg,
-                out_degree: out_deg,
-            });
-        }
-        self.name_index.sort_by(|a, b| a.0.cmp(&b.0));
-
-        use crate::graph::EdgeCategory;
-        for edge_idx in self.graph.edge_indices() {
-            let cat = self.graph[edge_idx].category();
-            let key = match cat {
-                EdgeCategory::Call => "call",
-                EdgeCategory::Composition => "composition",
-                EdgeCategory::DataFlow => "dataflow",
-                EdgeCategory::Reference => "reference",
-                EdgeCategory::Inheritance => "inheritance",
-            };
-            self.edge_category_index
-                .entry(key.to_string())
-                .or_default()
-                .push(edge_idx);
-        }
-
+        self.rebuild_graph_indexes();
         self.sql_fingerprint_index = Self::build_sql_fingerprint_index(&self.graph);
         self.lock_clause_index = Self::build_lock_clause_index(&self.graph);
-    }
-
-    fn rebuild_reverse_deps(&mut self) {
-        self.reverse_deps.clear();
-
-        let node_to_file: HashMap<NodeKey, PathBuf> = self
-            .file_nodes
-            .iter()
-            .flat_map(|(f, keys)| keys.iter().map(|k| (k.clone(), f.clone())))
-            .collect();
-
-        for (src_file, edges) in &self.file_edges {
-            for (_, dst_key) in edges {
-                if let Some(dst_file) = node_to_file.get(dst_key) {
-                    if dst_file != src_file {
-                        self.reverse_deps
-                            .entry(dst_file.clone())
-                            .or_default()
-                            .insert(src_file.clone());
-                    }
-                }
-            }
-        }
     }
 
     #[allow(dead_code)]
@@ -1930,37 +1817,9 @@ pub struct DedupReport {
 
 impl GraphStore {
     /// Rebuild all indexes from scratch after structural graph changes.
-    /// Covers: node_key_index, file_nodes, file_edges, secondary indexes, reverse deps.
+    /// Covers: node_key_index, file_nodes, secondary indexes, fingerprint and lock indexes.
     fn rebuild_all_indexes(&mut self) {
-        self.node_key_index.clear();
-        for idx in self.graph.node_indices() {
-            let key = NodeKey::from_node(&self.graph[idx]);
-            self.node_key_index.insert(key, idx);
-        }
-
-        self.file_nodes.clear();
-        for idx in self.graph.node_indices() {
-            let key = NodeKey::from_node(&self.graph[idx]);
-            if let Some(file) = node_source_file(&self.graph[idx]) {
-                self.file_nodes.entry(file).or_default().push(key);
-            }
-        }
-
-        self.file_edges.clear();
-        for edge_idx in self.graph.edge_indices() {
-            let (src, dst) = self.graph.edge_endpoints(edge_idx).unwrap();
-            let src_key = NodeKey::from_node(&self.graph[src]);
-            let dst_key = NodeKey::from_node(&self.graph[dst]);
-            if let Some(src_file) = node_source_file(&self.graph[src]) {
-                self.file_edges
-                    .entry(src_file.clone())
-                    .or_default()
-                    .push((src_key, dst_key));
-            }
-        }
-
         self.rebuild_secondary_indexes();
-        self.rebuild_reverse_deps();
     }
 
     /// Deduplicate nodes by [`NodeKey`], rewire edges, deduplicate edges, and rebuild all indexes.
@@ -7140,6 +6999,109 @@ mod tests {
         let tiny_path = dir.path().join("tiny.bincode");
         std::fs::write(&tiny_path, b"short").unwrap();
         assert!(GraphStore::load_bincode(&tiny_path).is_err());
+    }
+
+    #[test]
+    fn should_skip_derived_graph_indexes_on_disk_and_rebuild_on_load() {
+        assert_eq!(
+            STORE_VERSION, 17,
+            "Tier 2 slimmed store layout bumps STORE_VERSION to 17"
+        );
+
+        let dir = TempDir::new().unwrap();
+        let bin_path = dir.path().join("graph.bincode");
+        let json_path = dir.path().join("graph.json");
+
+        let mut graph = CodeGraph::new();
+        let p_idx = graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: Some("sales".to_string()),
+                package: None,
+                name: "p_rebuild_check".to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: crate::graph::SourceLocation {
+                file: std::sync::Arc::new(PathBuf::from("sales.sql")),
+                line: 10,
+            },
+            partial: false,
+            body_sql: vec![crate::graph::ProcedureBodySql {
+                sql_text: "SELECT id FROM orders FOR UPDATE".to_string(),
+                kind: "SELECT".to_string(),
+                line: Some(12),
+            }],
+        });
+        let t_idx = graph.add_node(Node::Table {
+            schema: Some("sales".to_string()),
+            name: "orders".to_string(),
+            explicit: true,
+            system: false,
+            location: Some(crate::graph::SourceLocation {
+                file: std::sync::Arc::new(PathBuf::from("ddl.sql")),
+                line: 1,
+            }),
+            columns: Box::new(vec![]),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        });
+        graph.add_edge(
+            p_idx,
+            t_idx,
+            crate::graph::Edge::TableAccess {
+                flow_kind: crate::graph::DataFlowKind::DmlAccess,
+                modes: crate::graph::AccessMode::Read,
+                write_kinds: std::collections::HashSet::new(),
+                location: crate::graph::SourceLocation {
+                    file: std::sync::Arc::new(PathBuf::from("sales.sql")),
+                    line: 12,
+                },
+                column_analysis: None,
+            },
+        );
+
+        let store = GraphStore::from_graph("v17-test", graph);
+        store.save_bincode(&bin_path).unwrap();
+        store.save_json(&json_path).unwrap();
+
+        let raw_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        let obj = raw_json.as_object().expect("JSON store must be an object");
+        for skipped_field in [
+            "node_key_index",
+            "node_summaries",
+            "file_nodes",
+            "file_edges",
+            "reverse_deps",
+            "type_tag_index",
+            "name_index",
+            "schema_index",
+            "edge_category_index",
+        ] {
+            assert!(
+                !obj.contains_key(skipped_field),
+                "derived/removed field `{skipped_field}` must not be serialized to disk"
+            );
+        }
+
+        for loaded in [
+            GraphStore::load_bincode(&bin_path).unwrap(),
+            GraphStore::load_json(&json_path).unwrap(),
+        ] {
+            assert_eq!(loaded.node_key_index().len(), 2);
+            assert_eq!(loaded.node_summaries().len(), 2);
+            assert_eq!(loaded.file_nodes().len(), 2);
+            assert_eq!(loaded.nodes_by_type("proc").len(), 1);
+            assert_eq!(loaded.nodes_by_type("table").len(), 1);
+            assert_eq!(loaded.name_index().len(), 2);
+            assert_eq!(loaded.schema_index().get("sales").map(|v| v.len()), Some(2));
+            assert_eq!(loaded.edges_by_category("dataflow").len(), 1);
+            assert_eq!(loaded.sql_fingerprint_index().len(), 1);
+            assert_eq!(loaded.lock_clause_index().len(), 1);
+        }
     }
 
     #[cfg(feature = "search-sql-v2")]
