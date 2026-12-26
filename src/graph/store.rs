@@ -991,8 +991,14 @@ impl GraphStore {
         let mut s = StoreStats::default();
         for idx in self.graph.node_indices() {
             match &self.graph[idx] {
-                Node::Procedure { .. } => s.procedures += 1,
-                Node::Function { .. } => s.functions += 1,
+                Node::Procedure { .. } => {
+                    s.procedures += 1;
+                    self.count_body_totals(idx, &mut s);
+                }
+                Node::Function { .. } => {
+                    s.functions += 1;
+                    self.count_body_totals(idx, &mut s);
+                }
                 Node::Unresolved { .. } => s.unresolved += 1,
                 Node::MappedStatement { .. } => s.mappers += 1,
                 Node::JavaSql { .. } => s.java_sql += 1,
@@ -1204,6 +1210,21 @@ impl GraphStore {
             .node_indices()
             .filter(|&idx| matches!(self.body_sql_slot(idx), Some(BodySqlSlot::Stored { .. })))
             .count()
+    }
+
+    /// Add one routine's body shape to the aggregate stats, reading only the slot header.
+    /// A `Stored` body contributes the fragment count and byte total that `flush_body_sql`
+    /// recorded in the graph, so `codeweb stats` never hydrates a body to count it.
+    fn count_body_totals(&self, idx: NodeIndex, s: &mut StoreStats) {
+        let Some(slot) = self.body_sql_slot(idx) else {
+            return;
+        };
+        if slot.is_empty() {
+            return;
+        }
+        s.bodies += 1;
+        s.body_fragments += slot.fragment_count();
+        s.body_bytes += self.body_sql_total_bytes(idx);
     }
 }
 
@@ -2735,6 +2756,11 @@ pub struct StoreStats {
     // 对 feature 组合的硬约束，见 STORE_VERSION 注释）。
     pub jsp_pages: usize,
     pub jsp_sql: usize,
+    // Tier 4 §4.3-4：body 的聚合计数从 slot 头算，Inline 与 Stored 一视同仁，绝不为
+    // 汇总把整区水合。三个字段都是持久化口径（`stats` 跨版本要可比）。
+    pub bodies: usize,
+    pub body_fragments: usize,
+    pub body_bytes: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -9790,6 +9816,30 @@ mod tests {
             "第一个载体仍然命中"
         );
         assert_eq!(loaded.sidecar_reads(), 0, "对齐靠的是跳过，不是回退重读");
+    }
+
+    /// `stats()` 汇总 body 的条数 / 片段数 / 字节数，全部从图里的 slot 头得到：一次
+    /// `codeweb stats` 不得为了计数就把整区 body 水合（§4.3-4，Tier 4 计数口径）。
+    #[test]
+    fn should_report_aggregate_body_totals_from_slots_without_reading() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store(
+            "agg-totals",
+            &[
+                ("p_one", &["SELECT 1"]),
+                ("p_many", &["SELECT a", "SELECT b", "SELECT c"]),
+                ("p_none", &[]),
+            ],
+        );
+        store.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+
+        let stats = loaded.stats();
+        assert_eq!(stats.bodies, 2, "只有非空 body 计数");
+        assert_eq!(stats.body_fragments, 4, "1 + 3 片段");
+        assert_eq!(stats.body_bytes, 8 + 24, "SELECT 1 (8) + 3×8 (24)");
+        assert_eq!(loaded.sidecar_reads(), 0, "计数走 slot 头，不为汇总而水合");
     }
 
     #[test]

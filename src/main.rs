@@ -2229,6 +2229,13 @@ fn cmd_stats(project: &Path) -> Result<()> {
     println_stdout!();
     println_stdout!("  {:>12}  edges", stats.edges,);
     println_stdout!("  {:>12}  files", stats.files,);
+    // Tier 4 §4.3-4: these three come from the slot headers, not from hydrating bodies.
+    if stats.bodies > 0 {
+        println_stdout!();
+        println_stdout!("  {:>12}  routine bodies", stats.bodies);
+        println_stdout!("  {:>12}  body sql fragments", stats.body_fragments);
+        println_stdout!("  {:>12}  body sql bytes", stats.body_bytes);
+    }
 
     Ok(())
 }
