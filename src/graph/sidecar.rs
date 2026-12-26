@@ -821,6 +821,21 @@ impl SidecarReader {
     }
 }
 
+/// Decode a scanned `BodySql` payload with the same options [`SidecarReader::read`]
+/// uses, so the sequential pass and the per-record path cannot disagree about what a
+/// record means. The error travels as a string: the caller reports a scan that cannot be
+/// decoded on stderr and switches strategy, and it has no record offset left to name.
+pub(crate) fn decode_body_payload(
+    payload: &[u8],
+) -> Result<Vec<crate::graph::ProcedureBodySql>, String> {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(payload.len() as u64)
+        .deserialize(payload)
+        .map_err(|e| e.to_string())
+}
+
 /// Append-order iterator over raw records, produced by [`SidecarReader::scan_records`].
 #[derive(Debug)]
 pub struct RecordScan<'a> {
