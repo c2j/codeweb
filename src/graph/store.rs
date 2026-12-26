@@ -1784,6 +1784,20 @@ impl GraphStore {
         self.records.as_ref().map_or(0, |r| r.scan_count())
     }
 
+    /// Deep integrity verdict on the records container for the `codeweb stats` diagnostic
+    /// (design §4.6 / §698): recompute the region digest and compare it with the header.
+    /// `Ok(None)` when the store has no container; `Ok(Some(true/false))` when it does.
+    ///
+    /// This streams the whole file, so it is deliberately a one-shot diagnostic a human
+    /// asks for via `stats` — never run on `open` or in any query path, which would rehash
+    /// the full region on every load and undo the memory/time Tier 4 saved.
+    pub fn verify_records_digest(&self) -> crate::error::Result<Option<bool>> {
+        match self.records.as_deref() {
+            Some(reader) => Ok(Some(reader.verify_digest()?)),
+            None => Ok(None),
+        }
+    }
+
     /// Body fragments of node `idx`, hydrating from the container when the slot
     /// points there. Non-routine nodes yield an empty vector.
     ///
@@ -9940,6 +9954,38 @@ mod tests {
                 name
             );
         }
+    }
+
+    /// `codeweb stats`' deep integrity line needs a single store-level entry point: the
+    /// records container's digest verdict, or `None` when there is no container. A byte
+    /// flipped inside the region — leaving the header length and the store's digest
+    /// reference untouched — must still pass `open` yet be caught here: the exact
+    /// intra-region rot §4.6 says the shallow open check cannot see.
+    #[test]
+    fn should_report_the_records_digest_verdict_at_the_store_level() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+
+        // No container yet → the doctor line is simply absent, never an error.
+        let mut plain = mixed_store("plain", &[("p_plain", &["SELECT 1 FROM t"])], &[]);
+        assert_eq!(plain.verify_records_digest().unwrap(), None);
+
+        // A published container hashes clean.
+        plain.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(loaded.verify_records_digest().unwrap(), Some(true));
+
+        // Flip the last region byte. The header's stored digest and the store's reference
+        // are unchanged, so `open` still accepts the file — only the deep check notices.
+        let records_path = crate::graph::sidecar::records_sidecar_path(&path);
+        let mut bytes = std::fs::read(&records_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&records_path, &bytes).unwrap();
+
+        let rot = GraphStore::load_bincode(&path)
+            .expect("open must still accept header-consistent intra-region rot");
+        assert_eq!(rot.verify_records_digest().unwrap(), Some(false));
     }
 
     #[test]
