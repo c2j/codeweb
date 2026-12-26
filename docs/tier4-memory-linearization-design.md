@@ -498,7 +498,7 @@ eager 索引因此**天然**位于 flush 之前（`from_graph` / `rebuild_graph_
 | `should_only_report_sidecar_tmp_files_old_enough_to_be_abandoned` | `stale_tmp_paths` 只报本进程命名形态且 `modified < cutoff` 的 tmp；新鲜的与形状不符的文件不得被 `sweep_stale_tmp_files` 删掉（否则误删并发 analyze 的在写文件） |
 | `should_keep_every_record_kind_within_the_kind_bits_field` | `ALL_RECORD_KINDS` 登记了每一个 `RecordKind` 且各自的 bit 互不相同——头里只有 4 B `kind_bits`，第 33 个 kind 会静默挤掉别人 |
 
-**非永真自检（mutation matrix）**：把每条生产守卫各弄坏一处（每次只改一个 token，跑完整 16 条测试集，跑完立刻还原），14 条变异里 **13 条变红**。矩阵在 `/tmp/codeweb-4b2-accept/logs/mutation-matrix2.txt`，逐条与捕获测试名见 4b-2 PR 描述。唯一 `MISSED` 是 `M13`（删掉 `RecordKind::bit()` 的 `debug_assert!`）：现有 kind 编号都 ≤ 32，断言今天不可能触发，属**前瞻守卫**而非可捕获行为；捕获它需要新增第 33 个 `RecordKind`，不在本阶段范围。`M03`（容器缺失时返回空 body）由 `should_error_instead_of_exporting_an_unhydrated_body_pointer` 捕获，`M01`（carrier 过滤器放宽到空 slot）由 `should_report_body_sql_totals_without_hydration` 捕获——两条都是 sibling 测试抓到而非点名的那条，这正是跑整组而不是跑单条的原因。
+**非永真自检（mutation matrix）**：把每条生产守卫各弄坏一处（每次只改一个 token，跑完整 16 条测试集，跑完立刻还原），14 条变异里 **13 条变红**。矩阵逐条与捕获测试名见 4b-2 PR（#208）描述；mutation harness 是一次性脚本，未入库。唯一 `MISSED` 是 `M13`（删掉 `RecordKind::bit()` 的 `debug_assert!`）：现有 kind 编号都 ≤ 32，断言今天不可能触发，属**前瞻守卫**而非可捕获行为；捕获它需要新增第 33 个 `RecordKind`，不在本阶段范围。`M03`（容器缺失时返回空 body）由 `should_error_instead_of_exporting_an_unhydrated_body_pointer` 捕获，`M01`（carrier 过滤器放宽到空 slot）由 `should_report_body_sql_totals_without_hydration` 捕获——两条都是 sibling 测试抓到而非点名的那条，这正是跑整组而不是跑单条的原因。
 
 ## 5. 4c `column_analysis` 按需化
 
@@ -744,7 +744,7 @@ touch /path/to/corpus/<one_file>.sql
 
 ### 9.2b 4b-2 实测验收（2026-12-26，S2 交付语料副本）
 
-**方法（可复现，口径自洽）**：两个 `--release --features full` 二进制取自相邻两个提交——v17 = `c182312`（4b-1 头，`body_sql` 仍内联）、v18 = 4b-2 工作树。语料为交付目录的只读副本（14,616 个 `.sql` / 269,492 KiB），**每个标签各自 `cp -c -R` 出一份 APFS clone**，避免 v17 的增量步骤污染 v18 看到的语料状态；跑前对每份 clone 执行 `find … -name '*.sql' -exec cat {} +` 预热 page cache——clone 共享数据块，不预热则后跑的一侧白捡缓存。计时用 `/usr/bin/time -l` 的 `maximum resident set size`。脚本 `accept.sh` / `accept-b.sh` / `accept-c.sh`，原始输出 `logs/results*.txt`。
+**方法（口径自洽，按下述步骤可复跑）**：两个 `--release --features full` 二进制取自相邻两个提交——v17 = `c182312`（4b-1 头，`body_sql` 仍内联）、v18 = `951641b`。语料为交付目录的只读副本（14,616 个 `.sql` / 269,492 KiB），**每个标签各自 `cp -c -R` 出一份 APFS clone**，避免 v17 的增量步骤污染 v18 看到的语料状态；跑前对每份 clone 执行 `find … -name '*.sql' -exec cat {} +` 预热 page cache——clone 共享数据块，不预热则后跑的一侧白捡缓存。计时用 `/usr/bin/time -l` 的 `maximum resident set size`。本轮 harness（`accept.sh` / `accept-b.sh` / `accept-c.sh` + `logs/`）是一次性验收脚本，留在 `/tmp/codeweb-4b2-accept/`，**未入库**——按上一步骤重跑即可，不必依赖那些文件存在。
 
 | 场景 | v17 | v18 | 差 | 对照 §9.2 / §9.3 验收线 |
 |---|---:|---:|---:|---|
