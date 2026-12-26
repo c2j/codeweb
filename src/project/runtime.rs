@@ -54,8 +54,12 @@ pub fn configured_rss_warn_threshold_bytes() -> u64 {
 }
 
 /// Ensure rayon's global thread pool has been configured with at least the
-/// configured worker stack size. Safe to call repeatedly: if the CLI (or host
-/// embedder) already built the global pool, `build_global()` is a benign no-op.
+/// configured worker stack size. `Once` guarantees the builder only runs once
+/// per process; the CLI installs the pool from `main` before any analyze call,
+/// so this path is a guard for library embedders that reach `Project::analyze`
+/// directly. A second `build_global()` would return `Err` (rayon only allows
+/// one global pool) and the error is intentionally discarded — the existing
+/// pool, whatever its stack size, keeps serving scoped work.
 pub fn ensure_rayon_pool_initialized() {
     RAYON_POOL_INIT.call_once(|| {
         let stack_size = configured_worker_stack_size_bytes();

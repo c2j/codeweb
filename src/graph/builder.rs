@@ -282,6 +282,17 @@ impl GraphBuildContext {
                 Node::BuiltinFunction { name, .. } => {
                     ctx.builtin_index.insert(name.to_lowercase(), idx);
                 }
+                // Seed `proc_index` with surviving Unresolved nodes so a reparse
+                // round that hits the same missing callee reuses the node instead
+                // of stacking a fresh Unresolved (issue #202 Tier 3 review P2).
+                // Key matches the `create_edges` lookup: Procedure-kind first,
+                // Function-kind fallback also registered.
+                Node::Unresolved { raw_expr, .. } => {
+                    let proc_id = RoutineId::from_qualified_name(raw_expr, RoutineKind::Procedure);
+                    ctx.proc_index.entry(proc_id.normalized()).or_insert(idx);
+                    let func_id = RoutineId::from_qualified_name(raw_expr, RoutineKind::Function);
+                    ctx.proc_index.entry(func_id.normalized()).or_insert(idx);
+                }
                 _ => {}
             }
         }
@@ -779,6 +790,17 @@ impl GraphBuilder {
             .node_indices()
             .map(|idx| (crate::graph::key::NodeKey::from_node(&ctx.graph[idx]), idx))
             .collect();
+        // Mirror the full-build `proc_index` reuse: one callee string maps to one
+        // Unresolved node so repeated incremental rounds never stack duplicates
+        // (issue #202 Tier 3 review P2).
+        let mut unresolved_by_expr: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
+        for idx in ctx.graph.node_indices() {
+            if let Node::Unresolved { raw_expr, .. } = &ctx.graph[idx] {
+                unresolved_by_expr
+                    .entry((**raw_expr).clone())
+                    .or_insert(idx);
+            }
+        }
 
         for item in stashed {
             let Some(&src_idx) = key_to_idx.get(&item.src_key) else {
@@ -801,21 +823,29 @@ impl GraphBuilder {
                         Edge::DynamicCall { raw_expr, .. } => raw_expr.clone(),
                         _ => id.to_string(),
                     };
-                    let context = match &ctx.graph[src_idx] {
-                        Node::Procedure { id, .. } | Node::Function { id, .. } => id.to_string(),
-                        Node::MappedStatement {
-                            namespace,
-                            statement_id,
-                            ..
-                        } => format!("{namespace}.{statement_id}"),
-                        Node::Trigger { name, .. } => name.clone(),
-                        Node::JavaMethod { fqn, .. } => fqn.clone(),
-                        _ => item.src_key.to_string(),
+                    let unresolved_idx = if let Some(&idx) = unresolved_by_expr.get(&raw_expr) {
+                        idx
+                    } else {
+                        let context = match &ctx.graph[src_idx] {
+                            Node::Procedure { id, .. } | Node::Function { id, .. } => {
+                                id.to_string()
+                            }
+                            Node::MappedStatement {
+                                namespace,
+                                statement_id,
+                                ..
+                            } => format!("{namespace}.{statement_id}"),
+                            Node::Trigger { name, .. } => name.clone(),
+                            Node::JavaMethod { fqn, .. } => fqn.clone(),
+                            _ => item.src_key.to_string(),
+                        };
+                        let idx = ctx.graph.add_node(Node::Unresolved {
+                            raw_expr: Box::new(raw_expr.clone()),
+                            context: Box::new(context),
+                        });
+                        unresolved_by_expr.insert(raw_expr, idx);
+                        idx
                     };
-                    let unresolved_idx = ctx.graph.add_node(Node::Unresolved {
-                        raw_expr: Box::new(raw_expr),
-                        context: Box::new(context),
-                    });
                     ctx.graph.add_edge(src_idx, unresolved_idx, item.edge);
                 }
                 (

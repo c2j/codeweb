@@ -287,8 +287,7 @@ fn should_log_stage_timings_and_rss_observability_in_parse_log() {
 
 #[test]
 fn should_incrementally_refresh_single_file_on_large_corpus_and_match_full_build() {
-    use codeweb::graph::key::NodeKey;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
     let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new().unwrap();
@@ -354,19 +353,140 @@ fn should_incrementally_refresh_single_file_on_large_corpus_and_match_full_build
     let inc_store = reopened.load_store().unwrap();
     let fresh_store = fresh.load_store().unwrap();
 
-    let inc_nodes: BTreeSet<String> = inc_store
-        .graph()
-        .node_indices()
-        .map(|i| NodeKey::from_node(&inc_store.graph()[i]).to_string())
-        .collect();
-    let fresh_nodes: BTreeSet<String> = fresh_store
-        .graph()
-        .node_indices()
-        .map(|i| NodeKey::from_node(&fresh_store.graph()[i]).to_string())
-        .collect();
+    // Multiset node counts so duplicate-node accumulation (#202 Tier 3 review P2)
+    // surfaces here instead of collapsing under a BTreeSet.
+    let inc_nodes: BTreeMap<String, usize> = count_node_keys(inc_store.graph());
+    let fresh_nodes: BTreeMap<String, usize> = count_node_keys(fresh_store.graph());
     assert_eq!(inc_nodes, fresh_nodes);
+    assert_eq!(
+        inc_store.graph().node_count(),
+        fresh_store.graph().node_count(),
+        "incremental vs fresh node totals must match"
+    );
     assert_eq!(
         inc_store.graph().edge_count(),
         fresh_store.graph().edge_count()
     );
+}
+
+fn count_node_keys(graph: &codeweb::graph::CodeGraph) -> std::collections::BTreeMap<String, usize> {
+    use codeweb::graph::key::NodeKey;
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for idx in graph.node_indices() {
+        *counts
+            .entry(NodeKey::from_node(&graph[idx]).to_string())
+            .or_insert(0) += 1;
+    }
+    counts
+}
+
+#[test]
+fn should_not_accumulate_unresolved_nodes_across_repeated_incremental_rounds() {
+    use codeweb::graph::Node;
+    use std::collections::BTreeMap;
+
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("sql");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // Three callers each point at a shared callee that lives in a dedicated
+    // file. Deleting that file forces each caller to fall back to an Unresolved
+    // node on the next analyze. Then edit the callers three rounds in a row: if
+    // `restore_stashed_boundary_edges` re-adds a fresh Unresolved per round
+    // (#202 Tier 3 review P2), the Unresolved count grows monotonically.
+    for i in 0..3 {
+        fs::write(
+            src_dir.join(format!("caller_{i}.sql")),
+            format!(
+                "CREATE OR REPLACE PROCEDURE s.caller_{i}() AS $$\n\
+                 BEGIN\n\
+                     CALL s.missing_target();\n\
+                 END;\n\
+                 $$ LANGUAGE plpgsql;\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        src_dir.join("callee.sql"),
+        "CREATE OR REPLACE PROCEDURE s.missing_target() AS $$\nBEGIN\n    SELECT 1;\nEND;\n$$ LANGUAGE plpgsql;\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("keep.sql"),
+        "CREATE TABLE s.t_keep (id INT);\n",
+    )
+    .unwrap();
+
+    let mut project =
+        Project::init_at(tmp.path(), &[src_dir.clone()], "issue-202-unres-rounds").unwrap();
+    project.analyze().unwrap();
+
+    // Remove the callee so the next three rounds each rebuild the Unresolved edge.
+    fs::remove_file(src_dir.join("callee.sql")).unwrap();
+    let mut after_delete = Project::find(tmp.path()).unwrap();
+    after_delete.analyze().unwrap();
+
+    let unresolved_after_delete = {
+        let store = after_delete.load_store().unwrap();
+        count_unresolved(store.graph())
+    };
+    assert!(
+        unresolved_after_delete >= 1,
+        "expected at least one Unresolved target after callee deletion, got {unresolved_after_delete}"
+    );
+
+    let mut seen: Vec<usize> = vec![unresolved_after_delete];
+    for i in 0..3 {
+        fs::write(
+            src_dir.join(format!("caller_{i}.sql")),
+            format!(
+                "CREATE OR REPLACE PROCEDURE s.caller_{i}() AS $$\n\
+                 BEGIN\n\
+                     CALL s.missing_target();\n\
+                     SELECT * FROM s.t_keep;\n\
+                 END;\n\
+                 $$ LANGUAGE plpgsql;\n"
+            ),
+        )
+        .unwrap();
+        let mut reopened = Project::find(tmp.path()).unwrap();
+        let report = reopened.analyze().unwrap();
+        assert!(
+            !report.is_full_build,
+            "single-file edit should stay on the incremental path (round {i})"
+        );
+        let store = reopened.load_store().unwrap();
+        seen.push(count_unresolved(store.graph()));
+    }
+
+    // Multiset sanity: duplicate raw_expr strings under Unresolved indicate
+    // accumulation; assert every distinct callee maps to exactly one node.
+    let mut final_project = Project::find(tmp.path()).unwrap();
+    let final_store = final_project.load_store().unwrap();
+    let mut by_expr: BTreeMap<String, usize> = Default::default();
+    for idx in final_store.graph().node_indices() {
+        if let Node::Unresolved { raw_expr, .. } = &final_store.graph()[idx] {
+            *by_expr.entry((**raw_expr).clone()).or_insert(0) += 1;
+        }
+    }
+    let dupes: Vec<(&String, &usize)> = by_expr.iter().filter(|(_, n)| **n > 1).collect();
+    assert!(
+        dupes.is_empty(),
+        "Unresolved nodes must not duplicate per raw_expr across rounds, got: {dupes:?}"
+    );
+    assert_eq!(
+        seen.windows(2).filter(|w| w[0] != w[1]).count(),
+        0,
+        "Unresolved count must be stable across rounds, observed series: {seen:?}"
+    );
+}
+
+fn count_unresolved(graph: &codeweb::graph::CodeGraph) -> usize {
+    use codeweb::graph::Node;
+    graph
+        .node_indices()
+        .filter(|&i| matches!(&graph[i], Node::Unresolved { .. }))
+        .count()
 }

@@ -1219,48 +1219,54 @@ OrderDao.loadById(42);
     fn canonical_graph_signature(
         store: &GraphStore,
     ) -> (
-        std::collections::BTreeSet<String>,
-        std::collections::BTreeSet<(String, String, String)>,
+        std::collections::BTreeMap<String, usize>,
+        std::collections::BTreeMap<(String, String, String), usize>,
     ) {
         use crate::graph::key::NodeKey;
         let graph = store.graph();
-        let nodes = graph
-            .node_indices()
-            .map(|idx| NodeKey::from_node(&graph[idx]).to_string())
-            .collect();
-        let edges = graph
-            .edge_indices()
-            .map(|eidx| {
-                let (src, dst) = graph.edge_endpoints(eidx).unwrap();
-                let edge_tag = match &graph[eidx] {
-                    crate::graph::Edge::DirectCall { .. } => "DirectCall",
-                    crate::graph::Edge::DynamicCall { .. } => "DynamicCall",
-                    crate::graph::Edge::CallsProcedure { .. } => "CallsProcedure",
-                    crate::graph::Edge::InvokesMapper { .. } => "InvokesMapper",
-                    crate::graph::Edge::CallsJava { .. } => "CallsJava",
-                    crate::graph::Edge::UsesBuiltinFunction { .. } => "UsesBuiltinFunction",
-                    crate::graph::Edge::ContainsMethod => "ContainsMethod",
-                    crate::graph::Edge::ContainsSql => "ContainsSql",
-                    crate::graph::Edge::Extends { .. } => "Extends",
-                    crate::graph::Edge::Implements { .. } => "Implements",
-                    crate::graph::Edge::TableAccess { .. } => "TableAccess",
-                    crate::graph::Edge::DependsOn { .. } => "DependsOn",
-                    crate::graph::Edge::ContainsRoutine => "ContainsRoutine",
-                    crate::graph::Edge::TriggersRoutine { .. } => "TriggersRoutine",
-                    crate::graph::Edge::ReferencesType { .. } => "ReferencesType",
-                    crate::graph::Edge::UsesSequence { .. } => "UsesSequence",
-                    crate::graph::Edge::IndexesTable { .. } => "IndexesTable",
-                    crate::graph::Edge::AliasesObject { .. } => "AliasesObject",
-                    crate::graph::Edge::CustomEdge { .. } => "CustomEdge",
-                    crate::graph::Edge::AnchorsOn { .. } => "AnchorsOn",
-                };
-                (
+        // Multiset (not set) so duplicate nodes/edges — the accumulation risk in
+        // #202 Tier 3 review P2 — surface as a signature diff rather than
+        // silently collapsing.
+        let mut nodes: std::collections::BTreeMap<String, usize> = Default::default();
+        for idx in graph.node_indices() {
+            *nodes
+                .entry(NodeKey::from_node(&graph[idx]).to_string())
+                .or_insert(0) += 1;
+        }
+        let mut edges: std::collections::BTreeMap<(String, String, String), usize> =
+            Default::default();
+        for eidx in graph.edge_indices() {
+            let (src, dst) = graph.edge_endpoints(eidx).unwrap();
+            let edge_tag = match &graph[eidx] {
+                crate::graph::Edge::DirectCall { .. } => "DirectCall",
+                crate::graph::Edge::DynamicCall { .. } => "DynamicCall",
+                crate::graph::Edge::CallsProcedure { .. } => "CallsProcedure",
+                crate::graph::Edge::InvokesMapper { .. } => "InvokesMapper",
+                crate::graph::Edge::CallsJava { .. } => "CallsJava",
+                crate::graph::Edge::UsesBuiltinFunction { .. } => "UsesBuiltinFunction",
+                crate::graph::Edge::ContainsMethod => "ContainsMethod",
+                crate::graph::Edge::ContainsSql => "ContainsSql",
+                crate::graph::Edge::Extends { .. } => "Extends",
+                crate::graph::Edge::Implements { .. } => "Implements",
+                crate::graph::Edge::TableAccess { .. } => "TableAccess",
+                crate::graph::Edge::DependsOn { .. } => "DependsOn",
+                crate::graph::Edge::ContainsRoutine => "ContainsRoutine",
+                crate::graph::Edge::TriggersRoutine { .. } => "TriggersRoutine",
+                crate::graph::Edge::ReferencesType { .. } => "ReferencesType",
+                crate::graph::Edge::UsesSequence { .. } => "UsesSequence",
+                crate::graph::Edge::IndexesTable { .. } => "IndexesTable",
+                crate::graph::Edge::AliasesObject { .. } => "AliasesObject",
+                crate::graph::Edge::CustomEdge { .. } => "CustomEdge",
+                crate::graph::Edge::AnchorsOn { .. } => "AnchorsOn",
+            };
+            *edges
+                .entry((
                     NodeKey::from_node(&graph[src]).to_string(),
                     edge_tag.to_string(),
                     NodeKey::from_node(&graph[dst]).to_string(),
-                )
-            })
-            .collect();
+                ))
+                .or_insert(0) += 1;
+        }
         (nodes, edges)
     }
 
