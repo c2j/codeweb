@@ -354,11 +354,11 @@ impl GraphStore {
     /// Body texts the eager indexes are built from (§4.2: indexing happens before the
     /// flush, so the slots still hold their fragments).
     ///
-    /// Every caller either builds a graph from a parse (`from_graph`, where nothing is
-    /// flushed yet) or hydrates first (`rebuild_secondary_indexes`,
-    /// `ensure_consistency_with_progress`); the incremental path reuses
-    /// `PreservedSqlIndexes` keyed by `NodeKey` instead of re-deriving. A stored slot
-    /// reaching here would silently shrink the index, so debug builds say so loudly.
+    /// Reached only with a `None` `streamed` argument — i.e. `from_graph` (nothing flushed
+    /// yet), the incremental reindex of freshly-parsed nodes, and the `build_*_index`
+    /// wrappers those share. A streamed rebuild instead passes `Some(fragments)` pulled from
+    /// the container scan, so it never hits this fallback with a stored slot. A stored slot
+    /// reaching *here* would silently shrink the index, so debug builds say so loudly.
     fn indexable_body_texts(slot: &BodySqlSlot) -> Vec<&str> {
         debug_assert!(
             !slot.is_stored(),
@@ -372,10 +372,24 @@ impl GraphStore {
         }
     }
 
+    /// Body texts for the indexers, from a streamed record when the caller is walking the
+    /// container (`rebuild_sql_indexes_streamed`), else from the inline slot. Keeping the
+    /// two paths in one function is what lets a streamed rebuild reproduce the exact
+    /// per-key insert order of a fully-hydrated one.
+    fn body_texts_for_index<'f>(
+        slot: &'f BodySqlSlot,
+        streamed: Option<&'f Vec<ProcedureBodySql>>,
+    ) -> Vec<&'f str> {
+        match streamed {
+            Some(fragments) => fragments.iter().map(|s| s.sql_text.as_str()).collect(),
+            None => Self::indexable_body_texts(slot),
+        }
+    }
+
     fn build_sql_fingerprint_index(graph: &CodeGraph) -> HashMap<String, Vec<(NodeIndex, String)>> {
         let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
         for idx in graph.node_indices() {
-            Self::index_sql_fingerprint_for_node(graph, idx, &mut index);
+            Self::index_sql_fingerprint_for_node(graph, idx, &mut index, None);
         }
         index
     }
@@ -384,6 +398,7 @@ impl GraphStore {
         graph: &CodeGraph,
         idx: NodeIndex,
         index: &mut HashMap<String, Vec<(NodeIndex, String)>>,
+        streamed: Option<&Vec<ProcedureBodySql>>,
     ) {
         match &graph[idx] {
             Node::MappedStatement {
@@ -418,7 +433,7 @@ impl GraphStore {
                     return;
                 }
                 let display_key = format!("proc:{}", id);
-                for sql_text in Self::indexable_body_texts(body_sql) {
+                for sql_text in Self::body_texts_for_index(body_sql, streamed) {
                     let fp = sql_match::sql_fingerprint(sql_text);
                     index
                         .entry(fp)
@@ -431,7 +446,7 @@ impl GraphStore {
                     return;
                 }
                 let display_key = format!("func:{}", id);
-                for sql_text in Self::indexable_body_texts(body_sql) {
+                for sql_text in Self::body_texts_for_index(body_sql, streamed) {
                     let fp = sql_match::sql_fingerprint(sql_text);
                     index
                         .entry(fp)
@@ -446,7 +461,7 @@ impl GraphStore {
     fn build_lock_clause_index(graph: &CodeGraph) -> HashMap<String, Vec<(NodeIndex, String)>> {
         let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
         for idx in graph.node_indices() {
-            Self::index_lock_clause_for_node(graph, idx, &mut index);
+            Self::index_lock_clause_for_node(graph, idx, &mut index, None);
         }
         index
     }
@@ -455,6 +470,7 @@ impl GraphStore {
         graph: &CodeGraph,
         idx: NodeIndex,
         index: &mut HashMap<String, Vec<(NodeIndex, String)>>,
+        streamed: Option<&Vec<ProcedureBodySql>>,
     ) {
         let (display_key, sql_texts): (String, Vec<&str>) = match &graph[idx] {
             Node::MappedStatement {
@@ -481,12 +497,14 @@ impl GraphStore {
                 };
                 (format!("javasql:{}:{}", ctx, line), vec![sql_text.as_str()])
             }
-            Node::Procedure { id, body_sql, .. } => {
-                (format!("proc:{}", id), Self::indexable_body_texts(body_sql))
-            }
-            Node::Function { id, body_sql, .. } => {
-                (format!("func:{}", id), Self::indexable_body_texts(body_sql))
-            }
+            Node::Procedure { id, body_sql, .. } => (
+                format!("proc:{}", id),
+                Self::body_texts_for_index(body_sql, streamed),
+            ),
+            Node::Function { id, body_sql, .. } => (
+                format!("func:{}", id),
+                Self::body_texts_for_index(body_sql, streamed),
+            ),
             _ => return,
         };
         for sql in sql_texts {
@@ -786,11 +804,13 @@ impl GraphStore {
                             &store.graph,
                             idx,
                             &mut store.sql_fingerprint_index,
+                            None,
                         );
                         Self::index_lock_clause_for_node(
                             &store.graph,
                             idx,
                             &mut store.lock_clause_index,
+                            None,
                         );
                     }
                 }
@@ -866,9 +886,9 @@ impl GraphStore {
             return;
         }
         let expected = self.graph.node_count();
-        // Same reason as `rebuild_secondary_indexes`: the fingerprint and lock-clause
-        // indexes below are derived from body text.
-        self.hydrate_body_sql_for_reindex();
+        // The fingerprint and lock-clause indexes below are derived from body text; they
+        // are rebuilt by a single sequential scan (`rebuild_sql_indexes_streamed`) rather
+        // than by hydrating every body into an inline slot first.
 
         let pb = indicatif::ProgressBar::new(expected as u64);
         pb.set_style(
@@ -958,11 +978,8 @@ impl GraphStore {
                 .push(edge_idx);
         }
 
-        pb.set_message("fingerprint index...");
-        self.sql_fingerprint_index = Self::build_sql_fingerprint_index(&self.graph);
-
-        pb.set_message("lock clause index...");
-        self.lock_clause_index = Self::build_lock_clause_index(&self.graph);
+        pb.set_message("sql indexes...");
+        self.rebuild_sql_indexes_streamed();
 
         pb.finish_with_message(format!(
             "Indexes rebuilt ({} nodes, {} edges)",
@@ -1853,9 +1870,10 @@ impl GraphStore {
 
     /// Rewrite every `Stored` slot back to `Inline` by reading the container.
     ///
-    /// Only for paths that genuinely need all bodies at once — JSON export, store
-    /// merge, a full index rebuild. Query paths hydrate one node at a time via
-    /// [`Self::node_body_sql`], which keeps the peak at the largest single record.
+    /// Only for paths that genuinely need all bodies at once — JSON export and store
+    /// merge. Query paths hydrate one node at a time via [`Self::node_body_sql`], and
+    /// [`Self::rebuild_sql_indexes_streamed`] pulls bodies from a single scan, both of
+    /// which keep the peak at the largest single record.
     pub fn hydrate_body_sql(&mut self) -> crate::error::Result<usize> {
         let stored: Vec<(NodeIndex, sidecar::SidecarRef)> = self
             .graph
@@ -2444,25 +2462,56 @@ impl GraphStore {
         merged
     }
 
-    /// Bring flushed bodies back before an index rebuild derives fingerprints from
-    /// their text. Both rebuild entry points predate `Result`, so a container that
-    /// cannot be read is reported on stderr and the rebuild continues with whatever is
-    /// inline — an incomplete index the next healthy `analyze` repairs, never a silent
-    /// success.
-    fn hydrate_body_sql_for_reindex(&mut self) {
-        if let Err(err) = self.hydrate_body_sql() {
-            eprintln!(
-                "store: cannot hydrate body_sql for the index rebuild: {}",
-                err
-            );
+    /// Rebuild the two body-derived indexes (`sql_fingerprint_index`, `lock_clause_index`)
+    /// in a single node walk that pulls each `Stored` body from one sequential scan, so a
+    /// reindex costs a pass over the container rather than materializing every body into
+    /// inline slots (issue #202 Tier 4 4b-3). Peak extra memory is one body, not the whole
+    /// region. Reusing [`BodySource`] keeps the pairing and its degrade-on-surprise rules
+    /// identical to [`Self::search_by_sql`], and the one merged walk reproduces the exact
+    /// per-key insert order of the two separate builds it replaces — so the resulting maps
+    /// are byte-for-byte what a fully-hydrated rebuild produced.
+    ///
+    /// Both entry points predate `Result`: a container that surprises the scan falls back
+    /// to per-node reads inside [`BodySource::fragments_for`], and a missing container
+    /// degrades node-by-node. The index may be incomplete in that case — which the next
+    /// healthy `analyze` repairs — never a panic and never a silent success.
+    fn rebuild_sql_indexes_streamed(&mut self) {
+        let mut fingerprint: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
+        let mut lock_clause: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
+        {
+            let mut source = self.body_source();
+            for idx in self.graph.node_indices() {
+                // Only routine nodes carry a body; pulling for the others would both read
+                // nothing and (for a Stored slot) mis-pair the scan against carrier order.
+                let frags = if matches!(
+                    self.graph[idx],
+                    Node::Procedure { .. } | Node::Function { .. }
+                ) {
+                    Some(source.fragments_for(self, idx))
+                } else {
+                    None
+                };
+                Self::index_sql_fingerprint_for_node(
+                    &self.graph,
+                    idx,
+                    &mut fingerprint,
+                    frags.as_ref(),
+                );
+                Self::index_lock_clause_for_node(
+                    &self.graph,
+                    idx,
+                    &mut lock_clause,
+                    frags.as_ref(),
+                );
+            }
         }
+        self.sql_fingerprint_index = fingerprint;
+        self.lock_clause_index = lock_clause;
     }
 
     fn rebuild_secondary_indexes(&mut self) {
-        self.hydrate_body_sql_for_reindex();
         self.rebuild_graph_indexes();
-        self.sql_fingerprint_index = Self::build_sql_fingerprint_index(&self.graph);
-        self.lock_clause_index = Self::build_lock_clause_index(&self.graph);
+        self.rebuild_sql_indexes_streamed();
     }
 
     #[allow(dead_code)]
@@ -9840,6 +9889,57 @@ mod tests {
         assert_eq!(stats.body_fragments, 4, "1 + 3 片段");
         assert_eq!(stats.body_bytes, 8 + 24, "SELECT 1 (8) + 3×8 (24)");
         assert_eq!(loaded.sidecar_reads(), 0, "计数走 slot 头，不为汇总而水合");
+    }
+
+    /// 4b-3：整区重建此前先把每个 body 水合进图（峰值 = 整区），只为喂 fingerprint /
+    /// lock 两个索引。改成顺序扫一趟、命中即索引、槽位保持指针——峰值回到「单个最大
+    /// body」，且索引结果与全量水合逐字节一致（含每个 key 下的插入顺序）。
+    #[test]
+    fn should_rebuild_sql_indexes_without_materializing_bodies() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = mixed_store(
+            "streamed-reindex",
+            &[
+                ("p_lock", &["SELECT acct_id FROM accounts FOR UPDATE"]),
+                ("p_plain", &["SELECT x FROM t_x", "SELECT y FROM t_y"]),
+            ],
+            &[("f_lock", &["SELECT z FROM t_z FOR UPDATE NOWAIT"])],
+        );
+        let fp_before = store.sql_fingerprint_index().clone();
+        let lock_before = store.lock_clause_index().clone();
+        assert!(!fp_before.is_empty() && !lock_before.is_empty());
+
+        store.save_bincode(&path).unwrap();
+        let mut loaded = GraphStore::load_bincode(&path).unwrap();
+        // 强制走「派生索引失效 → 重建」这条真实路径。
+        loaded.sql_fingerprint_index.clear();
+        loaded.lock_clause_index.clear();
+        loaded.rebuild_secondary_indexes();
+
+        assert_eq!(
+            loaded.sql_fingerprint_index(),
+            &fp_before,
+            "流式重建必须给出与内联时相同的 fingerprint 索引（含每个 key 下的顺序）"
+        );
+        assert_eq!(loaded.lock_clause_index(), &lock_before, "lock 索引同理");
+        assert_eq!(
+            loaded.sidecar_reads(),
+            0,
+            "重建不得把每个 body 逐条水合进图——那正是本步要消灭的峰值"
+        );
+        assert!(
+            loaded.sidecar_scans() >= 1,
+            "body 走的是顺序扫描，不是逐条读"
+        );
+        for name in ["p_lock", "p_plain", "f_lock"] {
+            let idx = routine_index(&loaded, name);
+            assert!(
+                loaded.body_sql_slot(idx).is_some_and(|s| s.is_stored()),
+                "{} 的槽位必须还是指针，否则又变回整区驻留",
+                name
+            );
+        }
     }
 
     #[test]
