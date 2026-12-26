@@ -1,0 +1,997 @@
+//! Records sidecar (`.codeweb/store.bincode.records`) — the on-disk home for the
+//! bulky per-node / per-edge payloads (`body_sql`, `column_analysis`) that must
+//! stop being resident just so a query *can* read them.
+//!
+//! Design: `docs/tier4-memory-linearization-design.md` §3. This module is the
+//! container format only; wiring it into `Node`/`Edge` payloads happens in 4b-2
+//! and 4c-1.
+//!
+//! Layout (little-endian, natural width, matching the `FixintEncoding` the store
+//! itself uses):
+//!
+//! ```text
+//! header (64 B)
+//!   0  8  magic  b"CWEBRECS"
+//!   8  4  container format version
+//!  12  4  header size
+//!  16  8  generation
+//!  24 16  blake3(records region)[..16]
+//!  40  4  record count
+//!  44  4  kind bits (bit `n - 1` set when a record of kind `n` exists)
+//!  48  8  records region start
+//!  56  8  records region length
+//! records region
+//!   repeated: u32 record_len | u32 kind | payload   (record_len counts these 4+4)
+//! ```
+//!
+//! `SidecarRef::offset` is relative to the records region start, so a record stays
+//! addressable even if the header grows.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Distinguishes this file from an unrelated one renamed into place.
+const RECORDS_MAGIC: [u8; 8] = *b"CWEBRECS";
+/// Bumped only for incompatible *container* changes; payload layout is governed by
+/// `STORE_VERSION` in [`crate::graph::store`].
+const RECORDS_FORMAT_VERSION: u32 = 1;
+const HEADER_SIZE: u32 = 64;
+const RECORD_HEADER_SIZE: u32 = 8;
+const DIGEST_LEN: usize = 16;
+const WRITE_BUF_BYTES: usize = 256 * 1024;
+
+/// What kind of payload a sidecar record holds. The discriminants are part of the
+/// on-disk contract: adding a kind appends a value, never renumbers an existing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RecordKind {
+    /// `Vec<ProcedureBodySql>` belonging to one `Node::Procedure` / `Node::Function`.
+    BodySql = 1,
+    /// A full `ColumnAnalysis` belonging to one `Edge::TableAccess`.
+    ColumnAnalysis = 2,
+    /// Only `Vec<ColumnMapping>`, for `Edge::DependsOn`, whose view edges keep no
+    /// other field (see the view `DependsOn` construction in `graph/builder.rs`).
+    ColumnMappings = 3,
+}
+
+impl RecordKind {
+    fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(RecordKind::BodySql),
+            2 => Some(RecordKind::ColumnAnalysis),
+            3 => Some(RecordKind::ColumnMappings),
+            _ => None,
+        }
+    }
+
+    fn bit(self) -> u32 {
+        1u32 << (self.as_u32() - 1)
+    }
+}
+
+/// Pointer from an inline graph payload into the records region.
+///
+/// Serialized inside `Node`/`Edge` payloads from 4b-2 onward, therefore **this
+/// layout must stay feature-independent** — no `#[cfg(feature = ...)]` on the
+/// struct or its fields, per the guard test
+/// `should_keep_persisted_enum_variants_feature_independent` in `graph/mod.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarRef {
+    /// Offset of the record header, relative to the records region start.
+    pub offset: u64,
+    /// Total record length including the 8-byte record header.
+    pub len: u32,
+}
+
+/// A payload type that lives in the sidecar. Carrying `KIND` on the type, rather
+/// than passing it at each call site, is what stops the kind a record was written
+/// under from drifting away from the kind a reader expects.
+pub trait SidecarRecord: Serialize + DeserializeOwned {
+    const KIND: RecordKind;
+}
+
+impl SidecarRecord for Vec<crate::graph::ProcedureBodySql> {
+    const KIND: RecordKind = RecordKind::BodySql;
+}
+
+/// Identity of one published sidecar generation, persisted in the store so the two
+/// files can be cross-checked on load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidecarMeta {
+    pub generation: u64,
+    pub digest: [u8; DIGEST_LEN],
+    pub record_count: u32,
+    pub records_len: u64,
+}
+
+/// Sidecar path for a given store path, following the `store.bincode.manifest`
+/// precedent in [`crate::graph::store`]: derived from the *full* file name, so two
+/// stores in one directory can never share one sidecar.
+pub fn records_sidecar_path(store_path: &Path) -> PathBuf {
+    let stem = store_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "store".to_string());
+    store_path.with_file_name(format!("{stem}.records"))
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn tmp_path_for(records_path: &Path) -> PathBuf {
+    let file_name = records_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "records".to_string());
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    records_path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq))
+}
+
+fn io_err(path: &Path, source: std::io::Error) -> crate::error::CodeWebError {
+    crate::error::CodeWebError::FileRead {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn mismatch(path: &Path, reason: impl Into<String>) -> crate::error::CodeWebError {
+    crate::error::CodeWebError::SidecarMismatch {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    }
+}
+
+fn corrupt(path: &Path, offset: u64, reason: impl Into<String>) -> crate::error::CodeWebError {
+    crate::error::CodeWebError::CorruptRecord {
+        path: path.to_path_buf(),
+        offset,
+        reason: reason.into(),
+    }
+}
+
+fn oversize(message: String) -> crate::error::CodeWebError {
+    crate::error::CodeWebError::ExportError { message }
+}
+
+/// Writes all records of one generation, then atomically publishes the file.
+///
+/// Records stream straight into a `BufWriter<File>`, so the sidecar is never
+/// duplicated in RAM — that is the whole point of Tier 4. Only one record's
+/// serialized bytes are buffered at a time.
+pub struct SidecarWriter {
+    records_path: PathBuf,
+    tmp_path: PathBuf,
+    inner: BufWriter<File>,
+    generation: u64,
+    /// Bytes in the records region so far, i.e. the offset of the next record.
+    offset: u64,
+    record_count: u32,
+    kind_bits: u32,
+    hasher: blake3::Hasher,
+    finished: bool,
+}
+
+impl SidecarWriter {
+    /// Create (or truncate) the sidecar's temporary file for `generation`.
+    pub fn create(store_path: &Path, generation: u64) -> crate::error::Result<Self> {
+        let records_path = records_sidecar_path(store_path);
+        if let Some(parent) = records_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+            }
+        }
+        let tmp_path = tmp_path_for(&records_path);
+        let file = File::create(&tmp_path).map_err(|e| io_err(&tmp_path, e))?;
+        let mut inner = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
+        let placeholder = [0u8; HEADER_SIZE as usize];
+        inner
+            .write_all(&placeholder)
+            .map_err(|e| io_err(&tmp_path, e))?;
+        Ok(Self {
+            records_path,
+            tmp_path,
+            inner,
+            generation,
+            offset: 0,
+            record_count: 0,
+            kind_bits: 0,
+            hasher: blake3::Hasher::new(),
+            finished: false,
+        })
+    }
+
+    pub fn record_count(&self) -> u32 {
+        self.record_count
+    }
+
+    /// Append one record and return the pointer to keep inline in the graph.
+    pub fn append<T: SidecarRecord>(&mut self, value: &T) -> crate::error::Result<SidecarRef> {
+        use bincode::Options;
+        let payload = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(value)
+            .map_err(|e| oversize(format!("records sidecar serialize: {}", e)))?;
+        let payload_len = u32::try_from(payload.len()).map_err(|_| {
+            oversize(format!(
+                "records sidecar record of {} bytes exceeds the 4 GiB per-record limit",
+                payload.len()
+            ))
+        })?;
+        let record_len = RECORD_HEADER_SIZE + payload_len;
+        let offset = self.offset;
+        let kind = T::KIND;
+
+        let mut frame = [0u8; RECORD_HEADER_SIZE as usize];
+        frame[..4].copy_from_slice(&record_len.to_le_bytes());
+        frame[4..].copy_from_slice(&kind.as_u32().to_le_bytes());
+
+        self.inner
+            .write_all(&frame)
+            .and_then(|()| self.inner.write_all(&payload))
+            .map_err(|e| io_err(&self.tmp_path, e))?;
+        self.hasher.update(&frame);
+        self.hasher.update(&payload);
+
+        self.kind_bits |= kind.bit();
+        self.offset += u64::from(record_len);
+        self.record_count = u32::checked_add(self.record_count, 1)
+            .ok_or_else(|| oversize("records sidecar exceeds the 4-billion-record limit".into()))?;
+
+        Ok(SidecarRef {
+            offset,
+            len: record_len,
+        })
+    }
+
+    /// Backfill the header, fsync, and rename into place.
+    ///
+    /// Durability: the sidecar is fsynced *before* the store that references its
+    /// generation, so a crash between the two renames leaves a store whose
+    /// `sidecar_generation` no longer matches — surfaced as
+    /// [`crate::error::CodeWebError::SidecarMismatch`] on load, never as a silently
+    /// empty payload.
+    pub fn finish(mut self) -> crate::error::Result<SidecarMeta> {
+        let meta = self.build_meta();
+        let kind_bits = self.kind_bits;
+        self.publish(&meta, kind_bits)?;
+        self.finished = true;
+        Ok(meta)
+    }
+
+    fn build_meta(&self) -> SidecarMeta {
+        let mut digest = [0u8; DIGEST_LEN];
+        digest.copy_from_slice(&self.hasher.finalize().as_bytes()[..DIGEST_LEN]);
+        SidecarMeta {
+            generation: self.generation,
+            digest,
+            record_count: self.record_count,
+            records_len: self.offset,
+        }
+    }
+
+    fn publish(&mut self, meta: &SidecarMeta, kind_bits: u32) -> crate::error::Result<()> {
+        let header = encode_header(meta, kind_bits);
+        self.inner
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| self.inner.write_all(&header))
+            .and_then(|()| self.inner.flush())
+            .map_err(|e| io_err(&self.tmp_path, e))?;
+        self.inner
+            .get_ref()
+            .sync_all()
+            .map_err(|e| io_err(&self.tmp_path, e))?;
+
+        let rename_res = std::fs::rename(&self.tmp_path, &self.records_path);
+        #[cfg(windows)]
+        let rename_res = rename_res.or_else(|_| {
+            let _ = std::fs::remove_file(&self.records_path);
+            std::fs::rename(&self.tmp_path, &self.records_path)
+        });
+        rename_res.map_err(|e| io_err(&self.records_path, e))?;
+        Ok(())
+    }
+}
+
+impl Drop for SidecarWriter {
+    fn drop(&mut self) {
+        // An unfinished writer must not leave a publishable file behind: without
+        // this, a later load could mistake a half-written sidecar for the current one.
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+fn encode_header(meta: &SidecarMeta, kind_bits: u32) -> [u8; HEADER_SIZE as usize] {
+    let mut buf = [0u8; HEADER_SIZE as usize];
+    buf[0..8].copy_from_slice(&RECORDS_MAGIC);
+    buf[8..12].copy_from_slice(&RECORDS_FORMAT_VERSION.to_le_bytes());
+    buf[12..16].copy_from_slice(&HEADER_SIZE.to_le_bytes());
+    buf[16..24].copy_from_slice(&meta.generation.to_le_bytes());
+    buf[24..40].copy_from_slice(&meta.digest);
+    buf[40..44].copy_from_slice(&meta.record_count.to_le_bytes());
+    buf[44..48].copy_from_slice(&kind_bits.to_le_bytes());
+    buf[48..56].copy_from_slice(&u64::from(HEADER_SIZE).to_le_bytes());
+    buf[56..64].copy_from_slice(&meta.records_len.to_le_bytes());
+    buf
+}
+
+/// Parsed, validated view of one sidecar header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidecarHeader {
+    meta: SidecarMeta,
+    kind_bits: u32,
+    records_start: u64,
+}
+
+fn u32_at(buf: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+}
+
+fn u64_at(buf: &[u8], at: usize) -> u64 {
+    let mut chunk = [0u8; 8];
+    chunk.copy_from_slice(&buf[at..at + 8]);
+    u64::from_le_bytes(chunk)
+}
+
+fn decode_header(path: &Path, buf: &[u8]) -> crate::error::Result<SidecarHeader> {
+    if buf.len() < HEADER_SIZE as usize {
+        return Err(mismatch(
+            path,
+            format!(
+                "file is only {} bytes, shorter than the {}-byte header",
+                buf.len(),
+                HEADER_SIZE
+            ),
+        ));
+    }
+    if buf[..8] != RECORDS_MAGIC {
+        return Err(mismatch(path, "magic bytes do not match CWEBRECS"));
+    }
+    let format = u32_at(buf, 8);
+    if format != RECORDS_FORMAT_VERSION {
+        return Err(mismatch(
+            path,
+            format!("records container version {} is not supported", format),
+        ));
+    }
+    let header_size = u32_at(buf, 12);
+    if header_size < HEADER_SIZE {
+        return Err(mismatch(
+            path,
+            format!(
+                "header size {} is below the minimum {}",
+                header_size, HEADER_SIZE
+            ),
+        ));
+    }
+    let mut digest = [0u8; DIGEST_LEN];
+    digest.copy_from_slice(&buf[24..40]);
+    let header = SidecarHeader {
+        meta: SidecarMeta {
+            generation: u64_at(buf, 16),
+            digest,
+            record_count: u32_at(buf, 40),
+            records_len: u64_at(buf, 56),
+        },
+        kind_bits: u32_at(buf, 44),
+        records_start: u64_at(buf, 48),
+    };
+    if header.records_start < u64::from(header_size) {
+        return Err(mismatch(
+            path,
+            format!(
+                "records region starts at {}, inside the {}-byte header",
+                header.records_start, header_size
+            ),
+        ));
+    }
+    if header.meta.record_count == 0 && header.meta.records_len != 0 {
+        return Err(mismatch(
+            path,
+            "record count is zero but the records region is not empty",
+        ));
+    }
+    Ok(header)
+}
+
+/// Reads records back out of a published sidecar.
+#[derive(Debug)]
+pub struct SidecarReader {
+    records_path: PathBuf,
+    file: PositionalFile,
+    header: SidecarHeader,
+    hydrate_count: AtomicU64,
+}
+
+/// On unix `read_at` is a positional read that needs no mutable file offset, so
+/// `&self` suffices and concurrent readers never interfere. Windows only offers
+/// `seek_read`, which moves the shared file pointer, so the handle sits behind a
+/// lock there. Neither path uses `unsafe` or adds a dependency.
+#[cfg(unix)]
+type PositionalFile = File;
+
+#[cfg(not(unix))]
+type PositionalFile = std::sync::Mutex<File>;
+
+#[cfg(unix)]
+fn read_at(file: &PositionalFile, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut done = 0;
+    while done < buf.len() {
+        let read = file.read_at(&mut buf[done..], offset + done as u64)?;
+        if read == 0 {
+            break;
+        }
+        done += read;
+    }
+    Ok(done)
+}
+
+#[cfg(not(unix))]
+fn read_at(file: &PositionalFile, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    let guard = match file.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut done = 0;
+    while done < buf.len() {
+        let read = guard.seek_read(&mut buf[done..], offset + done as u64)?;
+        if read == 0 {
+            break;
+        }
+        done += read;
+    }
+    Ok(done)
+}
+
+impl SidecarReader {
+    /// Open the sidecar belonging to `store_path` and bind it to the generation the
+    /// store claims.
+    ///
+    /// Cost is O(1) by design: the header's own digest field is compared against
+    /// `expected_digest`, but the records region is deliberately **not** rehashed —
+    /// hashing ~160 MB on every `mcp` startup would eat the win Tier 4 exists to get.
+    /// Call [`SidecarReader::verify_digest`] where a deep check is wanted.
+    pub fn open(
+        store_path: &Path,
+        expected_generation: u64,
+        expected_digest: &[u8; DIGEST_LEN],
+    ) -> crate::error::Result<Self> {
+        let records_path = records_sidecar_path(store_path);
+        let file = File::open(&records_path)
+            .map_err(|e| mismatch(&records_path, format!("cannot open sidecar: {}", e)))?;
+        let file_len = file.metadata().map_err(|e| io_err(&records_path, e))?.len();
+        let file = wrap_file(file);
+
+        let mut buf = vec![0u8; HEADER_SIZE as usize];
+        read_exact(&file, &mut buf, 0, &records_path)?;
+        let header = decode_header(&records_path, &buf)?;
+
+        if header.meta.generation != expected_generation {
+            return Err(mismatch(
+                &records_path,
+                format!(
+                    "store references generation {}, sidecar is generation {}",
+                    expected_generation, header.meta.generation
+                ),
+            ));
+        }
+        if &header.meta.digest != expected_digest {
+            return Err(mismatch(
+                &records_path,
+                "store and sidecar disagree on the records digest",
+            ));
+        }
+        let needed = header
+            .records_start
+            .checked_add(header.meta.records_len)
+            .ok_or_else(|| mismatch(&records_path, "records length overflows the file offset"))?;
+        if needed > file_len {
+            return Err(mismatch(
+                &records_path,
+                format!(
+                    "header claims {} records bytes but the file only holds {}",
+                    needed, file_len
+                ),
+            ));
+        }
+
+        Ok(Self {
+            records_path,
+            file,
+            header,
+            hydrate_count: AtomicU64::new(0),
+        })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.header.meta.generation
+    }
+
+    pub fn record_count(&self) -> u32 {
+        self.header.meta.record_count
+    }
+
+    /// Whether any record of `kind` exists, answered from the header alone.
+    pub fn has_kind(&self, kind: RecordKind) -> bool {
+        self.header.kind_bits & kind.bit() != 0
+    }
+
+    /// Records decoded so far. Lets a test assert that a query path which should
+    /// only need inline summaries really never touched the sidecar.
+    pub fn hydrate_count(&self) -> u64 {
+        self.hydrate_count.load(Ordering::Relaxed)
+    }
+
+    /// Decode the record `reference` points at.
+    pub fn read<T: SidecarRecord>(&self, reference: &SidecarRef) -> crate::error::Result<T> {
+        if reference.len < RECORD_HEADER_SIZE {
+            return Err(corrupt(
+                &self.records_path,
+                reference.offset,
+                format!(
+                    "record length {} is shorter than the {}-byte record header",
+                    reference.len, RECORD_HEADER_SIZE
+                ),
+            ));
+        }
+        let end = reference
+            .offset
+            .checked_add(u64::from(reference.len))
+            .ok_or_else(|| {
+                corrupt(
+                    &self.records_path,
+                    reference.offset,
+                    "record length overflows",
+                )
+            })?;
+        if end > self.header.meta.records_len {
+            return Err(corrupt(
+                &self.records_path,
+                reference.offset,
+                format!(
+                    "record ends at {}, past the {}-byte records region",
+                    end, self.header.meta.records_len
+                ),
+            ));
+        }
+
+        let mut buf = vec![0u8; reference.len as usize];
+        read_exact(
+            &self.file,
+            &mut buf,
+            self.header.records_start + reference.offset,
+            &self.records_path,
+        )?;
+
+        if u32_at(&buf, 0) != reference.len {
+            return Err(corrupt(
+                &self.records_path,
+                reference.offset,
+                format!(
+                    "inline pointer says {} bytes but the record header says {}",
+                    reference.len,
+                    u32_at(&buf, 0)
+                ),
+            ));
+        }
+        let stored_kind = RecordKind::from_u32(u32_at(&buf, 4)).ok_or_else(|| {
+            corrupt(
+                &self.records_path,
+                reference.offset,
+                format!("unknown record kind {}", u32_at(&buf, 4)),
+            )
+        })?;
+        if stored_kind != T::KIND {
+            return Err(corrupt(
+                &self.records_path,
+                reference.offset,
+                format!(
+                    "record is a {:?} but the caller asked for {:?}",
+                    stored_kind,
+                    T::KIND
+                ),
+            ));
+        }
+
+        let payload = &buf[RECORD_HEADER_SIZE as usize..];
+        use bincode::Options;
+        let value = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(payload.len() as u64)
+            .deserialize(payload)
+            .map_err(|e| {
+                corrupt(
+                    &self.records_path,
+                    reference.offset,
+                    format!("bincode: {}", e),
+                )
+            })?;
+        self.hydrate_count.fetch_add(1, Ordering::Relaxed);
+        Ok(value)
+    }
+
+    /// Recompute the records-region digest and compare it with the header. Streams
+    /// the whole file, so it belongs in `doctor`/tests, not in startup.
+    pub fn verify_digest(&self) -> crate::error::Result<bool> {
+        let mut hasher = blake3::Hasher::new();
+        let mut chunk = vec![0u8; WRITE_BUF_BYTES];
+        let mut done = 0u64;
+        while done < self.header.meta.records_len {
+            let want = std::cmp::min(
+                u64::try_from(WRITE_BUF_BYTES).unwrap_or(u64::MAX),
+                self.header.meta.records_len - done,
+            ) as usize;
+            read_exact(
+                &self.file,
+                &mut chunk[..want],
+                self.header.records_start + done,
+                &self.records_path,
+            )?;
+            hasher.update(&chunk[..want]);
+            done += want as u64;
+        }
+        Ok(hasher.finalize().as_bytes()[..DIGEST_LEN] == self.header.meta.digest)
+    }
+}
+
+#[cfg(unix)]
+fn wrap_file(file: File) -> PositionalFile {
+    file
+}
+
+#[cfg(not(unix))]
+fn wrap_file(file: File) -> PositionalFile {
+    std::sync::Mutex::new(file)
+}
+
+fn read_exact(
+    file: &PositionalFile,
+    buf: &mut [u8],
+    offset: u64,
+    path: &Path,
+) -> crate::error::Result<()> {
+    let read = read_at(file, buf, offset).map_err(|e| io_err(path, e))?;
+    if read != buf.len() {
+        return Err(mismatch(
+            path,
+            format!(
+                "expected {} bytes at offset {}, got {}",
+                buf.len(),
+                offset,
+                read
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::CodeWebError;
+    use crate::graph::sidecar::{
+        records_sidecar_path, RecordKind, SidecarMeta, SidecarReader, SidecarRecord, SidecarRef,
+        SidecarWriter,
+    };
+    use crate::graph::ProcedureBodySql;
+    use serde::{Deserialize, Serialize};
+    use std::path::Path;
+
+    fn body(sql: &str, kind: &str, line: Option<usize>) -> ProcedureBodySql {
+        ProcedureBodySql {
+            sql_text: sql.to_string(),
+            kind: kind.to_string(),
+            line,
+        }
+    }
+
+    /// 三条记录：单片段、多片段（含一条 400 B 长串）、空 payload。第三条紧贴第二条，
+    /// 长度前缀一旦算错就会把它的字节读进第二条。
+    fn sample_records() -> Vec<Vec<ProcedureBodySql>> {
+        vec![
+            vec![body("SELECT 1 FROM dual", "select", Some(3))],
+            vec![
+                body(
+                    &format!("INSERT INTO t VALUES ({})", "x".repeat(400)),
+                    "insert",
+                    Some(9),
+                ),
+                body("COMMIT", "plsql", None),
+            ],
+            vec![],
+        ]
+    }
+
+    fn write_sample(store_path: &Path, generation: u64) -> (Vec<SidecarRef>, SidecarMeta) {
+        let mut writer = SidecarWriter::create(store_path, generation).unwrap();
+        let refs: Vec<SidecarRef> = sample_records()
+            .iter()
+            .map(|r| writer.append(r).unwrap())
+            .collect();
+        let meta = writer.finish().unwrap();
+        (refs, meta)
+    }
+
+    /// 代替 4c 的 `ColumnAnalysis`，只为验证容器会拒绝按错误 kind 读取。
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    struct OtherRecord(Vec<u8>);
+
+    impl SidecarRecord for OtherRecord {
+        const KIND: RecordKind = RecordKind::ColumnAnalysis;
+    }
+
+    /// 一个 SidecarRef 必须原样取回写入时那条记录，且相邻记录字节互不越界。
+    #[test]
+    fn should_round_trip_sidecar_records_by_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+
+        let records = sample_records();
+
+        let mut writer = SidecarWriter::create(&store_path, 7).unwrap();
+        let refs: Vec<SidecarRef> = records.iter().map(|r| writer.append(r).unwrap()).collect();
+        assert_eq!(writer.record_count(), 3);
+        let meta = writer.finish().unwrap();
+        assert_eq!(meta.generation, 7);
+        assert_eq!(meta.record_count, 3);
+        assert_eq!(
+            meta.records_len,
+            refs.iter().map(|r| u64::from(r.len)).sum::<u64>()
+        );
+
+        // 稠密追加：offset 相对 records 区起始，首条为 0、后一条紧接前一条末尾。
+        // 4b-3 的顺序扫描依赖这一点，所以在此钉死而非留作实现细节。
+        assert_eq!(refs[0].offset, 0);
+        for pair in refs.windows(2) {
+            assert_eq!(pair[1].offset, pair[0].offset + u64::from(pair[0].len));
+        }
+
+        let sidecar_path = dir.path().join("store.bincode.records");
+        assert!(sidecar_path.is_file(), "sidecar must sit next to the store");
+        assert_eq!(
+            sidecar_path,
+            crate::graph::sidecar::records_sidecar_path(&store_path)
+        );
+
+        let reader = SidecarReader::open(&store_path, meta.generation, &meta.digest).unwrap();
+        assert_eq!(reader.record_count(), 3);
+        assert_eq!(reader.generation(), 7);
+        assert!(reader.has_kind(RecordKind::BodySql));
+        assert!(!reader.has_kind(RecordKind::ColumnAnalysis));
+        for (reference, expected) in refs.iter().zip(&records) {
+            let got: Vec<ProcedureBodySql> = reader.read(reference).unwrap();
+            assert_eq!(&got, expected);
+        }
+        assert_eq!(reader.hydrate_count(), 3);
+        assert!(reader.verify_digest().unwrap());
+    }
+
+    /// store 与 sidecar 是同一代的两个文件：任何错位都必须显式报错，
+    /// 不能退化成「这条记录没有 payload」这种静默的错误结果。
+    #[test]
+    fn should_refuse_to_serve_a_sidecar_that_is_not_the_stores_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+
+        // sidecar 缺失（旧 store 升级、或崩溃在两次 rename 之间）
+        let absent = SidecarReader::open(&store_path, 1, &[0u8; 16]).unwrap_err();
+        assert!(
+            matches!(absent, CodeWebError::SidecarMismatch { .. }),
+            "missing sidecar must be a mismatch, got {absent:?}"
+        );
+
+        let (_, meta) = write_sample(&store_path, 11);
+
+        // 代次落后于 store 的引用
+        let stale = SidecarReader::open(&store_path, 12, &meta.digest).unwrap_err();
+        assert!(matches!(stale, CodeWebError::SidecarMismatch { .. }));
+        assert!(
+            stale.to_string().contains("generation"),
+            "message must name the generation, got {stale}"
+        );
+
+        // 同代次但 digest 不同（从另一次构建拷来的 sidecar）
+        let mut foreign_digest = meta.digest;
+        foreign_digest[0] ^= 0xFF;
+        let foreign = SidecarReader::open(&store_path, 11, &foreign_digest).unwrap_err();
+        assert!(matches!(foreign, CodeWebError::SidecarMismatch { .. }));
+        // 自愈路径要求提示命令可直接执行（与 StoreVersionMismatch 同口径）
+        assert!(
+            foreign.to_string().contains("codeweb analyze -p"),
+            "mismatch advice must be actionable, got {foreign}"
+        );
+    }
+
+    /// records 区被截断时要在 open 阶段按 header 声明的长度拒绝，
+    /// 而不是等 read 走到 EOF 才失败。
+    #[test]
+    fn should_reject_truncated_sidecar_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+        let (_, meta) = write_sample(&store_path, 1);
+        let sidecar_path = records_sidecar_path(&store_path);
+
+        let full = std::fs::read(&sidecar_path).unwrap();
+        std::fs::write(&sidecar_path, &full[..full.len() - 10]).unwrap();
+
+        let err = SidecarReader::open(&store_path, meta.generation, &meta.digest).unwrap_err();
+        assert!(
+            matches!(err, CodeWebError::SidecarMismatch { .. }),
+            "truncated sidecar must be a mismatch, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("the file only holds"),
+            "message must state the shortfall, got {err}"
+        );
+    }
+
+    /// records 区内部被改写时：定位到具体记录并报 CorruptRecord，不 panic，
+    /// 也不把邻居记录的字节当成本条内容返回。
+    #[test]
+    fn should_report_which_record_is_corrupt_instead_of_reading_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+        let (refs, meta) = write_sample(&store_path, 4);
+        let sidecar_path = records_sidecar_path(&store_path);
+
+        // 抹掉第二条记录的 record_len，使它与内联指针不一致。
+        let mut bytes = std::fs::read(&sidecar_path).unwrap();
+        let second = 64 + refs[1].offset as usize;
+        bytes[second..second + 4].copy_from_slice(&999_999u32.to_le_bytes());
+        std::fs::write(&sidecar_path, &bytes).unwrap();
+
+        let reader = SidecarReader::open(&store_path, meta.generation, &meta.digest).unwrap();
+        let err = reader
+            .read::<Vec<ProcedureBodySql>>(&refs[1])
+            .expect_err("a lying record header must not decode");
+        match err {
+            CodeWebError::CorruptRecord { offset, .. } => assert_eq!(offset, refs[1].offset),
+            other => panic!("expected a corrupt-record error, got {other:?}"),
+        }
+        // 邻居不受影响：第一条仍然可读。
+        assert_eq!(
+            reader
+                .read::<Vec<ProcedureBodySql>>(&refs[0])
+                .unwrap()
+                .len(),
+            1
+        );
+        // 深检路径能指出整区不一致，供 doctor 使用。
+        assert!(!reader.verify_digest().unwrap());
+    }
+
+    /// 内联指针的 len 若越过 records 区（或小于 record header），必须在发起 IO
+    /// 之前被拦住。
+    #[test]
+    fn should_reject_a_reference_that_points_outside_the_records_region() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+        let (refs, meta) = write_sample(&store_path, 2);
+
+        let reader = SidecarReader::open(&store_path, meta.generation, &meta.digest).unwrap();
+        let beyond = SidecarRef {
+            offset: refs[2].offset,
+            len: refs[2].len + 1,
+        };
+        assert!(matches!(
+            reader.read::<Vec<ProcedureBodySql>>(&beyond).unwrap_err(),
+            CodeWebError::CorruptRecord { .. }
+        ));
+        let tiny = SidecarRef { offset: 0, len: 4 };
+        assert!(matches!(
+            reader.read::<Vec<ProcedureBodySql>>(&tiny).unwrap_err(),
+            CodeWebError::CorruptRecord { .. }
+        ));
+        // 失败的读取不得计入水合计数，否则 §5.5「不该碰 sidecar」的断言会失真。
+        assert_eq!(reader.hydrate_count(), 0);
+    }
+
+    /// 用错误的记录类型读一条记录时必须拒绝，而不是按宽度猜着解出来。
+    #[test]
+    fn should_refuse_to_decode_a_record_as_the_wrong_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+        let (refs, meta) = write_sample(&store_path, 5);
+
+        let reader = SidecarReader::open(&store_path, meta.generation, &meta.digest).unwrap();
+        let err = reader
+            .read::<OtherRecord>(&refs[0])
+            .expect_err("kind must be checked, not guessed");
+        assert!(matches!(err, CodeWebError::CorruptRecord { .. }));
+        assert!(
+            err.to_string().contains("ColumnAnalysis"),
+            "message should name the requested kind, got {err}"
+        );
+        assert_eq!(reader.hydrate_count(), 0);
+    }
+
+    /// 未 finish 的 writer 不得留下可被误认成当前代的半成品。
+    #[test]
+    fn should_publish_nothing_when_the_writer_is_dropped_before_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+
+        {
+            let mut writer = SidecarWriter::create(&store_path, 1).unwrap();
+            writer.append(&sample_records()[0]).unwrap();
+        }
+
+        assert!(!records_sidecar_path(&store_path).exists());
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "aborted writer must clean its temp file");
+
+        // 空 sidecar 也是合法的一代：header 自洽，能正常打开且读不到记录。
+        let empty = SidecarWriter::create(&store_path, 2)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(empty.record_count, 0);
+        assert_eq!(empty.records_len, 0);
+        let reader = SidecarReader::open(&store_path, empty.generation, &empty.digest).unwrap();
+        assert_eq!(reader.record_count(), 0);
+        assert!(reader.verify_digest().unwrap());
+        assert!(!reader.has_kind(RecordKind::BodySql));
+    }
+
+    /// #175：generation 固定时，同一批记录必须写出逐字节相同的 sidecar，
+    /// 否则 rewrite-per-save 的确定性主张不成立。
+    #[test]
+    fn should_write_byte_identical_sidecar_for_the_same_records() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let store_a = first.path().join("store.bincode");
+        let store_b = second.path().join("store.bincode");
+
+        write_sample(&store_a, 42);
+        write_sample(&store_b, 42);
+        let bytes_a = std::fs::read(records_sidecar_path(&store_a)).unwrap();
+        let bytes_b = std::fs::read(records_sidecar_path(&store_b)).unwrap();
+        assert_eq!(bytes_a, bytes_b);
+
+        // generation 是 header 里唯一的版本性字段：换代次只动那 8 个字节。
+        write_sample(&store_a, 43);
+        let bytes_c = std::fs::read(records_sidecar_path(&store_a)).unwrap();
+        assert_eq!(bytes_a.len(), bytes_c.len());
+        assert_ne!(&bytes_a[16..24], &bytes_c[16..24]);
+        assert_eq!(&bytes_a[..16], &bytes_c[..16]);
+        assert_eq!(
+            &bytes_a[24..],
+            &bytes_c[24..],
+            "records region must not depend on the generation"
+        );
+    }
+
+    /// §3.7/§6.5 的常驻预算以「每条 payload 内联只占 12 B」为前提，锁死它。
+    #[test]
+    fn should_keep_sidecar_ref_at_twelve_wire_bytes() {
+        use bincode::Options;
+        let reference = SidecarRef {
+            offset: 4_294_967_296, // 占满 u64 宽度
+            len: 4_000_000,
+        };
+        let bytes = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&reference)
+            .unwrap();
+        assert_eq!(bytes.len(), 12, "SidecarRef inline cost is a budget input");
+
+        let back: SidecarRef = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .deserialize(&bytes)
+            .unwrap();
+        assert_eq!(back, reference);
+    }
+}

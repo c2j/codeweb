@@ -10,6 +10,7 @@ pub mod key;
 pub mod lineage;
 pub mod query;
 pub mod search;
+pub mod sidecar;
 pub mod store;
 pub mod traverse;
 
@@ -448,7 +449,7 @@ pub enum IndexConstraint {
     Unique,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcedureBodySql {
     pub sql_text: String,
     pub kind: String,
