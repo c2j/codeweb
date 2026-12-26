@@ -2028,8 +2028,9 @@ impl GraphStore {
         let Some(meta) = self.sidecar else {
             // Deep defence against a half-copied artefact set: META says "no container"
             // while nodes still carry `Stored` pointers. Reachable only from hand-written
-            // wire bytes, so it has no test yet (tracking: 4b-3, PR #208 note 3); without
-            // it such a pointer would silently read as "this procedure has no SQL".
+            // wire bytes; pinned by `should_reject_stored_pointers_when_the_meta_claims_no_container`
+            // (PR #208 note 3). Without it such a pointer would silently read as "this
+            // procedure has no SQL".
             if let Some(idx) = self.first_stored_body() {
                 return Err(self.records_missing_error(idx));
             }
@@ -9986,6 +9987,52 @@ mod tests {
         let rot = GraphStore::load_bincode(&path)
             .expect("open must still accept header-consistent intra-region rot");
         assert_eq!(rot.verify_records_digest().unwrap(), Some(false));
+    }
+
+    /// PR #208 note ③: pin the `open_records` guard that rejects a half-copied artefact set
+    /// — a `store.bincode` whose META says "no records container" while its graph still
+    /// carries `Stored` body pointers. Without the branch such a pointer degrades silently to
+    /// "this procedure has no SQL"; with it the load must fail loudly.
+    ///
+    /// This state never comes off a healthy save, so it is reproduced by handing `open_records`
+    /// exactly the two facts it inspects (`self.sidecar` and the graph) rather than rewriting
+    /// the version-gated wire: a single flipped discriminant byte would misalign every field
+    /// serialized after `sidecar`, so the load would fail on decode, not reach the guard. This
+    /// is the mutation the reviewer's `first_stored_body → always None` probe survived;
+    /// neutering the predicate (or the guard) makes `open_records` return `Ok` and this test red.
+    #[test]
+    fn should_reject_stored_pointers_when_the_meta_claims_no_container() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store("half-copy", &[("p_gone", &["SELECT secret FROM t"])]);
+        store.save_bincode(&path).unwrap();
+        let mut loaded = GraphStore::load_bincode(&path).unwrap();
+        // The real artifact is coherent: a container exists and exactly one slot points into it.
+        assert!(
+            loaded.sidecar.is_some(),
+            "healthy save carries a META record"
+        );
+        let carrier = routine_index(&loaded, "p_gone");
+        assert!(
+            matches!(
+                loaded.body_sql_slot(carrier),
+                Some(BodySqlSlot::Stored { .. })
+            ),
+            "fixture body must be a Stored pointer for the guard to apply"
+        );
+
+        // Simulate a store.bincode that lost its META: `sidecar = None` while a Stored pointer
+        // survives. `open_records` reads only these, so it behaves exactly as if the deserialized
+        // wire had carried that disagreement.
+        loaded.sidecar = None;
+        loaded.records = None;
+        let err = loaded
+            .open_records(&path)
+            .expect_err("META absent but a body still points to the container");
+        assert!(
+            matches!(err, crate::error::CodeWebError::SidecarMismatch { .. }),
+            "expected the half-copy guard error, got {err:?}"
+        );
     }
 
     #[test]
