@@ -487,8 +487,18 @@ eager 索引因此**天然**位于 flush 之前（`from_graph` / `rebuild_graph_
 | `should_refuse_to_hydrate_when_the_records_container_is_missing` | 删掉 `.records` 后 `load_bincode` 返回 `CodeWebError::SidecarMismatch` 并给出 `codeweb analyze` 修复命令，**绝不**退化成"该过程没有 SQL" |
 | `should_report_body_sql_totals_without_hydration` | 图内作答的计数/字节数与内联基线相等，空 body 不发布记录，`search_nodes` 零容器读；单节点 `body_sql_preview` 恰好 1 次记录读 |
 | `should_preview_a_body_over_the_limit_and_keep_the_whole_on_request` | >64 KiB 的 body 默认截到 `BODY_SQL_PREVIEW_CHARS` 且带 `total_bytes`；`full = true` 拿全文；未超限不截 |
+| `should_retire_the_records_container_when_no_body_is_left` | 无 carrier 的保存必须**删掉**容器并清空 `sidecar_meta()`：rewrite-per-save 不留墓碑，也不该在 bodyless store 旁边留一个 86 MB 孤儿文件；reload 后绑定仍为空（§3.3） |
+| `should_error_instead_of_exporting_an_unhydrated_body_pointer` | 容器句柄为 `None` 时三条出口全部报错而非退化：`node_body_sql` → `SidecarMismatch`、`to_json_document()` → 水合失败、直接 `serde_json::to_string(&store)` → 桥接层拒绝（`Stored` 永不以 `[]` 出厂，§4.3-14） |
 
-4b-1 的容器层测试（`src/graph/sidecar.rs`：round-trip、代次错位、截断、越界 ref、确定性字节、12 B ref 宽度、raw 搬运、陈旧 tmp 判定）原样保留。
+4b-1 的容器层测试（`src/graph/sidecar.rs`：round-trip、代次错位、截断、越界 ref、确定性字节、12 B ref 宽度）原样保留。**三条容器层测试是本阶段新增**——4b-1 只有 API 没有调用点，接入时才暴露这些缺口：
+
+| 测试 | 锁住的行为 |
+|---|---|
+| `should_copy_records_through_raw_bytes_without_reencoding` | `read_raw` + `append_raw` 的搬运是字节级的：重存后记录 payload 与原容器逐字节相同、kind 一致，且 raw 路径**不**计进水合读次数（否则 §9.2 的"按需"指标被搬运污染） |
+| `should_only_report_sidecar_tmp_files_old_enough_to_be_abandoned` | `stale_tmp_paths` 只报本进程命名形态且 `modified < cutoff` 的 tmp；新鲜的与形状不符的文件不得被 `sweep_stale_tmp_files` 删掉（否则误删并发 analyze 的在写文件） |
+| `should_keep_every_record_kind_within_the_kind_bits_field` | `ALL_RECORD_KINDS` 登记了每一个 `RecordKind` 且各自的 bit 互不相同——头里只有 4 B `kind_bits`，第 33 个 kind 会静默挤掉别人 |
+
+**非永真自检（mutation matrix）**：把每条生产守卫各弄坏一处（每次只改一个 token，跑完整 16 条测试集，跑完立刻还原），14 条变异里 **13 条变红**。矩阵在 `/tmp/codeweb-4b2-accept/logs/mutation-matrix2.txt`，逐条与捕获测试名见 4b-2 PR 描述。唯一 `MISSED` 是 `M13`（删掉 `RecordKind::bit()` 的 `debug_assert!`）：现有 kind 编号都 ≤ 32，断言今天不可能触发，属**前瞻守卫**而非可捕获行为；捕获它需要新增第 33 个 `RecordKind`，不在本阶段范围。`M03`（容器缺失时返回空 body）由 `should_error_instead_of_exporting_an_unhydrated_body_pointer` 捕获，`M01`（carrier 过滤器放宽到空 slot）由 `should_report_body_sql_totals_without_hydration` 捕获——两条都是 sibling 测试抓到而非点名的那条，这正是跑整组而不是跑单条的原因。
 
 ## 5. 4c `column_analysis` 按需化
 

@@ -9891,4 +9891,72 @@ mod tests {
         assert!(!small.truncated);
         assert_eq!(small.text(&small.fragments[0]), "SELECT 1");
     }
+
+    #[test]
+    fn should_retire_the_records_container_when_no_body_is_left() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let records_path = crate::graph::sidecar::records_sidecar_path(&path);
+        let mut store = sidecar_store("retire", &[("p_last", &["SELECT last FROM t_last"])]);
+        store.save_bincode(&path).unwrap();
+        assert!(
+            records_path.exists(),
+            "a save with bodies publishes a container"
+        );
+
+        // Rewrite-per-save keeps no tombstones, so a graph that cites nothing must also
+        // remove the file: an orphan container next to a bodyless store is the state
+        // §3.3 exists to prevent, and it would survive as dead weight forever.
+        let mut empty = GraphStore::from_graph("retire", CodeGraph::new());
+        empty.save_bincode(&path).unwrap();
+        assert!(
+            empty.sidecar_meta().is_none(),
+            "the persisted binding is cleared with the file"
+        );
+        assert!(!records_path.exists(), "nothing cites it, so it is gone");
+
+        let reloaded = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(reloaded.graph().node_count(), 0);
+        assert!(reloaded.sidecar_meta().is_none());
+    }
+
+    #[test]
+    fn should_error_instead_of_exporting_an_unhydrated_body_pointer() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store("unhydrated", &[("p_ptr", &["SELECT ptr FROM t_ptr"])]);
+        store.save_bincode(&path).unwrap();
+        let ptr = routine_index(&store, "p_ptr");
+        assert!(
+            store.body_sql_slot(ptr).unwrap().is_stored(),
+            "saving moves the body out of the graph"
+        );
+
+        // With the container handle gone, the export must fail loudly. `[]` would be
+        // indistinguishable from "this procedure has no SQL" (§4.3-14).
+        store.records = None;
+        let err = store
+            .node_body_sql(ptr)
+            .expect_err("a stored pointer with no reader is not an empty body");
+        assert!(
+            matches!(err, crate::error::CodeWebError::SidecarMismatch { .. }),
+            "the query path names the missing container: {err}"
+        );
+        let err = store
+            .to_json_document()
+            .expect_err("an unreadable pointer must not export");
+        assert!(
+            matches!(err, crate::error::CodeWebError::SidecarMismatch { .. }),
+            "hydration names the missing container: {err}"
+        );
+
+        // The serde bridge is the last line of defence for a caller that serializes the
+        // store without going through `to_json_document`.
+        let json =
+            serde_json::to_string(&store).expect_err("Stored must not serialize as an array");
+        assert!(
+            json.to_string().contains("records sidecar"),
+            "the error names the fix: {json}"
+        );
+    }
 }
