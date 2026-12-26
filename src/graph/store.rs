@@ -379,35 +379,46 @@ impl GraphStore {
         crate::graph::cluster::partition(&self.graph, config)
     }
 
-    pub fn ensure_consistency(&mut self) {
+    /// True when any persisted derived graph index is missing or stale.
+    ///
+    /// `node_key_index` is deliberately excluded from the criteria: several
+    /// legitimate node shapes collapse to the same `NodeKey` (e.g. multiple
+    /// anonymous `CREATE INDEX` on the same table all fold to `idx:<table>`)
+    /// and `rebuild_graph_indexes` uses `HashMap::insert`, so a healthy store
+    /// can have `node_key_index.len() < graph.node_count()` permanently. The
+    /// three remaining checks are populated in lockstep with `node_key_index`
+    /// (one push per node) and are not deduplicated, so any of them being
+    /// short already implies `node_key_index` is out of sync — checking the
+    /// dedup'd map separately only produces false positives that would
+    /// discard dynamic XML variant fingerprints injected by
+    /// [`GraphStore::enrich_fingerprint_index_with_variants`].
+    pub fn needs_index_rebuild(&self) -> bool {
         let expected = self.graph.node_count();
-        let needs_rebuild = self.node_key_index.len() != expected
-            || self.node_summaries.len() != expected
+        self.node_summaries.len() != expected
             || self.name_index.len() != expected
-            || self.type_tag_index.values().map(|v| v.len()).sum::<usize>() != expected;
+            || self.type_tag_index.values().map(|v| v.len()).sum::<usize>() != expected
+    }
 
-        if needs_rebuild {
-            eprintln!(
-                "store: stale indexes (node_summaries {}/{}, name_index {}, type_tag_index total {}), rebuilding...",
-                self.node_summaries.len(),
-                expected,
-                self.name_index.len(),
-                self.type_tag_index.values().map(|v| v.len()).sum::<usize>(),
-            );
-            self.rebuild_secondary_indexes();
+    pub fn ensure_consistency(&mut self) {
+        if !self.needs_index_rebuild() {
+            return;
         }
+        let expected = self.graph.node_count();
+        eprintln!(
+            "store: stale indexes (node_summaries {}/{}, name_index {}, type_tag_index total {}), rebuilding...",
+            self.node_summaries.len(),
+            expected,
+            self.name_index.len(),
+            self.type_tag_index.values().map(|v| v.len()).sum::<usize>(),
+        );
+        self.rebuild_secondary_indexes();
     }
 
     pub fn ensure_consistency_with_progress(&mut self) {
-        let expected = self.graph.node_count();
-        let needs_rebuild = self.node_key_index.len() != expected
-            || self.node_summaries.len() != expected
-            || self.name_index.len() != expected
-            || self.type_tag_index.values().map(|v| v.len()).sum::<usize>() != expected;
-
-        if !needs_rebuild {
+        if !self.needs_index_rebuild() {
             return;
         }
+        let expected = self.graph.node_count();
 
         let pb = indicatif::ProgressBar::new(expected as u64);
         pb.set_style(
@@ -4410,6 +4421,65 @@ mod tests {
         let summaries_before = store.node_summaries().len();
         store.ensure_consistency();
         assert_eq!(store.node_summaries().len(), summaries_before);
+    }
+
+    #[test]
+    fn should_not_flag_index_rebuild_for_legitimate_duplicate_node_keys() {
+        // Two anonymous `CREATE INDEX` on the same table fold to the same
+        // NodeKey (`idx:<table>`), so `node_key_index.len() < graph.node_count()`
+        // is a healthy invariant, not a staleness signal. ensure_consistency
+        // must not mis-fire a rebuild on such a store (issue #202 PR #204 P1):
+        // a spurious rebuild drops iBatis dynamic variant fingerprints injected
+        // by `enrich_fingerprint_index_with_variants`.
+        use crate::graph::SourceLocation;
+        use std::sync::Arc;
+
+        let loc = SourceLocation {
+            file: Arc::new(std::path::PathBuf::from("dup.sql")),
+            line: 1,
+        };
+        let anon_index = |cols: Vec<String>| Node::Index {
+            name: None,
+            table_schema: Some("public".into()),
+            table_name: "dup_tbl".into(),
+            unique: false,
+            global: false,
+            index_method: None,
+            columns: cols,
+            tablespace: None,
+            where_clause: None,
+            constraint: None,
+            location: loc.clone(),
+        };
+        let mut graph = CodeGraph::new();
+        graph.add_node(anon_index(vec!["col_a".into()]));
+        graph.add_node(anon_index(vec!["col_b".into()]));
+        let store = GraphStore::from_graph("test", graph);
+        assert!(
+            store.node_key_index.len() < store.graph.node_count(),
+            "fixture must exercise NodeKey collapse: keys={} nodes={}",
+            store.node_key_index.len(),
+            store.graph.node_count(),
+        );
+        assert!(
+            !store.needs_index_rebuild(),
+            "healthy store with duplicate NodeKeys must not flag ensure_consistency rebuild"
+        );
+
+        // Round-trip through save/load and re-check: same conclusion.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.bincode");
+        store.save_bincode(&path).unwrap();
+        let mut reloaded = GraphStore::load_bincode(&path).unwrap();
+        assert!(
+            !reloaded.needs_index_rebuild(),
+            "duplicate-NodeKey store must still be considered consistent after bincode roundtrip"
+        );
+        reloaded.ensure_consistency();
+        assert!(
+            !reloaded.needs_index_rebuild(),
+            "ensure_consistency must leave a healthy duplicate-NodeKey store untouched"
+        );
     }
 
     #[test]
