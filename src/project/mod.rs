@@ -659,7 +659,7 @@ impl Project {
         let nodes = new_store.graph().node_count();
         let edges = new_store.graph().edge_count();
 
-        self.save_store(&new_store)?;
+        self.save_store(&mut new_store)?;
         runtime::log_stage_metrics("save", save_start.elapsed().as_millis(), rss_warn_threshold);
         self.store = Some(new_store);
 
@@ -739,7 +739,10 @@ impl Project {
         self.root.join(&self.config.store.path)
     }
 
-    pub fn save_store(&self, store: &GraphStore) -> Result<()> {
+    /// Persist `store` to the configured location. Takes `&mut` because saving moves
+    /// routine bodies into the records sidecar and rewrites their slots (#202 Tier 4);
+    /// the caller keeps the store (and the pointers) it handed in.
+    pub fn save_store(&self, store: &mut GraphStore) -> Result<()> {
         let path = self.store_path();
         match self.config.store.format {
             config::StoreFormat::Bincode => store.save_bincode(&path)?,

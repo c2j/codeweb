@@ -58,6 +58,15 @@ pub enum RecordKind {
     ColumnMappings = 3,
 }
 
+/// Every kind the container knows about. Adding a variant means appending here too —
+/// `should_keep_every_record_kind_within_the_kind_bits_field` then fails if the new
+/// kind no longer fits in the `u32` `kind_bits` header field.
+pub const ALL_RECORD_KINDS: [RecordKind; 3] = [
+    RecordKind::BodySql,
+    RecordKind::ColumnAnalysis,
+    RecordKind::ColumnMappings,
+];
+
 impl RecordKind {
     fn as_u32(self) -> u32 {
         self as u32
@@ -72,7 +81,15 @@ impl RecordKind {
         }
     }
 
+    /// `kind_bits` is a `u32`, so only kinds `1..=32` have a bit. A 33rd kind must
+    /// widen the header field (and bump the container version) rather than wrap:
+    /// in release the shift would mask to bit 0 and set the wrong flag silently.
     fn bit(self) -> u32 {
+        debug_assert!(
+            (1..=u32::BITS).contains(&self.as_u32()),
+            "RecordKind {} no longer fits in the u32 kind_bits field",
+            self.as_u32()
+        );
         1u32 << (self.as_u32() - 1)
     }
 }
@@ -103,8 +120,9 @@ impl SidecarRecord for Vec<crate::graph::ProcedureBodySql> {
 }
 
 /// Identity of one published sidecar generation, persisted in the store so the two
-/// files can be cross-checked on load.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// files can be cross-checked on load. Serialized inside `GraphStore` from 4b-2
+/// onward, therefore feature-independent like every other persisted type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarMeta {
     pub generation: u64,
     pub digest: [u8; DIGEST_LEN],
@@ -132,6 +150,72 @@ fn tmp_path_for(records_path: &Path) -> PathBuf {
         .unwrap_or_else(|| "records".to_string());
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     records_path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq))
+}
+
+/// Temporary files left behind by a save that never reached its rename. A process
+/// killed by `SIGKILL` skips [`Drop`], so `.store.bincode.<pid>.<seq>.tmp` and
+/// `.store.bincode.records.<pid>.<seq>.tmp` can survive in `.codeweb/`.
+///
+/// Returns candidates only; the caller decides whether to delete them. `older_than`
+/// is the guard against racing a save that is in flight right now — a concurrent
+/// `codeweb analyze` writes its own tmp with a different pid, and deleting it mid
+/// rename would turn a healthy save into a spurious failure.
+///
+/// Only names this module could have produced are reported: `.{prefix}.<pid>.<seq>.tmp`
+/// with both numeric components, so an unrelated user file is never a candidate.
+pub fn stale_tmp_paths(store_path: &Path, older_than: std::time::Duration) -> Vec<PathBuf> {
+    let Some(parent) = store_path.parent() else {
+        return Vec::new();
+    };
+    let prefixes: Vec<String> = {
+        let store_name = store_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let records_name = records_sidecar_path(store_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        vec![format!(".{store_name}."), format!(".{records_name}.")]
+    };
+
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(older_than)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+
+    entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                return false;
+            };
+            if !name.ends_with(".tmp") {
+                return false;
+            }
+            // `.store.bincode.` is a prefix of `.store.bincode.records.`, so every
+            // candidate prefix must be tried: stopping at the first textual match
+            // would reject the records tmp name and never sweep it.
+            let ours = prefixes
+                .iter()
+                .filter_map(|p| name.strip_prefix(p.as_str()))
+                .any(|rest| match rest.trim_end_matches(".tmp").split_once('.') {
+                    Some((pid, seq)) => pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok(),
+                    None => false,
+                });
+            if !ours {
+                return false;
+            }
+            let modified = path
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            modified < cutoff
+        })
+        .collect()
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> crate::error::CodeWebError {
@@ -218,6 +302,24 @@ impl SidecarWriter {
             .with_fixint_encoding()
             .serialize(value)
             .map_err(|e| oversize(format!("records sidecar serialize: {}", e)))?;
+        self.append_payload(T::KIND, &payload)
+    }
+
+    /// Append a payload that is already encoded, e.g. copied out of the previous
+    /// generation by [`SidecarReader::read_raw`].
+    pub fn append_raw(
+        &mut self,
+        kind: RecordKind,
+        payload: &[u8],
+    ) -> crate::error::Result<SidecarRef> {
+        self.append_payload(kind, payload)
+    }
+
+    fn append_payload(
+        &mut self,
+        kind: RecordKind,
+        payload: &[u8],
+    ) -> crate::error::Result<SidecarRef> {
         let payload_len = u32::try_from(payload.len()).map_err(|_| {
             oversize(format!(
                 "records sidecar record of {} bytes exceeds the 4 GiB per-record limit",
@@ -226,7 +328,6 @@ impl SidecarWriter {
         })?;
         let record_len = RECORD_HEADER_SIZE + payload_len;
         let offset = self.offset;
-        let kind = T::KIND;
 
         let mut frame = [0u8; RECORD_HEADER_SIZE as usize];
         frame[..4].copy_from_slice(&record_len.to_le_bytes());
@@ -234,10 +335,10 @@ impl SidecarWriter {
 
         self.inner
             .write_all(&frame)
-            .and_then(|()| self.inner.write_all(&payload))
+            .and_then(|()| self.inner.write_all(payload))
             .map_err(|e| io_err(&self.tmp_path, e))?;
         self.hasher.update(&frame);
-        self.hasher.update(&payload);
+        self.hasher.update(payload);
 
         self.kind_bits |= kind.bit();
         self.offset += u64::from(record_len);
@@ -412,9 +513,11 @@ pub struct SidecarReader {
 }
 
 /// On unix `read_at` is a positional read that needs no mutable file offset, so
-/// `&self` suffices and concurrent readers never interfere. Windows only offers
-/// `seek_read`, which moves the shared file pointer, so the handle sits behind a
-/// lock there. Neither path uses `unsafe` or adds a dependency.
+/// `&self` suffices and concurrent readers never interfere.
+/// Windows offers only `seek_read`, which moves the shared file pointer, so the
+/// handle sits behind a lock there. Any other non-unix target gets the same lock
+/// with plain `seek` + `read`, which is semantically identical and needs no
+/// platform extension trait at all. No path uses `unsafe` or adds a dependency.
 #[cfg(unix)]
 type PositionalFile = File;
 
@@ -435,7 +538,7 @@ fn read_at(file: &PositionalFile, buf: &mut [u8], offset: u64) -> std::io::Resul
     Ok(done)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn read_at(file: &PositionalFile, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
     use std::os::windows::fs::FileExt;
     let guard = match file.lock() {
@@ -445,6 +548,25 @@ fn read_at(file: &PositionalFile, buf: &mut [u8], offset: u64) -> std::io::Resul
     let mut done = 0;
     while done < buf.len() {
         let read = guard.seek_read(&mut buf[done..], offset + done as u64)?;
+        if read == 0 {
+            break;
+        }
+        done += read;
+    }
+    Ok(done)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_at(file: &PositionalFile, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut guard = match file.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.seek(SeekFrom::Start(offset))?;
+    let mut done = 0;
+    while done < buf.len() {
+        let read = guard.read(&mut buf[done..])?;
         if read == 0 {
             break;
         }
@@ -534,6 +656,48 @@ impl SidecarReader {
 
     /// Decode the record `reference` points at.
     pub fn read<T: SidecarRecord>(&self, reference: &SidecarRef) -> crate::error::Result<T> {
+        let (stored_kind, frame) = self.read_frame(reference)?;
+        if stored_kind != T::KIND {
+            return Err(corrupt(
+                &self.records_path,
+                reference.offset,
+                format!(
+                    "record is a {:?} but the caller asked for {:?}",
+                    stored_kind,
+                    T::KIND
+                ),
+            ));
+        }
+
+        let payload = &frame[RECORD_HEADER_SIZE as usize..];
+        use bincode::Options;
+        let value = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(payload.len() as u64)
+            .deserialize(payload)
+            .map_err(|e| {
+                corrupt(
+                    &self.records_path,
+                    reference.offset,
+                    format!("bincode: {}", e),
+                )
+            })?;
+        self.hydrate_count.fetch_add(1, Ordering::Relaxed);
+        Ok(value)
+    }
+
+    /// A record's kind plus its payload bytes, with the payload left encoded.
+    ///
+    /// 4b-2 uses this to move surviving records into the next generation: re-encoding
+    /// ~180 MB of bodies on every incremental save would put back in RAM exactly what
+    /// the sidecar took out. Validation is shared with [`Self::read`] via
+    /// [`Self::read_frame`], and this does not count as a hydration.
+    pub fn read_raw(&self, reference: &SidecarRef) -> crate::error::Result<(RecordKind, Vec<u8>)> {
+        let (kind, frame) = self.read_frame(reference)?;
+        Ok((kind, frame[RECORD_HEADER_SIZE as usize..].to_vec()))
+    }
+
+    fn read_frame(&self, reference: &SidecarRef) -> crate::error::Result<(RecordKind, Vec<u8>)> {
         if reference.len < RECORD_HEADER_SIZE {
             return Err(corrupt(
                 &self.records_path,
@@ -591,33 +755,7 @@ impl SidecarReader {
                 format!("unknown record kind {}", u32_at(&buf, 4)),
             )
         })?;
-        if stored_kind != T::KIND {
-            return Err(corrupt(
-                &self.records_path,
-                reference.offset,
-                format!(
-                    "record is a {:?} but the caller asked for {:?}",
-                    stored_kind,
-                    T::KIND
-                ),
-            ));
-        }
-
-        let payload = &buf[RECORD_HEADER_SIZE as usize..];
-        use bincode::Options;
-        let value = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .with_limit(payload.len() as u64)
-            .deserialize(payload)
-            .map_err(|e| {
-                corrupt(
-                    &self.records_path,
-                    reference.offset,
-                    format!("bincode: {}", e),
-                )
-            })?;
-        self.hydrate_count.fetch_add(1, Ordering::Relaxed);
-        Ok(value)
+        Ok((stored_kind, buf))
     }
 
     /// Recompute the records-region digest and compare it with the header. Streams
@@ -679,8 +817,8 @@ fn read_exact(
 mod tests {
     use crate::error::CodeWebError;
     use crate::graph::sidecar::{
-        records_sidecar_path, RecordKind, SidecarMeta, SidecarReader, SidecarRecord, SidecarRef,
-        SidecarWriter,
+        records_sidecar_path, stale_tmp_paths, RecordKind, SidecarMeta, SidecarReader,
+        SidecarRecord, SidecarRef, SidecarWriter, ALL_RECORD_KINDS, HEADER_SIZE,
     };
     use crate::graph::ProcedureBodySql;
     use serde::{Deserialize, Serialize};
@@ -993,5 +1131,144 @@ mod tests {
             .deserialize(&bytes)
             .unwrap();
         assert_eq!(back, reference);
+    }
+
+    /// `kind_bits` is a `u32`, so a 33rd kind would wrap and flag the wrong bit in
+    /// release (the shift masks to 0). Asserted through the public bit function so it
+    /// fails on every feature combination, not only under `debug_assertions`.
+    #[test]
+    fn should_copy_records_through_raw_bytes_without_reencoding() {
+        // 4b-2 re-pack: a save must move an already-stored record into the next
+        // generation without decoding it — a routine body can be ~1.2 MB and the whole
+        // region ~180 MB, so decode+re-encode on every incremental save would put the
+        // payload back in RAM, which is what Tier 4 exists to avoid.
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+        let (refs, meta) = write_sample(&store_path, 7);
+        let records_path = records_sidecar_path(&store_path);
+        let before = std::fs::read(&records_path).unwrap();
+        let region = HEADER_SIZE as usize..HEADER_SIZE as usize + meta.records_len as usize;
+
+        let reader = SidecarReader::open(&store_path, meta.generation, &meta.digest).unwrap();
+        let mut repacked = SidecarWriter::create(&store_path, 8).unwrap();
+        let mut new_refs = Vec::new();
+        for r in &refs {
+            let (kind, payload) = reader.read_raw(r).unwrap();
+            new_refs.push(repacked.append_raw(kind, &payload).unwrap());
+        }
+        let second = repacked.finish().unwrap();
+
+        let after = std::fs::read(&records_path).unwrap();
+        assert_eq!(meta.records_len, second.records_len);
+        assert_eq!(
+            &after[region.clone()],
+            &before[region],
+            "重打包后的 records 区必须逐字节相同"
+        );
+        assert_eq!(new_refs, refs, "稠密追加的 offset 必须可复现");
+        assert_eq!(second.generation, 8);
+
+        // The copied records still decode under their kind.
+        let reread = SidecarReader::open(&store_path, 8, &second.digest).unwrap();
+        assert_eq!(reread.hydrate_count(), 0, "raw 搬运本身不该计入水合次数");
+        let copied = reread
+            .read::<Vec<ProcedureBodySql>>(&refs[1])
+            .expect("copied record must decode");
+        assert_eq!(reread.hydrate_count(), 1, "解码一条才计一次水合");
+        assert_eq!(
+            copied,
+            reader.read::<Vec<ProcedureBodySql>>(&refs[1]).unwrap()
+        );
+        assert_eq!(reread.record_count(), refs.len() as u32);
+
+        // A ref past the region is an error, not a panic and not a short read.
+        let bogus = SidecarRef {
+            offset: meta.records_len,
+            len: 8,
+        };
+        assert!(matches!(
+            reader.read_raw(&bogus),
+            Err(CodeWebError::CorruptRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn should_keep_every_record_kind_within_the_kind_bits_field() {
+        assert_eq!(
+            ALL_RECORD_KINDS.len(),
+            3,
+            "追加 RecordKind 时必须同时登记进 ALL_RECORD_KINDS，否则本守卫形同虚设"
+        );
+        let mut seen = 0u32;
+        for kind in ALL_RECORD_KINDS {
+            let raw = kind.as_u32();
+            assert!(
+                (1..=u32::BITS).contains(&raw),
+                "RecordKind {raw} 超出 u32 kind_bits 可表示范围"
+            );
+            let bit = kind.bit();
+            assert_ne!(bit, 0, "RecordKind {raw} 的 bit 不该为 0");
+            assert_eq!(
+                bit & seen,
+                0,
+                "RecordKind {raw} 与已登记的 kind 共用同一个 bit"
+            );
+            seen |= bit;
+            assert_eq!(
+                RecordKind::from_u32(raw),
+                Some(kind),
+                "kind {raw} 的编号必须能原样读回"
+            );
+        }
+    }
+
+    #[test]
+    fn should_only_report_sidecar_tmp_files_old_enough_to_be_abandoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+        let records_path = records_sidecar_path(&store_path);
+
+        // Live artefacts must never be sweep candidates, however old they look.
+        std::fs::write(&store_path, b"store").unwrap();
+        std::fs::write(&records_path, b"records").unwrap();
+        // Abandoned saves from this exact naming scheme.
+        let stale_store = dir.path().join(".store.bincode.99991.0.tmp");
+        let stale_records = dir.path().join(".store.bincode.records.99992.3.tmp");
+        std::fs::write(&stale_store, b"half").unwrap();
+        std::fs::write(&stale_records, b"half").unwrap();
+        // Look-alikes this module could not have produced.
+        std::fs::write(dir.path().join(".store.bincode.notation.tmp"), b"mine").unwrap();
+        std::fs::write(dir.path().join("store.bincode.records.1.0.tmp"), b"no-dot").unwrap();
+        std::fs::write(dir.path().join(".notes.tmp"), b"unrelated").unwrap();
+
+        let cutoff = std::time::Duration::from_secs(60);
+        let found = stale_tmp_paths(&store_path, std::time::Duration::ZERO);
+        assert!(
+            found.contains(&stale_store) && found.contains(&stale_records),
+            "刚写下的陈旧 tmp 在 ZERO 阈值下应被列出: {found:?}"
+        );
+        for path in &found {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                !name.contains("notation") && !name.starts_with("store."),
+                "非本模块命名格式的 .tmp 不该成为候选: {name}"
+            );
+            assert_ne!(path, &store_path);
+            assert_ne!(path, &records_path);
+        }
+
+        // A threshold in the future means "nothing is old enough yet", so a save that
+        // is genuinely in flight is never reported.
+        assert!(
+            stale_tmp_paths(&store_path, cutoff).is_empty(),
+            "mtime 新于阈值的 tmp 不得被报告，否则会误删并发保存的中间态"
+        );
+        // The records path itself is a store path of nothing: only its own naming
+        // family is a candidate, never the neighbouring store's.
+        assert_eq!(
+            stale_tmp_paths(&records_path, std::time::Duration::ZERO),
+            vec![stale_records],
+            "以 records 文件为锚点时只能命中它自己的 tmp"
+        );
     }
 }

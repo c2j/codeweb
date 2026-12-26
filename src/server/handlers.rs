@@ -142,6 +142,9 @@ async fn nodes(
 #[derive(serde::Deserialize)]
 struct SearchSqlQuery {
     q: String,
+    /// Return whole `body_sql` fragments instead of a preview (issue #202 Tier 4).
+    #[serde(default)]
+    full: Option<bool>,
 }
 
 async fn search_sql(
@@ -162,27 +165,32 @@ async fn search_sql(
             let out_deg = graph
                 .neighbors_directed(idx, petgraph::Direction::Outgoing)
                 .count();
-            let body_sql = match node {
-                Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => {
-                    if body_sql.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            body_sql
-                                .iter()
-                                .map(|s| {
-                                    serde_json::json!({
-                                        "sql": s.sql_text,
-                                        "kind": s.kind,
-                                        "matched": prepared.matches(&s.sql_text),
-                                    })
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    }
-                }
-                _ => None,
+            // `body_sql` lives in the records container since v18: hydrate the node this
+            // result renders and keep the array shape the UI already reads (§4.3-7).
+            let (preview, body_sql_error) = match state
+                .store()
+                .body_sql_preview(idx, query.full.unwrap_or(false))
+            {
+                Ok(preview) => (preview, None),
+                Err(err) => (None, Some(err.to_string())),
             };
+            let body_sql: Option<Vec<Value>> = preview.as_ref().map(|preview| {
+                preview
+                    .fragments
+                    .iter()
+                    .map(|s| {
+                        let mut entry = serde_json::json!({
+                            "sql": preview.text(s),
+                            "kind": s.kind,
+                            "matched": prepared.matches(&s.sql_text),
+                        });
+                        if preview.truncated {
+                            entry["sql_bytes"] = serde_json::json!(s.sql_text.len());
+                        }
+                        entry
+                    })
+                    .collect()
+            });
             serde_json::json!({
                 "id": idx.index(),
                 "key": display_key,
@@ -191,6 +199,9 @@ async fn search_sql(
                 "in_degree": in_deg,
                 "out_degree": out_deg,
                 "body_sql": body_sql,
+                "body_sql_truncated": preview.as_ref().is_some_and(|p| p.truncated),
+                "body_sql_total_bytes": preview.as_ref().map(|p| p.total_bytes),
+                "body_sql_error": body_sql_error,
             })
         })
         .collect();
@@ -369,14 +380,12 @@ async fn node_detail(
             id,
             location,
             partial,
-            body_sql,
             ..
         }
         | Node::Function {
             id,
             location,
             partial,
-            body_sql,
             ..
         } => {
             properties.push(serde_json::json!({"label": "schema", "value": id.schema}));
@@ -389,17 +398,42 @@ async fn node_detail(
             if *partial {
                 properties.push(serde_json::json!({"label": "partial", "value": "true"}));
             }
-            if !body_sql.is_empty() {
-                let body_sql_list: Vec<Value> = body_sql
+            // Read only this node's body out of the records container; a body the size
+            // of the largest delivery-corpus one (1.3 MB) stays a preview unless asked
+            // for whole (§4.3-7).
+            let preview = state
+                .store()
+                .body_sql_preview(idx, query.full.unwrap_or(false))
+                .map_err(|err| {
+                    eprintln!("node_detail: {}", err);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?;
+            if let Some(preview) = preview.as_ref() {
+                let body_sql_list: Vec<Value> = preview
+                    .fragments
                     .iter()
                     .map(|s| {
-                        serde_json::json!({
-                            "sql": s.sql_text,
+                        let mut entry = serde_json::json!({
+                            "sql": preview.text(s),
                             "kind": s.kind,
-                        })
+                        });
+                        if preview.truncated {
+                            entry["sql_bytes"] = serde_json::json!(s.sql_text.len());
+                        }
+                        entry
                     })
                     .collect();
                 properties.push(serde_json::json!({"label": "body_sql", "value": body_sql_list}));
+                if preview.truncated {
+                    properties.push(serde_json::json!({
+                        "label": "body_sql_truncated",
+                        "value": "true",
+                    }));
+                    properties.push(serde_json::json!({
+                        "label": "body_sql_total_bytes",
+                        "value": preview.total_bytes,
+                    }));
+                }
             }
         }
         Node::JavaMethod {
@@ -445,6 +479,9 @@ struct TraceQuery {
 #[derive(serde::Deserialize)]
 struct DetailQuery {
     depth: Option<usize>,
+    /// Return whole `body_sql` fragments instead of a preview (issue #202 Tier 4).
+    #[serde(default)]
+    full: Option<bool>,
 }
 
 async fn trace(

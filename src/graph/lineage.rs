@@ -2174,7 +2174,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         }
     }
 

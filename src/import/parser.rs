@@ -167,7 +167,7 @@ impl CgefParser {
                     id,
                     location: loc,
                     partial,
-                    body_sql: Vec::new(),
+                    body_sql: crate::graph::BodySqlSlot::default(),
                 })
             }
             "function" => {
@@ -196,7 +196,7 @@ impl CgefParser {
                     id,
                     location: loc,
                     partial,
-                    body_sql: Vec::new(),
+                    body_sql: crate::graph::BodySqlSlot::default(),
                 })
             }
             "table" => {

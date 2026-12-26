@@ -1551,7 +1551,7 @@ fn cmd_merge(stores: &[PathBuf], output: &Path, name: &str) -> Result<()> {
         loaded.push(store);
     }
 
-    let merged = graph::store::GraphStore::merge(loaded, name);
+    let mut merged = graph::store::GraphStore::merge(loaded, name);
     eprintln!(
         "Merged: {} nodes, {} edges",
         merged.graph().node_count(),
@@ -1592,7 +1592,7 @@ fn cmd_dedup(project: &Path, output: Option<&Path>, dry_run: bool) -> Result<()>
         store.save_bincode(out_path)?;
         eprintln!("Saved to {}", out_path.display());
     } else {
-        proj.save_store(&store)?;
+        proj.save_store(&mut store)?;
         eprintln!("Store updated in-place");
     }
 
@@ -2993,18 +2993,14 @@ fn cmd_trace_sql(sql: Option<&str>, file: Option<&Path>, project: &Path) -> Resu
                 print_sql_block(&lines, tag, 5);
                 println_stdout!();
             }
-            Node::Procedure {
-                id,
-                location,
-                body_sql,
-                ..
-            } => {
+            Node::Procedure { id, location, .. } => {
                 println_stdout!("  Procedure: {}  [{}%]", id, score_pct);
                 println_stdout!(
                     "    file:  {}:{}",
                     location.file.to_string_lossy(),
                     location.line
                 );
+                let body_sql = store.node_body_sql(*idx)?;
                 let matching: Vec<_> = body_sql
                     .iter()
                     .filter(|s| prepared.matches(&s.sql_text))
@@ -3038,18 +3034,14 @@ fn cmd_trace_sql(sql: Option<&str>, file: Option<&Path>, project: &Path) -> Resu
                 }
                 println_stdout!();
             }
-            Node::Function {
-                id,
-                location,
-                body_sql,
-                ..
-            } => {
+            Node::Function { id, location, .. } => {
                 println_stdout!("  Function: {}  [{}%]", id, score_pct);
                 println_stdout!(
                     "    file:  {}:{}",
                     location.file.to_string_lossy(),
                     location.line
                 );
+                let body_sql = store.node_body_sql(*idx)?;
                 let matching: Vec<_> = body_sql
                     .iter()
                     .filter(|s| prepared.matches(&s.sql_text))
@@ -3683,7 +3675,7 @@ fn cmd_import(
             .unwrap_or("imported")
     });
 
-    let store = graph::store::GraphStore::from_graph(project_name, parsed.graph);
+    let mut store = graph::store::GraphStore::from_graph(project_name, parsed.graph);
     let stats = store.stats();
 
     if output.extension().is_some_and(|e| e == "json") {

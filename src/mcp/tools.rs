@@ -255,6 +255,9 @@ pub struct NodeDetailParams {
     pub ids: Vec<usize>,
     #[serde(default)]
     pub depth: Option<usize>,
+    /// Return whole `body_sql` fragments instead of a preview (issue #202 Tier 4).
+    #[serde(default)]
+    pub body_sql_full: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -269,6 +272,9 @@ pub struct TraceParams {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SearchSqlParams {
     pub sql: String,
+    /// Return whole `body_sql` fragments instead of a preview (issue #202 Tier 4).
+    #[serde(default)]
+    pub body_sql_full: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -637,14 +643,12 @@ impl McpState {
                     id: proc_id,
                     location,
                     partial,
-                    body_sql,
                     ..
                 }
                 | Node::Function {
                     id: proc_id,
                     location,
                     partial,
-                    body_sql,
                     ..
                 } => {
                     properties
@@ -659,18 +663,47 @@ impl McpState {
                     if *partial {
                         properties.push(serde_json::json!({"label": "partial", "value": "true"}));
                     }
-                    if !body_sql.is_empty() {
-                        let body_sql_list: Vec<serde_json::Value> = body_sql
+                    // Bodies live in the records container since v18, so hydrate only the
+                    // node being rendered and cut huge text unless the caller asked for it
+                    // all (#202 Tier 4 §4.3-6).
+                    let preview =
+                        match store.body_sql_preview(idx, params.body_sql_full.unwrap_or(false)) {
+                            Ok(preview) => preview,
+                            Err(err) => {
+                                properties.push(serde_json::json!({
+                                    "label": "body_sql_error",
+                                    "value": err.to_string(),
+                                }));
+                                None
+                            }
+                        };
+                    if let Some(preview) = preview.as_ref() {
+                        let body_sql_list: Vec<serde_json::Value> = preview
+                            .fragments
                             .iter()
                             .map(|s| {
-                                serde_json::json!({
-                                    "sql": s.sql_text,
+                                let mut entry = serde_json::json!({
+                                    "sql": preview.text(s),
                                     "kind": s.kind,
-                                })
+                                });
+                                if preview.truncated {
+                                    entry["sql_bytes"] = serde_json::json!(s.sql_text.len());
+                                }
+                                entry
                             })
                             .collect();
                         properties
                             .push(serde_json::json!({"label": "body_sql", "value": body_sql_list}));
+                        if preview.truncated {
+                            properties.push(serde_json::json!({
+                                "label": "body_sql_truncated",
+                                "value": "true",
+                            }));
+                            properties.push(serde_json::json!({
+                                "label": "body_sql_total_bytes",
+                                "value": preview.total_bytes,
+                            }));
+                        }
                     }
                 }
                 Node::JavaMethod {
@@ -769,26 +802,30 @@ impl McpState {
                 let detail = node_sub_type_tag(node);
                 let in_deg = graph.neighbors_directed(idx, Direction::Incoming).count();
                 let out_deg = graph.neighbors_directed(idx, Direction::Outgoing).count();
-                let body_sql = match node {
-                    Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => {
-                        if body_sql.is_empty() {
-                            None
-                        } else {
-                            Some(
-                                body_sql
-                                    .iter()
-                                    .map(|s| {
-                                        serde_json::json!({
-                                            "sql": s.sql_text,
-                                            "kind": s.kind,
-                                        })
-                                    })
-                                    .collect::<Vec<_>>(),
-                            )
-                        }
-                    }
-                    _ => None,
-                };
+                // Same contract as `codeweb_node_detail`: hydrate the node this result
+                // renders, keep the array shape, add the preview flags (§4.3-6).
+                let (preview, body_sql_error) =
+                    match store.body_sql_preview(idx, params.body_sql_full.unwrap_or(false)) {
+                        Ok(preview) => (preview, None),
+                        Err(err) => (None, Some(err.to_string())),
+                    };
+                let body_sql: Option<Vec<serde_json::Value>> = preview.as_ref().map(|preview| {
+                    preview
+                        .fragments
+                        .iter()
+                        .map(|s| {
+                            let mut entry = serde_json::json!({
+                                "sql": preview.text(s),
+                                "kind": s.kind,
+                            });
+                            if preview.truncated {
+                                entry["sql_bytes"] = serde_json::json!(s.sql_text.len());
+                            }
+                            entry
+                        })
+                        .collect()
+                });
+                let truncated = preview.as_ref().is_some_and(|p| p.truncated);
                 serde_json::json!({
                     "id": idx.index(),
                     "key": display_key,
@@ -797,6 +834,9 @@ impl McpState {
                     "in_degree": in_deg,
                     "out_degree": out_deg,
                     "body_sql": body_sql,
+                    "body_sql_truncated": truncated,
+                    "body_sql_total_bytes": preview.as_ref().map(|p| p.total_bytes),
+                    "body_sql_error": body_sql_error,
                 })
             })
             .collect();

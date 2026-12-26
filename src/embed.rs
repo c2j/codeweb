@@ -589,7 +589,7 @@ mod tests {
             },
             location: loc("a.sql", 1),
             partial: true,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let func = g.add_node(Node::Function {
             id: RoutineId {
@@ -600,7 +600,7 @@ mod tests {
             },
             location: loc("b.sql", 2),
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let pkg = g.add_node(Node::Package {
             schema: Some("s".into()),

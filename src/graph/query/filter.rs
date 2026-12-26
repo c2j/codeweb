@@ -130,7 +130,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         let filter = NodeFilter::new().with_type("proc");
         assert!(filter.matches(&proc));
