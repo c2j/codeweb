@@ -510,6 +510,7 @@ pub struct SidecarReader {
     file: PositionalFile,
     header: SidecarHeader,
     hydrate_count: AtomicU64,
+    scan_count: AtomicU64,
 }
 
 /// On unix `read_at` is a positional read that needs no mutable file offset, so
@@ -632,6 +633,7 @@ impl SidecarReader {
             file,
             header,
             hydrate_count: AtomicU64::new(0),
+            scan_count: AtomicU64::new(0),
         })
     }
 
@@ -652,6 +654,13 @@ impl SidecarReader {
     /// only need inline summaries really never touched the sidecar.
     pub fn hydrate_count(&self) -> u64 {
         self.hydrate_count.load(Ordering::Relaxed)
+    }
+
+    /// Sequential scans started against this container, counted separately from
+    /// [`Self::hydrate_count`] so a whole-region pass can never be mistaken for
+    /// on-demand reads in the §9.2 acceptance oracle.
+    pub fn scan_count(&self) -> u64 {
+        self.scan_count.load(Ordering::Relaxed)
     }
 
     /// Decode the record `reference` points at.
@@ -779,6 +788,171 @@ impl SidecarReader {
             done += want as u64;
         }
         Ok(hasher.finalize().as_bytes()[..DIGEST_LEN] == self.header.meta.digest)
+    }
+
+    /// Walk the records region in append order as one buffered pass.
+    ///
+    /// `search_by_sql` used to ask for one record per routine — 17,566 positional reads
+    /// on the delivery corpus — which is the same bytes as this single sequential pass.
+    /// Two properties are deliberate: the region's `records_len` is the boundary rather
+    /// than the file's EOF, so bytes written after a region can never be mistaken for a
+    /// record; and each frame is validated as it is met, because [`Self::open`] only
+    /// compares the header digest against the store's copy and leaves intra-region rot
+    /// to be found record by record. A damaged frame ends the walk with
+    /// `CorruptRecord` instead of jumping on the bad length prefix.
+    ///
+    /// Scanning is not hydrating: it never decodes and never touches
+    /// [`Self::hydrate_count`], so callers that count on-demand reads keep measuring
+    /// what they mean.
+    pub fn scan_records(&self) -> RecordScan<'_> {
+        self.scan_count.fetch_add(1, Ordering::Relaxed);
+        RecordScan {
+            reader: self,
+            cursor: self.header.records_start,
+            window_at: self.header.records_start,
+            next_read: self.header.records_start,
+            // `open` already proved this sum fits in a `u64` and lies inside the file.
+            region_end: self.header.records_start + self.header.meta.records_len,
+            buf: Vec::new(),
+            lo: 0,
+            filled: false,
+            done: false,
+        }
+    }
+}
+
+/// Append-order iterator over raw records, produced by [`SidecarReader::scan_records`].
+#[derive(Debug)]
+pub struct RecordScan<'a> {
+    reader: &'a SidecarReader,
+    /// Absolute offset of the next frame's header; equals `window_at + lo`.
+    cursor: u64,
+    /// Absolute offset of `buf[lo]`.
+    window_at: u64,
+    next_read: u64,
+    region_end: u64,
+    buf: Vec<u8>,
+    lo: usize,
+    filled: bool,
+    done: bool,
+}
+
+/// Read-ahead window: same size as the writer's buffer so a save and a scan move
+/// equal amounts of bytes per syscall.
+const SCAN_BUF_BYTES: usize = WRITE_BUF_BYTES;
+
+impl<'a> RecordScan<'a> {
+    fn avail(&self) -> usize {
+        self.buf.len() - self.lo
+    }
+
+    fn fail(&mut self, offset: u64, reason: String) -> crate::error::CodeWebError {
+        self.done = true;
+        corrupt(&self.reader.records_path, offset, reason)
+    }
+
+    /// Make sure at least `min` unread bytes sit in the window, reading the region in
+    /// windows until it is exhausted.
+    fn want(&mut self, min: usize) -> crate::error::Result<()> {
+        while self.avail() < min && !self.filled {
+            if self.lo > 0 {
+                self.buf.drain(..self.lo);
+                self.window_at += self.lo as u64;
+                self.lo = 0;
+            }
+            let remaining = self.region_end - self.next_read;
+            let want = std::cmp::min(
+                std::cmp::max(SCAN_BUF_BYTES, min - self.avail()) as u64,
+                remaining,
+            ) as usize;
+            if want == 0 {
+                self.filled = true;
+                break;
+            }
+            let base = self.buf.len();
+            self.buf.resize(base + want, 0);
+            let read = read_at(&self.reader.file, &mut self.buf[base..], self.next_read)
+                .map_err(|e| io_err(&self.reader.records_path, e))?;
+            self.buf.truncate(base + read);
+            self.next_read += read as u64;
+            if read < want {
+                self.filled = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Iterator for RecordScan<'a> {
+    type Item = crate::error::Result<(RecordKind, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        if self.cursor >= self.region_end {
+            self.done = true;
+            return None;
+        }
+        let offset = self.cursor - self.reader.header.records_start;
+        if let Err(e) = self.want(RECORD_HEADER_SIZE as usize) {
+            self.done = true;
+            return Some(Err(e));
+        }
+        if self.avail() < RECORD_HEADER_SIZE as usize {
+            return Some(Err(self.fail(
+                offset,
+                "records region ends inside a record header".to_string(),
+            )));
+        }
+        let head = self.buf[self.lo..self.lo + RECORD_HEADER_SIZE as usize].to_vec();
+        let record_len = u32_at(&head, 0);
+        let kind = match RecordKind::from_u32(u32_at(&head, 4)) {
+            Some(kind) => kind,
+            None => {
+                return Some(Err(
+                    self.fail(offset, format!("unknown record kind {}", u32_at(&head, 4)))
+                ))
+            }
+        };
+        if record_len < RECORD_HEADER_SIZE {
+            return Some(Err(self.fail(
+                offset,
+                format!(
+                    "record length {} is shorter than the {}-byte record header",
+                    record_len, RECORD_HEADER_SIZE
+                ),
+            )));
+        }
+        let frame_end = offset + u64::from(record_len);
+        if frame_end > self.reader.header.meta.records_len {
+            return Some(Err(self.fail(
+                offset,
+                format!(
+                    "record ends at {}, past the {}-byte records region",
+                    frame_end, self.reader.header.meta.records_len
+                ),
+            )));
+        }
+        if let Err(e) = self.want(record_len as usize) {
+            self.done = true;
+            return Some(Err(e));
+        }
+        if self.avail() < record_len as usize {
+            return Some(Err(self.fail(
+                offset,
+                format!(
+                    "record is truncated after {} of {} bytes",
+                    self.avail(),
+                    record_len
+                ),
+            )));
+        }
+        let payload =
+            self.buf[self.lo + RECORD_HEADER_SIZE as usize..self.lo + record_len as usize].to_vec();
+        self.lo += record_len as usize;
+        self.cursor = self.window_at + self.lo as u64;
+        Some(Ok((kind, payload)))
     }
 }
 
@@ -1269,6 +1443,133 @@ mod tests {
             stale_tmp_paths(&records_path, std::time::Duration::ZERO),
             vec![stale_records],
             "以 records 文件为锚点时只能命中它自己的 tmp"
+        );
+    }
+
+    /// 4b-3：`search_by_sql` 不能再逐条随机读（交付语料上 17,566 次 / ~86 MB）。
+    /// 顺序扫描用一趟替换它们，所以它的顺序、终止条件与计数口径先在这里钉住。
+    #[test]
+    fn should_stream_the_records_region_in_append_order_as_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+        let records_path = records_sidecar_path(&store_path);
+
+        let bodies = sample_records();
+        let mut writer = SidecarWriter::create(&store_path, 4).unwrap();
+        let mut refs = Vec::new();
+        for record in &bodies {
+            refs.push(writer.append(record).unwrap());
+        }
+        let other = OtherRecord(vec![7, 8, 9]);
+        refs.push(writer.append(&other).unwrap());
+        let meta = writer.finish().unwrap();
+        assert_eq!(meta.record_count, 4);
+
+        // 区尾之后的字节不是记录；一路读到 EOF 的实现会把它们当数据。
+        {
+            use std::io::Write;
+            let mut tail = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&records_path)
+                .unwrap();
+            tail.write_all(b"trailing bytes that are not a record")
+                .unwrap();
+        }
+
+        let reader = SidecarReader::open(&store_path, meta.generation, &meta.digest).unwrap();
+        let scanned: Vec<(RecordKind, Vec<u8>)> = reader
+            .scan_records()
+            .collect::<crate::error::Result<Vec<_>>>()
+            .expect("干净的区必须能扫完");
+
+        assert_eq!(scanned.len(), 4, "扫描必须停在区尾，把尾部垃圾留给区长度");
+        assert_eq!(
+            scanned.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            vec![
+                RecordKind::BodySql,
+                RecordKind::BodySql,
+                RecordKind::BodySql,
+                RecordKind::ColumnAnalysis
+            ],
+            "顺序扫描必须按追加顺序回报 kind"
+        );
+        for (reference, (kind, payload)) in refs.iter().zip(&scanned) {
+            let (read_kind, read_payload) = reader.read_raw(reference).unwrap();
+            assert_eq!(&read_kind, kind);
+            assert_eq!(
+                &read_payload, payload,
+                "同一条记录的两条读取路径必须逐字节相同"
+            );
+        }
+        use bincode::Options;
+        let decoded: Vec<ProcedureBodySql> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .deserialize(&scanned[1].1)
+            .expect("扫到的 payload 必须和按 ref 读到的一样可解");
+        assert_eq!(decoded, bodies[1]);
+
+        // 空 body 记录（第 3 条）payload 是空 vec 的编码，不是零字节，但它仍占一条记录位。
+        let empty_decoded: Vec<ProcedureBodySql> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .deserialize(&scanned[2].1)
+            .expect("空 body 记录必须仍被扫到且可解");
+        assert!(
+            empty_decoded.is_empty(),
+            "空 body 记录扫到即空 vec，不能被跳过"
+        );
+
+        assert_eq!(
+            reader.hydrate_count(),
+            0,
+            "顺序扫描不是逐条水合，不能污染「按需读了几条」的验收口径"
+        );
+        assert_eq!(
+            reader.scan_count(),
+            1,
+            "一趟扫描记一次，供 stats 区分两种读法"
+        );
+    }
+
+    /// 区内的位腐只在扫到那条记录时才暴露：必须报 `CorruptRecord` 并停下，
+    /// 既不能 panic，也不能按损坏的长度继续跳（§4.5 fuzz 行的契约）。
+    #[test]
+    fn should_stop_the_scan_at_a_corrupt_frame_instead_of_reading_past_the_region() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+        let records_path = records_sidecar_path(&store_path);
+        let (refs, meta) = write_sample(&store_path, 5);
+
+        let mut bytes = std::fs::read(&records_path).unwrap();
+        let at = HEADER_SIZE as usize + refs[1].offset as usize;
+        let declared = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+        assert!(declared < meta.records_len as u32);
+        // 把第二条记录声称成「一直到区尾」，指针与区长度从此不一致。
+        bytes[at..at + 4].copy_from_slice(&(meta.records_len as u32).to_le_bytes());
+        std::fs::write(&records_path, bytes).unwrap();
+
+        let reader = SidecarReader::open(&store_path, meta.generation, &meta.digest).unwrap();
+        let mut items = reader.scan_records();
+        let first = items
+            .next()
+            .expect("损坏点之前的记录必须照常扫到")
+            .expect("第一条完好");
+        assert_eq!(first.0, RecordKind::BodySql);
+        let second = items
+            .next()
+            .expect("越区的长度前缀必须被报出来，不能静默跳过");
+        match second {
+            Err(CodeWebError::CorruptRecord { offset, reason, .. }) => {
+                assert_eq!(offset, refs[1].offset, "报错要定位在损坏的那条记录上");
+                assert!(
+                    reason.contains("past the"),
+                    "越区的长度前缀要说「越过区尾」，不能退化成「字节不够」：{reason}"
+                );
+            }
+            other => panic!("越区长度前缀必须是 CorruptRecord，实际是 {other:?}"),
+        }
+        assert!(
+            items.next().is_none(),
+            "报错之后扫描必须停下，不能继续按损坏的长度往下跳"
         );
     }
 }
