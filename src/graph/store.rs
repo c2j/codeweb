@@ -1889,6 +1889,10 @@ impl GraphStore {
     fn open_records(&mut self, store_path: &Path) -> crate::error::Result<()> {
         self.records_path = Some(sidecar::records_sidecar_path(store_path));
         let Some(meta) = self.sidecar else {
+            // Deep defence against a half-copied artefact set: META says "no container"
+            // while nodes still carry `Stored` pointers. Reachable only from hand-written
+            // wire bytes, so it has no test yet (tracking: 4b-3, PR #208 note 3); without
+            // it such a pointer would silently read as "this procedure has no SQL".
             if let Some(idx) = self.first_stored_body() {
                 return Err(self.records_missing_error(idx));
             }
