@@ -85,6 +85,29 @@ pub enum CodeWebError {
         found: u32,
         expected: u32,
     },
+
+    /// The records sidecar (`.codeweb/store.bincode.records`) and the store are
+    /// published as one generation: a crash between the two renames, a deleted
+    /// sidecar, or a hand-copied store must surface here instead of silently
+    /// returning "no payload for this node" (Tier 4 design §3.4).
+    #[error(
+        "records sidecar {} does not match the store: {}; \
+         run `codeweb analyze -p {}` to regenerate both files together",
+        .path.display(),
+        .reason,
+        .path.shell_quoted_project_root()
+    )]
+    SidecarMismatch { path: PathBuf, reason: String },
+
+    /// A single record inside an otherwise well-formed sidecar could not be read.
+    /// Reported with the record's offset so `doctor`-style tooling can point at it.
+    #[error("records sidecar {} has an unreadable record at offset {offset}: {reason}",
+        .path.display())]
+    CorruptRecord {
+        path: PathBuf,
+        offset: u64,
+        reason: String,
+    },
 }
 
 /// `StoreVersionMismatch` 的 Display 在渲染时才计算修复命令的项目根（构造点可能
