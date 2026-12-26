@@ -2,8 +2,8 @@
 use crate::graph::key::NodeKey;
 use crate::graph::store::GraphStore;
 use crate::graph::{
-    determine_call_scope, extract_routine_id, AccessMode, CallScope, CodeGraph, DataFlowKind, Edge,
-    Node, RoutineId, RoutineKind, SourceLocation,
+    determine_call_scope, extract_routine_id, AccessMode, BodySqlSlot, CallScope, CodeGraph,
+    DataFlowKind, Edge, Node, RoutineId, RoutineKind, SourceLocation,
 };
 use crate::graph::{ColumnSummary, DistributeInfo, IndexConstraint, PartitionInfo};
 use crate::parser::{
@@ -1043,7 +1043,7 @@ impl GraphBuilder {
                 match &info.statement {
                     Statement::CreateProcedure(p) => {
                         let id = RoutineId::from_object_name(&p.name, RoutineKind::Procedure);
-                        let body_sql = p
+                        let body_sql: BodySqlSlot = p
                             .block
                             .as_ref()
                             .map(|b| {
@@ -1054,9 +1054,10 @@ impl GraphBuilder {
                                         kind: sql.kind,
                                         line: sql.line,
                                     })
-                                    .collect()
+                                    .collect::<Vec<crate::graph::ProcedureBodySql>>()
                             })
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                            .into();
                         let norm_id = id.normalized();
                         Self::upsert_routine_node(graph, proc_index, norm_id.clone(), || {
                             Node::Procedure {
@@ -1072,7 +1073,7 @@ impl GraphBuilder {
                     }
                     Statement::CreateFunction(f) => {
                         let id = RoutineId::from_object_name(&f.name, RoutineKind::Function);
-                        let body_sql = f
+                        let body_sql: BodySqlSlot = f
                             .block
                             .as_ref()
                             .map(|b| {
@@ -1083,9 +1084,10 @@ impl GraphBuilder {
                                         kind: sql.kind,
                                         line: sql.line,
                                     })
-                                    .collect()
+                                    .collect::<Vec<crate::graph::ProcedureBodySql>>()
                             })
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                            .into();
                         let norm_id = id.normalized();
                         Self::upsert_routine_node(graph, proc_index, norm_id.clone(), || {
                             Node::Function {
@@ -2178,7 +2180,7 @@ impl GraphBuilder {
                                     line: 0,
                                 },
                                 partial: true,
-                                body_sql: Vec::new(),
+                                body_sql: crate::graph::BodySqlSlot::default(),
                             },
                             RoutineKind::Function => Node::Function {
                                 id: norm_id.clone(),
@@ -2187,7 +2189,7 @@ impl GraphBuilder {
                                     line: 0,
                                 },
                                 partial: true,
-                                body_sql: Vec::new(),
+                                body_sql: crate::graph::BodySqlSlot::default(),
                             },
                         };
                         let idx = graph.add_node(node);
@@ -2279,7 +2281,7 @@ impl GraphBuilder {
             let Some(_block) = block else {
                 continue;
             };
-            let body_sql = block
+            let body_sql: BodySqlSlot = block
                 .as_ref()
                 .map(|b| {
                     crate::parser::extract_body_sql(b)
@@ -2289,9 +2291,10 @@ impl GraphBuilder {
                             kind: sql.kind,
                             line: sql.line,
                         })
-                        .collect()
+                        .collect::<Vec<crate::graph::ProcedureBodySql>>()
                 })
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into();
             let proc_id = RoutineId {
                 schema: schema_part.clone(),
                 package: Some(pkg_name_part.clone()),
@@ -10189,7 +10192,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let (lower_qualified, bare_name_lower, bare_name_schemas, pkg_member_lower) =
@@ -10291,7 +10294,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let _idx_b = graph.add_node(crate::graph::Node::Procedure {
             id: RoutineId {
@@ -10305,7 +10308,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 2,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let (lower_qualified, bare_name_lower, bare_name_schemas, pkg_member_lower) =
@@ -10479,7 +10482,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let mut lower_qualified = HashMap::new();
@@ -10512,7 +10515,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let mut lower_qualified = HashMap::new();
@@ -10644,7 +10647,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let bare_table = graph.add_node(Node::Table {
             schema: None,
@@ -10730,7 +10733,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let target_idx = graph.add_node(Node::Procedure {
             id: RoutineId {
@@ -10744,7 +10747,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 20,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let unres_idx = graph.add_node(Node::Unresolved {
             raw_expr: Box::new("app.p_target".to_string()),
@@ -10805,7 +10808,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let tbl_idx = graph.add_node(Node::Table {
             schema: Some("app".to_string()),
@@ -11191,7 +11194,7 @@ WHERE a.status = 'ACTIVE';
             },
             location: loc_b.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         let proc_a_node = Node::Procedure {
             id: RoutineId {
@@ -11202,7 +11205,7 @@ WHERE a.status = 'ACTIVE';
             },
             location: loc_a.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         let pkg_node = Node::Package {
             schema: Some("s".to_string()),
@@ -11240,7 +11243,7 @@ WHERE a.status = 'ACTIVE';
             },
             location: loc_a.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         let deleted_table = Node::Table {
             schema: Some("s".to_string()),

@@ -456,6 +456,113 @@ pub struct ProcedureBodySql {
     pub line: Option<usize>,
 }
 
+/// Where a routine's body SQL fragments live: inline in the graph, or in the
+/// records sidecar with only a pointer here (issue #202 Tier 4, stage 4b-2).
+///
+/// `Inline` owns a `Vec`, so this type **cannot be `Copy`** — the design doc's
+/// §4.1 note claiming otherwise was wrong. Tier 4 needs the slot to be small and
+/// cheap to move, which `Clone` already gives.
+///
+/// Serialized inside `Node`, so the variant order is part of the store layout and
+/// must stay feature-independent; `guard_body_sql_slot_variant_indices` pins the
+/// bincode discriminants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodySqlSlot {
+    /// The fragments themselves. Every store before 4b-2 wrote this variant.
+    Inline(Vec<ProcedureBodySql>),
+    /// The fragments live in `.codeweb/store.bincode.records`. The two counts are
+    /// duplicated here on purpose: `stats` and the truncation display answer
+    /// "how many fragments, how many bytes" from the graph alone, no sidecar read.
+    Stored {
+        sidecar: sidecar::SidecarRef,
+        fragment_count: u32,
+        total_bytes: u32,
+    },
+}
+
+impl Default for BodySqlSlot {
+    fn default() -> Self {
+        Self::Inline(Vec::new())
+    }
+}
+
+impl From<Vec<ProcedureBodySql>> for BodySqlSlot {
+    fn from(fragments: Vec<ProcedureBodySql>) -> Self {
+        Self::Inline(fragments)
+    }
+}
+
+impl BodySqlSlot {
+    /// Whether the routine has no body SQL at all. A `Stored` slot with zero
+    /// fragments never gets written (nothing to externalize), so that branch is
+    /// defensive rather than reachable.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline(fragments) => fragments.is_empty(),
+            Self::Stored { fragment_count, .. } => *fragment_count == 0,
+        }
+    }
+
+    /// Fragment count without touching the sidecar.
+    pub fn fragment_count(&self) -> usize {
+        match self {
+            Self::Inline(fragments) => fragments.len(),
+            Self::Stored { fragment_count, .. } => *fragment_count as usize,
+        }
+    }
+
+    /// The inline fragments, or `None` when they are in the sidecar. Callers that
+    /// get `None` must go through `GraphStore::node_body_sql` instead of assuming
+    /// an empty body.
+    pub fn as_inline(&self) -> Option<&Vec<ProcedureBodySql>> {
+        match self {
+            Self::Inline(fragments) => Some(fragments),
+            Self::Stored { .. } => None,
+        }
+    }
+
+    /// Whether the payload needs a sidecar read.
+    pub fn is_stored(&self) -> bool {
+        matches!(self, Self::Stored { .. })
+    }
+}
+
+/// Serde bridge keeping the two on-disk shapes that `body_sql` has to serve.
+///
+/// JSON (`is_human_readable() == true`, i.e. `serde_json`) keeps the pre-4b-2
+/// array shape `"body_sql": [...]`; bincode 1.3.3 reports `false` and gets the
+/// derived variant encoding, so no `Stored` pointer can be mistaken for a body.
+/// A `Stored` slot has no array to show — its bytes are in a file JSON cannot
+/// reference — so exporting one fails loudly instead of emitting `[]`. Export
+/// paths hydrate first; see `GraphStore::hydrate_body_sql`.
+mod body_sql_slot_serde {
+    use super::{BodySqlSlot, ProcedureBodySql};
+    use serde::{de::Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(slot: &BodySqlSlot, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            match slot.as_inline() {
+                Some(fragments) => fragments.serialize(serializer),
+                None => Err(serde::ser::Error::custom(
+                    "body_sql is in the records sidecar; hydrate it before JSON export",
+                )),
+            }
+        } else {
+            slot.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BodySqlSlot, D::Error> {
+        if deserializer.is_human_readable() {
+            Vec::<ProcedureBodySql>::deserialize(deserializer).map(BodySqlSlot::Inline)
+        } else {
+            BodySqlSlot::deserialize(deserializer)
+        }
+    }
+}
+
 /// A node in the call graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Node {
@@ -465,8 +572,8 @@ pub enum Node {
         location: SourceLocation,
         #[serde(default)]
         partial: bool,
-        #[serde(default)]
-        body_sql: Vec<ProcedureBodySql>,
+        #[serde(default, with = "body_sql_slot_serde")]
+        body_sql: BodySqlSlot,
     },
     /// A resolved SQL function.
     Function {
@@ -474,8 +581,8 @@ pub enum Node {
         location: SourceLocation,
         #[serde(default)]
         partial: bool,
-        #[serde(default)]
-        body_sql: Vec<ProcedureBodySql>,
+        #[serde(default, with = "body_sql_slot_serde")]
+        body_sql: BodySqlSlot,
     },
     /// An unresolved call target (e.g. dynamic SQL).
     #[allow(clippy::box_collection)]
@@ -1003,6 +1110,78 @@ mod tests {
             idx_of(&bincode::serialize(&Edge::ContainsSql).unwrap()),
             7,
             "Edge::ContainsSql 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+    }
+
+    /// 持久化布局守卫（STORE_VERSION v17→v18，issue #202 Tier 4 4b-2）：
+    /// `Node::Procedure` / `Node::Function` 的 `body_sql` 从 `Vec<ProcedureBodySql>`
+    /// 变成 `BodySqlSlot`。bincode 用变体索引编码 enum，索引一漂，旧 store 就会把
+    /// `Inline` 当 `Stored` 读（或反之）——那不是报错，是静默拿到一个指向别处的
+    /// offset。这里钉死判别码，顺带钉死 `Node` 里两个例程变体的顺序。
+    #[test]
+    fn guard_body_sql_slot_variant_indices() {
+        let idx_of = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let inline = BodySqlSlot::Inline(vec![ProcedureBodySql {
+            sql_text: "select 1".to_string(),
+            kind: "SELECT".to_string(),
+            line: Some(3),
+        }]);
+        let stored = BodySqlSlot::Stored {
+            sidecar: sidecar::SidecarRef { offset: 0, len: 8 },
+            fragment_count: 1,
+            total_bytes: 9,
+        };
+        assert_eq!(
+            idx_of(&bincode::serialize(&inline).unwrap()),
+            0,
+            "BodySqlSlot::Inline 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        assert_eq!(
+            idx_of(&bincode::serialize(&stored).unwrap()),
+            1,
+            "BodySqlSlot::Stored 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        let proc = Node::Procedure {
+            id: RoutineId {
+                schema: None,
+                package: None,
+                name: "p".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: SourceLocation {
+                file: std::sync::Arc::new(std::path::PathBuf::from("a.sql")),
+                line: 1,
+            },
+            partial: false,
+            body_sql: inline.clone(),
+        };
+        assert_eq!(
+            idx_of(&bincode::serialize(&proc).unwrap()),
+            0,
+            "Node::Procedure 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        assert_eq!(
+            bincode::serialized_size(&stored).unwrap(),
+            24,
+            "Stored 形态的落盘宽度变了（判别码 4 + SidecarRef 12 + fragment_count 4 + total_bytes 4）"
+        );
+        // 人可读侧仍必须是裸数组：JSON 是 `save_json` / 导出的形状契约，
+        // 换成 {"Inline":[...]} 会让既有消费方静默读不到 body。
+        let proc_json = serde_json::to_string(&proc).unwrap();
+        assert!(
+            proc_json.contains(r#""body_sql":[{"sql_text":"select 1","kind":"SELECT","line":3}]"#),
+            "Node 的 JSON 里 body_sql 不再是数组形状：{}",
+            proc_json
+        );
+        assert!(
+            std::mem::size_of::<BodySqlSlot>() <= 32,
+            "BodySqlSlot 常驻 {} B，超过 32 B 说明槽位又装回了 payload",
+            std::mem::size_of::<BodySqlSlot>()
+        );
+        assert_ne!(
+            bincode::serialize(&inline).unwrap(),
+            bincode::serialize(&stored).unwrap(),
+            "两种形态必须可区分，否则 v18 的读写会串台"
         );
     }
 
@@ -1647,7 +1826,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             };
             node_indices.push(graph.add_node(node));
         }
@@ -1721,7 +1900,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             },
             Node::Procedure {
                 id: RoutineId {
@@ -1732,7 +1911,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: true,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             },
             Node::Function {
                 id: RoutineId {
@@ -1743,7 +1922,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             },
             Node::Function {
                 id: RoutineId {
@@ -1754,7 +1933,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: true,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             },
             Node::Package {
                 schema: Some("public".to_string()),
@@ -1945,7 +2124,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         assert_eq!(node_type_tag(&proc), "proc");
 
@@ -1958,7 +2137,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: true,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         assert_eq!(node_type_tag(&partial_proc), "proc*");
 

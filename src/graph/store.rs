@@ -1,7 +1,7 @@
 use crate::graph::key::NodeKey;
 use crate::graph::node_type_tag;
-use crate::graph::CodeGraph;
-use crate::graph::Node;
+use crate::graph::sidecar::{self, SidecarMeta, SidecarReader, SidecarWriter};
+use crate::graph::{BodySqlSlot, CodeGraph, Node, ProcedureBodySql};
 use crate::parser::fingerprint::FileRecord;
 use crate::parser::{AnchorKind, AnchorSite};
 use crate::sql_match;
@@ -53,7 +53,15 @@ const STORE_MAGIC: [u8; 9] = *b"CWEBSTORE";
 /// `edge_category_index` — rebuilt on load in a single pass), and trims unused
 /// `column_refs`/`alias_map` and write-only fields on read `TableAccess` edges
 /// (issue #202 Tier 2). v16 stores are rejected (re-analyze to rebuild).
-pub const STORE_VERSION: u32 = 17;
+/// v18: `Node::Procedure`/`Node::Function` carry `body_sql` as a `BodySqlSlot` and
+/// `GraphStore` gains the `sidecar` binding, so procedure bodies live in the
+/// `.codeweb/store.bincode.records` container instead of in the graph segment
+/// (issue #202 Tier 4 4b-2). v17 stores are rejected (re-analyze to rebuild).
+pub const STORE_VERSION: u32 = 18;
+/// Age a `.codeweb/*.tmp` must exceed before `save_bincode` sweeps it. Generous on
+/// purpose: a save of the 14.6k-file corpus takes seconds, and deleting a tmp that is
+/// still being renamed would turn another process's healthy save into a failure.
+const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// An incoming edge crossing from a surviving (unchanged) node into an evicted
 /// (modified/deleted) node, stashed so incremental analysis can re-attach it
 /// once dirty files are reparsed.
@@ -66,11 +74,28 @@ pub struct StashedBoundaryEdge {
 }
 
 /// Surviving `sql_fingerprint_index` and `lock_clause_index` entries keyed by
-/// `NodeKey` so petgraph `swap_remove` during node eviction never invalidates them.
+/// `NodeKey` so petgraph `swap_remove` during node eviction never invalidates them,
+/// plus the records container the surviving `Stored` bodies point into.
 #[derive(Debug, Clone, Default)]
 pub struct PreservedSqlIndexes {
     pub sql_fingerprints: HashMap<String, Vec<(NodeKey, String)>>,
     pub lock_clauses: HashMap<String, Vec<(NodeKey, String)>>,
+    /// Container the carried graph's `BodySqlSlot::Stored` pointers belong to, `None`
+    /// when every surviving body is inline.
+    pub carried_records: Option<CarriedRecords>,
+}
+
+/// The records container a batch of `BodySqlSlot::Stored` pointers belongs to.
+///
+/// An incremental rebuild keeps the surviving nodes — and their pointers — so it must
+/// keep the container they point into as well (§4.4). Without it those bodies would be
+/// either re-read from a file the new store does not know about, or lost; the next
+/// `save_bincode` re-publishes the container as a fresh generation.
+#[derive(Debug, Clone)]
+pub struct CarriedRecords {
+    pub meta: SidecarMeta,
+    pub reader: std::sync::Arc<SidecarReader>,
+    pub path: PathBuf,
 }
 
 /// Surviving state produced by evicting dirty files from an existing `GraphStore`.
@@ -141,6 +166,55 @@ pub struct GraphStore {
     /// Routine NodeKey string → declared parameters, in signature order (#181).
     #[serde(default)]
     pub routine_parameters: HashMap<String, Vec<crate::parser::RoutineParameter>>,
+    /// Identity of the records container this store's `BodySqlSlot::Stored` pointers
+    /// belong to (v18+, issue #202 Tier 4). `None` means the store keeps every body
+    /// inline and therefore needs no container at all.
+    ///
+    /// Persisted, so a store and its sidecar can be cross-checked on load; a
+    /// disagreement is `CodeWebError::SidecarMismatch`, never an empty body.
+    #[serde(default)]
+    sidecar: Option<SidecarMeta>,
+    /// Live reader over `sidecar`'s file. Rebuilt by `load_bincode`/`save_bincode`
+    /// and never serialized; shared with `Clone` so a store copy keeps hydrating.
+    #[serde(skip)]
+    records: Option<std::sync::Arc<SidecarReader>>,
+    /// Where the container was last read from, kept only so an error can name the
+    /// file when `records` is absent but the graph still holds pointers into it.
+    #[serde(skip)]
+    records_path: Option<std::path::PathBuf>,
+}
+
+/// Bodies above this stay a preview in JSON responses (§4.3-6/7). The largest delivery
+/// corpus procedure is 1.3 MB, which no tool result should carry unasked.
+pub const BODY_SQL_PREVIEW_LIMIT: u64 = 64 * 1024;
+
+/// Characters of SQL text each fragment keeps once a body is previewed.
+pub const BODY_SQL_PREVIEW_CHARS: usize = 400;
+
+/// One routine's hydrated body, as a JSON response should render it (§4.3-6/7).
+///
+/// From v18 the text lives in the records container, so a response reads the single node
+/// it renders and the peak stays at the largest body instead of at every body. Only
+/// `truncated` bodies have their text cut, by [`Self::text`]; fragment order and the
+/// fragment set never change, so a pre-sidecar consumer still sees the same array.
+pub struct BodySqlPreview {
+    pub fragments: Vec<ProcedureBodySql>,
+    /// Whole body size, from the slot — available without hydrating.
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+impl BodySqlPreview {
+    /// Text of `fragment` for the response: complete unless the body was previewed.
+    pub fn text<'a>(&self, fragment: &'a ProcedureBodySql) -> &'a str {
+        if !self.truncated {
+            return &fragment.sql_text;
+        }
+        match fragment.sql_text.char_indices().nth(BODY_SQL_PREVIEW_CHARS) {
+            Some((cut, _)) => &fragment.sql_text[..cut],
+            None => &fragment.sql_text,
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -165,6 +239,9 @@ impl GraphStore {
             lock_clause_index: HashMap::new(),
             procedure_predicates: HashMap::new(),
             routine_parameters: HashMap::new(),
+            sidecar: None,
+            records: None,
+            records_path: None,
         }
     }
 
@@ -191,6 +268,9 @@ impl GraphStore {
             lock_clause_index,
             procedure_predicates: HashMap::new(),
             routine_parameters: HashMap::new(),
+            sidecar: None,
+            records: None,
+            records_path: None,
         };
         store.rebuild_graph_indexes();
         store
@@ -271,6 +351,27 @@ impl GraphStore {
         }
     }
 
+    /// Body texts the eager indexes are built from (§4.2: indexing happens before the
+    /// flush, so the slots still hold their fragments).
+    ///
+    /// Every caller either builds a graph from a parse (`from_graph`, where nothing is
+    /// flushed yet) or hydrates first (`rebuild_secondary_indexes`,
+    /// `ensure_consistency_with_progress`); the incremental path reuses
+    /// `PreservedSqlIndexes` keyed by `NodeKey` instead of re-deriving. A stored slot
+    /// reaching here would silently shrink the index, so debug builds say so loudly.
+    fn indexable_body_texts(slot: &BodySqlSlot) -> Vec<&str> {
+        debug_assert!(
+            !slot.is_stored(),
+            "body_sql was flushed to the records container before indexing; hydrate first"
+        );
+        match slot {
+            BodySqlSlot::Inline(fragments) => {
+                fragments.iter().map(|s| s.sql_text.as_str()).collect()
+            }
+            BodySqlSlot::Stored { .. } => Vec::new(),
+        }
+    }
+
     fn build_sql_fingerprint_index(graph: &CodeGraph) -> HashMap<String, Vec<(NodeIndex, String)>> {
         let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
         for idx in graph.node_indices() {
@@ -317,8 +418,8 @@ impl GraphStore {
                     return;
                 }
                 let display_key = format!("proc:{}", id);
-                for sql in body_sql {
-                    let fp = sql_match::sql_fingerprint(&sql.sql_text);
+                for sql_text in Self::indexable_body_texts(body_sql) {
+                    let fp = sql_match::sql_fingerprint(sql_text);
                     index
                         .entry(fp)
                         .or_default()
@@ -330,8 +431,8 @@ impl GraphStore {
                     return;
                 }
                 let display_key = format!("func:{}", id);
-                for sql in body_sql {
-                    let fp = sql_match::sql_fingerprint(&sql.sql_text);
+                for sql_text in Self::indexable_body_texts(body_sql) {
+                    let fp = sql_match::sql_fingerprint(sql_text);
                     index
                         .entry(fp)
                         .or_default()
@@ -380,14 +481,12 @@ impl GraphStore {
                 };
                 (format!("javasql:{}:{}", ctx, line), vec![sql_text.as_str()])
             }
-            Node::Procedure { id, body_sql, .. } => (
-                format!("proc:{}", id),
-                body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
-            ),
-            Node::Function { id, body_sql, .. } => (
-                format!("func:{}", id),
-                body_sql.iter().map(|s| s.sql_text.as_str()).collect(),
-            ),
+            Node::Procedure { id, body_sql, .. } => {
+                (format!("proc:{}", id), Self::indexable_body_texts(body_sql))
+            }
+            Node::Function { id, body_sql, .. } => {
+                (format!("func:{}", id), Self::indexable_body_texts(body_sql))
+            }
             _ => return,
         };
         for sql in sql_texts {
@@ -589,6 +688,17 @@ impl GraphStore {
             preserved_indexes: PreservedSqlIndexes {
                 sql_fingerprints: preserved_fingerprints,
                 lock_clauses: preserved_locks,
+                // The surviving nodes keep their pointers, so the container they point
+                // into travels with them (§4.4). Pointers with no container are caught
+                // by `flush_body_sql`/`node_body_sql`; a store that never flushed has
+                // neither and legitimately carries `None`.
+                carried_records: match (self.sidecar, self.records.take(), self.records_path.take())
+                {
+                    (Some(meta), Some(reader), Some(path)) => {
+                        Some(CarriedRecords { meta, reader, path })
+                    }
+                    _ => None,
+                },
             },
             stashed_edges,
             expanded_evict_paths,
@@ -598,6 +708,7 @@ impl GraphStore {
     /// Reconstruct a `GraphStore` after incremental graph updates: rebuilds
     /// linear derived graph indexes, remaps preserved SQL/lock indexes by
     /// `NodeKey`, and indexes only nodes belonging to `reindexed_files`.
+    ///
     pub fn from_incremental_graph(
         project_name: &str,
         graph: CodeGraph,
@@ -608,6 +719,11 @@ impl GraphStore {
         manifest: HashMap<PathBuf, FileRecord>,
     ) -> Self {
         let now = timestamp_ms();
+        let carried_records = preserved_indexes.carried_records;
+        let (sidecar, records, records_path) = match carried_records {
+            Some(carried) => (Some(carried.meta), Some(carried.reader), Some(carried.path)),
+            None => (None, None, None),
+        };
         let mut store = Self {
             version: STORE_VERSION,
             project_name: project_name.to_string(),
@@ -626,6 +742,9 @@ impl GraphStore {
             lock_clause_index: HashMap::new(),
             procedure_predicates,
             routine_parameters,
+            sidecar,
+            records,
+            records_path,
         };
         store.rebuild_graph_indexes();
 
@@ -747,6 +866,9 @@ impl GraphStore {
             return;
         }
         let expected = self.graph.node_count();
+        // Same reason as `rebuild_secondary_indexes`: the fingerprint and lock-clause
+        // indexes below are derived from body text.
+        self.hydrate_body_sql_for_reindex();
 
         let pb = indicatif::ProgressBar::new(expected as u64);
         pb.set_style(
@@ -1023,9 +1145,9 @@ impl GraphStore {
                     let score = prepared.score(sql_text);
                     results.push((idx, format!("javasql:{}:{}", ctx, line), score));
                 }
-                Node::Procedure { id, body_sql, .. } => {
+                Node::Procedure { id, .. } => {
                     let mut best: Option<f64> = None;
-                    for sql in body_sql {
+                    for sql in self.body_sql_for_scan(idx) {
                         if prepared.matches(&sql.sql_text) {
                             let s = prepared.score(&sql.sql_text);
                             best = Some(best.map_or(s, |b| b.max(s)));
@@ -1035,9 +1157,9 @@ impl GraphStore {
                         results.push((idx, format!("proc:{}", id), score));
                     }
                 }
-                Node::Function { id, body_sql, .. } => {
+                Node::Function { id, .. } => {
                     let mut best: Option<f64> = None;
-                    for sql in body_sql {
+                    for sql in self.body_sql_for_scan(idx) {
                         if prepared.matches(&sql.sql_text) {
                             let s = prepared.score(&sql.sql_text);
                             best = Some(best.map_or(s, |b| b.max(s)));
@@ -1388,7 +1510,14 @@ impl GraphStore {
         self.touch();
     }
 
-    pub fn save_bincode(&self, path: &Path) -> crate::error::Result<()> {
+    /// Save the store, splitting procedure/function bodies into the records
+    /// container first so the graph segment carries pointers only (issue #202
+    /// Tier 4 4b-2).
+    ///
+    /// Takes `&mut self` because the slots are rewritten to `Stored` as part of the
+    /// save: after this returns, the in-memory store matches what is on disk and no
+    /// longer holds the bodies.
+    pub fn save_bincode(&mut self, path: &Path) -> crate::error::Result<()> {
         use std::io::{BufWriter, Write};
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1408,6 +1537,13 @@ impl GraphStore {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path =
             path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+
+        // Durability order (§3.4): publish the records container, fsynced by
+        // `SidecarWriter::finish`, *before* the store that names its generation. A
+        // crash in between leaves a store whose binding matches nothing, which loads
+        // as `SidecarMismatch` and self-heals through a full re-analyze — never as an
+        // empty body.
+        self.flush_body_sql(path)?;
 
         let write_result: crate::error::Result<()> = (|| {
             let file = std::fs::File::create(&tmp_path).map_err(|e| {
@@ -1460,6 +1596,311 @@ impl GraphStore {
         }
 
         Self::save_manifest_sidecar(path, &self.manifest)?;
+        self.sweep_stale_tmp_files(path);
+        Ok(())
+    }
+
+    /// Remove temporary files a killed save left in `.codeweb/`.
+    ///
+    /// A `SIGKILL` skips the writer's `Drop`, so
+    /// `.store.bincode.<pid>.<seq>.tmp` and
+    /// `.store.bincode.records.<pid>.<seq>.tmp` can pile up next to a healthy store.
+    /// Only files older than [`STALE_TMP_AGE`] are touched, so a concurrent
+    /// `codeweb analyze` writing its own tmp is never raced.
+    fn sweep_stale_tmp_files(&self, store_path: &Path) {
+        for stale in sidecar::stale_tmp_paths(store_path, STALE_TMP_AGE) {
+            let _ = std::fs::remove_file(&stale);
+        }
+    }
+
+    /// The `body_sql` slot of a routine node, `None` for every other node type.
+    fn body_sql_slot(&self, idx: NodeIndex) -> Option<&BodySqlSlot> {
+        match &self.graph[idx] {
+            Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => Some(body_sql),
+            _ => None,
+        }
+    }
+
+    fn body_sql_slot_mut(&mut self, idx: NodeIndex) -> Option<&mut BodySqlSlot> {
+        match &mut self.graph[idx] {
+            Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => Some(body_sql),
+            _ => None,
+        }
+    }
+
+    fn first_stored_body(&self) -> Option<NodeIndex> {
+        self.graph
+            .node_indices()
+            .find(|&idx| matches!(self.body_sql_slot(idx), Some(BodySqlSlot::Stored { .. })))
+    }
+
+    /// Fragment count of a routine's body, answered from the graph alone.
+    pub fn body_sql_fragment_count(&self, idx: NodeIndex) -> usize {
+        self.body_sql_slot(idx)
+            .map_or(0, BodySqlSlot::fragment_count)
+    }
+
+    /// Bytes of SQL text behind a routine's body, answered from the graph alone.
+    pub fn body_sql_total_bytes(&self, idx: NodeIndex) -> u64 {
+        match self.body_sql_slot(idx) {
+            Some(BodySqlSlot::Inline(fragments)) => {
+                fragments.iter().map(|f| f.sql_text.len() as u64).sum()
+            }
+            Some(BodySqlSlot::Stored { total_bytes, .. }) => u64::from(*total_bytes),
+            None => 0,
+        }
+    }
+
+    /// The persisted records-container binding, if this store has one.
+    pub fn sidecar_meta(&self) -> Option<SidecarMeta> {
+        self.sidecar
+    }
+
+    /// Body records decoded from the container so far. Lets a caller (and the tests)
+    /// prove a query path stayed on the inline summaries.
+    pub fn sidecar_reads(&self) -> u64 {
+        self.records.as_ref().map_or(0, |r| r.hydrate_count())
+    }
+
+    /// Body fragments of node `idx`, hydrating from the container when the slot
+    /// points there. Non-routine nodes yield an empty vector.
+    ///
+    /// A pointer with no readable container is an error rather than an empty body:
+    /// a caller must never be able to mistake "the sidecar is gone" for "this
+    /// procedure has no SQL".
+    pub fn node_body_sql(&self, idx: NodeIndex) -> crate::error::Result<Vec<ProcedureBodySql>> {
+        match self.body_sql_slot(idx) {
+            None => Ok(Vec::new()),
+            Some(BodySqlSlot::Inline(fragments)) => Ok(fragments.clone()),
+            Some(BodySqlSlot::Stored { sidecar, .. }) => {
+                let reference = *sidecar;
+                let reader = self
+                    .records
+                    .as_deref()
+                    .ok_or_else(|| self.records_missing_error(idx))?;
+                reader.read(&reference)
+            }
+        }
+    }
+
+    /// One routine's body for a JSON response, hydrated lazily and previewed when it is
+    /// big (§4.3-6/7). `None` for a non-routine node or an empty body, which is how the
+    /// pre-sidecar code decided to omit the field entirely.
+    ///
+    /// `full` opts out of the cut, so a caller that really wants a 1.3 MB body still can.
+    pub fn body_sql_preview(
+        &self,
+        idx: NodeIndex,
+        full: bool,
+    ) -> crate::error::Result<Option<BodySqlPreview>> {
+        if self.body_sql_fragment_count(idx) == 0 {
+            return Ok(None);
+        }
+        let total_bytes = self.body_sql_total_bytes(idx);
+        Ok(Some(BodySqlPreview {
+            fragments: self.node_body_sql(idx)?,
+            total_bytes,
+            truncated: !full && total_bytes > BODY_SQL_PREVIEW_LIMIT,
+        }))
+    }
+
+    /// Body fragments for the infallible query paths.
+    ///
+    /// `search_by_sql` predates the sidecar and keeps its plain `Vec` return, so a
+    /// record that cannot be read has no `Result` to travel in: it is reported on
+    /// stderr with the repair command and that node counts as a non-match. Every
+    /// other consumer uses [`Self::node_body_sql`], which propagates.
+    fn body_sql_for_scan(&self, idx: NodeIndex) -> Vec<ProcedureBodySql> {
+        match self.node_body_sql(idx) {
+            Ok(fragments) => fragments,
+            Err(err) => {
+                eprintln!("store: {}", err);
+                Vec::new()
+            }
+        }
+    }
+
+    fn records_missing_error(&self, idx: NodeIndex) -> crate::error::CodeWebError {
+        crate::error::CodeWebError::SidecarMismatch {
+            path: self.records_path.clone().unwrap_or_default(),
+            reason: format!(
+                "node {} references a records container but none is open; run codeweb analyze -p <root>",
+                idx.index()
+            ),
+        }
+    }
+
+    fn records_kind_error(
+        &self,
+        offset: u64,
+        found: sidecar::RecordKind,
+    ) -> crate::error::CodeWebError {
+        crate::error::CodeWebError::CorruptRecord {
+            path: self.records_path.clone().unwrap_or_default(),
+            offset,
+            reason: format!(
+                "re-pack expected a {:?} record but the container holds a {:?}",
+                sidecar::RecordKind::BodySql,
+                found
+            ),
+        }
+    }
+
+    /// Rewrite every `Stored` slot back to `Inline` by reading the container.
+    ///
+    /// Only for paths that genuinely need all bodies at once — JSON export, store
+    /// merge, a full index rebuild. Query paths hydrate one node at a time via
+    /// [`Self::node_body_sql`], which keeps the peak at the largest single record.
+    pub fn hydrate_body_sql(&mut self) -> crate::error::Result<usize> {
+        let stored: Vec<(NodeIndex, sidecar::SidecarRef)> = self
+            .graph
+            .node_indices()
+            .filter_map(|idx| match self.body_sql_slot(idx) {
+                Some(BodySqlSlot::Stored { sidecar, .. }) => Some((idx, *sidecar)),
+                _ => None,
+            })
+            .collect();
+        if stored.is_empty() {
+            return Ok(0);
+        }
+        let first = stored[0].0;
+        let reader = self
+            .records
+            .clone()
+            .ok_or_else(|| self.records_missing_error(first))?;
+        for (idx, reference) in &stored {
+            let fragments: Vec<ProcedureBodySql> = reader.read(reference)?;
+            if let Some(slot) = self.body_sql_slot_mut(*idx) {
+                *slot = BodySqlSlot::Inline(fragments);
+            }
+        }
+        Ok(stored.len())
+    }
+
+    /// Move inline bodies into the records container and rewrite their slots to
+    /// pointers (issue #202 Tier 4 §3.3).
+    ///
+    /// Rewrite-per-save: the whole container is rebuilt from the live graph on every
+    /// save, in node-slot order, so an offset is a pure function of the graph
+    /// (#175 determinism) and evicted nodes leave no orphan record, freelist, or
+    /// tombstone behind. Bodies that already live in the previous container move as
+    /// raw bytes — re-encoding them would put back in RAM exactly what the sidecar
+    /// took out.
+    fn flush_body_sql(&mut self, store_path: &Path) -> crate::error::Result<()> {
+        let carriers: Vec<NodeIndex> = self
+            .graph
+            .node_indices()
+            .filter(|&idx| self.body_sql_slot(idx).is_some_and(|s| !s.is_empty()))
+            .collect();
+        if carriers.is_empty() {
+            return self.retire_records(store_path);
+        }
+
+        let generation = self.sidecar.map_or(1, |meta| meta.generation + 1);
+        // Taken out of `self` so the graph can be mutated below, and dropped before
+        // `finish()` renames over the file (Windows refuses to rename a live handle).
+        let previous = self.records.take();
+        let mut writer = SidecarWriter::create(store_path, generation)?;
+        let mut rewrites: Vec<(NodeIndex, sidecar::SidecarRef, u32, u32)> =
+            Vec::with_capacity(carriers.len());
+
+        for &idx in &carriers {
+            let (reference, fragment_count, total_bytes) = match self.body_sql_slot(idx) {
+                Some(BodySqlSlot::Inline(fragments)) => {
+                    let total = fragments
+                        .iter()
+                        .map(|f| f.sql_text.len())
+                        .sum::<usize>()
+                        .try_into()
+                        .map_err(|_| crate::error::CodeWebError::ExportError {
+                            message: format!(
+                                "body_sql of node {} exceeds the 4 GiB sidecar size field",
+                                idx.index()
+                            ),
+                        })?;
+                    let reference = writer.append(fragments)?;
+                    (reference, fragments.len() as u32, total)
+                }
+                Some(BodySqlSlot::Stored {
+                    sidecar,
+                    fragment_count,
+                    total_bytes,
+                }) => {
+                    let (sidecar_ref, count, bytes) = (*sidecar, *fragment_count, *total_bytes);
+                    let reader = previous
+                        .as_deref()
+                        .ok_or_else(|| self.records_missing_error(idx))?;
+                    let (kind, payload) = reader.read_raw(&sidecar_ref)?;
+                    if kind != sidecar::RecordKind::BodySql {
+                        return Err(self.records_kind_error(sidecar_ref.offset, kind));
+                    }
+                    let reference = writer.append_raw(sidecar::RecordKind::BodySql, &payload)?;
+                    (reference, count, bytes)
+                }
+                None => continue,
+            };
+            rewrites.push((idx, reference, fragment_count, total_bytes));
+        }
+
+        drop(previous);
+        let meta = writer.finish()?;
+
+        for (idx, reference, fragment_count, total_bytes) in rewrites {
+            if let Some(slot) = self.body_sql_slot_mut(idx) {
+                *slot = BodySqlSlot::Stored {
+                    sidecar: reference,
+                    fragment_count,
+                    total_bytes,
+                };
+            }
+        }
+        self.sidecar = Some(meta);
+        self.records_path = Some(sidecar::records_sidecar_path(store_path));
+        let reader = SidecarReader::open(store_path, meta.generation, &meta.digest)?;
+        self.records = Some(std::sync::Arc::new(reader));
+        Ok(())
+    }
+
+    /// Forget the container: no live node points into it any more, so the file goes
+    /// with them and the next save starts a fresh generation.
+    fn retire_records(&mut self, store_path: &Path) -> crate::error::Result<()> {
+        self.sidecar = None;
+        // Dropped first: an open handle blocks the removal on Windows.
+        self.records = None;
+        let records_path = sidecar::records_sidecar_path(store_path);
+        match std::fs::remove_file(&records_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(crate::error::CodeWebError::FileRead {
+                    path: records_path,
+                    source: e,
+                })
+            }
+        }
+        self.records_path = None;
+        Ok(())
+    }
+
+    /// Open and validate the container the persisted binding points at. Called by
+    /// `load_bincode`; a binding whose file is missing, of another generation, or with
+    /// another digest is `SidecarMismatch`, which `Project::analyze` turns into a full
+    /// rebuild instead of serving empty payloads.
+    fn open_records(&mut self, store_path: &Path) -> crate::error::Result<()> {
+        self.records_path = Some(sidecar::records_sidecar_path(store_path));
+        let Some(meta) = self.sidecar else {
+            // Deep defence against a half-copied artefact set: META says "no container"
+            // while nodes still carry `Stored` pointers. Reachable only from hand-written
+            // wire bytes, so it has no test yet (tracking: 4b-3, PR #208 note 3); without
+            // it such a pointer would silently read as "this procedure has no SQL".
+            if let Some(idx) = self.first_stored_body() {
+                return Err(self.records_missing_error(idx));
+            }
+            self.records = None;
+            return Ok(());
+        };
+        let reader = SidecarReader::open(store_path, meta.generation, &meta.digest)?;
+        self.records = Some(std::sync::Arc::new(reader));
         Ok(())
     }
 
@@ -1612,6 +2053,11 @@ impl GraphStore {
                 expected: STORE_VERSION,
             });
         }
+        // Bind the graph's `Stored` slots to their container before anything reads a
+        // body. A missing or diverging file is an error here, so a half-written save
+        // can never serve empty procedure bodies: `Project::take_or_load_store` turns
+        // the failure into a full rebuild.
+        store.open_records(path)?;
         store.rebuild_graph_indexes();
         Ok(store)
     }
@@ -1667,18 +2113,29 @@ impl GraphStore {
             .map(|probe| probe.version)
     }
 
-    pub fn save_json(&self, path: &Path) -> crate::error::Result<()> {
+    /// The store as a JSON document, with `body_sql` back in the array shape the format
+    /// has always had (§4.3-14).
+    ///
+    /// `--format json` predates the sidecar and its consumers read `body_sql` as a
+    /// list, so the export must never emit `{"Stored": …}`; the serde bridge refuses
+    /// to serialize a pointer for a human-readable format, and this method hydrates
+    /// first so it never has to. Callers that keep using the store afterwards get the
+    /// inline bodies back, which the next `save_bincode` re-publishes as generation+1.
+    pub fn to_json_document(&mut self) -> crate::error::Result<String> {
+        self.hydrate_body_sql()?;
+        serde_json::to_string_pretty(self).map_err(|e| crate::error::CodeWebError::ExportError {
+            message: format!("json serialize: {}", e),
+        })
+    }
+
+    pub fn save_json(&mut self, path: &Path) -> crate::error::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| crate::error::CodeWebError::FileRead {
                 path: parent.to_path_buf(),
                 source: e,
             })?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| {
-            crate::error::CodeWebError::ExportError {
-                message: format!("json serialize: {}", e),
-            }
-        })?;
+        let json = self.to_json_document()?;
         std::fs::write(path, json).map_err(|e| crate::error::CodeWebError::FileRead {
             path: path.to_path_buf(),
             source: e,
@@ -1748,7 +2205,18 @@ impl GraphStore {
     ///   Phase 2 — relaxed match (package + name, ignoring schema)
     /// This handles the case where SQL analysis produces `proc:BIGFUND.PKG_FOO.sp`
     /// but CGEF import produces `proc:pkg_foo.sp` (no schema).
-    pub fn merge(stores: Vec<Self>, merged_name: &str) -> Self {
+    pub fn merge(mut stores: Vec<Self>, merged_name: &str) -> Self {
+        // Copying a node must not copy a `SidecarRef`: that offset belongs to *its
+        // own* container and the merged store has none, so the bodies come back inline
+        // first (§4.3-9). `merge` is infallible, so an unreadable container is reported
+        // and leaves that store's routine pointers dangling rather than silently
+        // dropping their SQL — reading one of those pointers errors, see
+        // `node_body_sql`.
+        for store in &mut stores {
+            if let Err(err) = store.hydrate_body_sql() {
+                eprintln!("merge: {}", err);
+            }
+        }
         let mut merged = GraphStore::new(merged_name);
         // `AnchorsOn` edges use a dedicated cross-store key (see
         // `anchor_merge_key`); `merged.graph` starts empty above, so this
@@ -1871,7 +2339,22 @@ impl GraphStore {
         merged
     }
 
+    /// Bring flushed bodies back before an index rebuild derives fingerprints from
+    /// their text. Both rebuild entry points predate `Result`, so a container that
+    /// cannot be read is reported on stderr and the rebuild continues with whatever is
+    /// inline — an incomplete index the next healthy `analyze` repairs, never a silent
+    /// success.
+    fn hydrate_body_sql_for_reindex(&mut self) {
+        if let Err(err) = self.hydrate_body_sql() {
+            eprintln!(
+                "store: cannot hydrate body_sql for the index rebuild: {}",
+                err
+            );
+        }
+    }
+
     fn rebuild_secondary_indexes(&mut self) {
+        self.hydrate_body_sql_for_reindex();
         self.rebuild_graph_indexes();
         self.sql_fingerprint_index = Self::build_sql_fingerprint_index(&self.graph);
         self.lock_clause_index = Self::build_lock_clause_index(&self.graph);
@@ -2451,7 +2934,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         let table = crate::graph::Node::Table {
             schema: Some("public".to_string()),
@@ -2507,7 +2990,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         let table = crate::graph::Node::Table {
             schema: Some("public".to_string()),
@@ -2541,7 +3024,7 @@ mod tests {
             },
         );
 
-        let store = GraphStore::from_graph("test", graph);
+        let mut store = GraphStore::from_graph("test", graph);
         let path = dir.path().join("test.bincode");
         store.save_bincode(&path).unwrap();
 
@@ -2569,7 +3052,7 @@ mod tests {
         };
         graph.add_node(node);
 
-        let store = GraphStore::from_graph("test", graph);
+        let mut store = GraphStore::from_graph("test", graph);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.bincode");
         store.save_bincode(&path).unwrap();
@@ -2621,7 +3104,7 @@ mod tests {
         };
         graph.add_node(table);
 
-        let store = GraphStore::from_graph("partition-test", graph);
+        let mut store = GraphStore::from_graph("partition-test", graph);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("partition.bincode");
         store.save_bincode(&path).unwrap();
@@ -2654,7 +3137,7 @@ mod tests {
         let json_path = dir.path().join("test.json");
 
         let graph = CodeGraph::new();
-        let store = GraphStore::from_graph("test", graph);
+        let mut store = GraphStore::from_graph("test", graph);
         store.save_json(&json_path).unwrap();
 
         let loaded = GraphStore::load_json(&json_path);
@@ -2679,7 +3162,7 @@ mod tests {
     fn save_bincode_writes_magic_version_header() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("with_header.bincode");
-        let store = GraphStore::new("probe-test");
+        let mut store = GraphStore::new("probe-test");
         store.save_bincode(&path).unwrap();
 
         let bytes = std::fs::read(&path).unwrap();
@@ -2699,7 +3182,7 @@ mod tests {
     fn load_bincode_round_trips_with_header() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("roundtrip.bincode");
-        let store = GraphStore::from_graph("roundtrip", CodeGraph::new());
+        let mut store = GraphStore::from_graph("roundtrip", CodeGraph::new());
         store.save_bincode(&path).unwrap();
         let loaded = GraphStore::load_bincode(&path);
         assert!(
@@ -2896,7 +3379,7 @@ mod tests {
         std::fs::create_dir_all(&store_dir).unwrap();
         let path = store_dir.join("store.json");
 
-        let store = GraphStore::from_graph("stale", CodeGraph::new());
+        let mut store = GraphStore::from_graph("stale", CodeGraph::new());
         store.save_json(&path).unwrap();
         let mut json_val: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -3047,7 +3530,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         let table = crate::graph::Node::Table {
             schema: Some("public".to_string()),
@@ -3077,7 +3560,7 @@ mod tests {
             },
         );
 
-        let store = GraphStore::from_graph("anchors-on-test", graph);
+        let mut store = GraphStore::from_graph("anchors-on-test", graph);
         store.save_bincode(&path).unwrap();
         let loaded = GraphStore::load_bincode(&path).expect("round-trip should succeed");
 
@@ -3131,7 +3614,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table_idx = graph.add_node(crate::graph::Node::Table {
             schema: None,
@@ -3230,7 +3713,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table_idx = graph.add_node(crate::graph::Node::Table {
             schema: None,
@@ -3290,7 +3773,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("stale.bincode");
 
-        let store = GraphStore::from_graph("stale-version-test", CodeGraph::new());
+        let mut store = GraphStore::from_graph("stale-version-test", CodeGraph::new());
         store.save_bincode(&path).unwrap();
 
         // Header layout (see save_bincode): 9-byte magic + 4-byte LE version at offset 9..13.
@@ -3320,7 +3803,7 @@ mod tests {
     fn json_file_is_current_true_for_current_version_document() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("current.json");
-        let store = GraphStore::from_graph("probe", CodeGraph::new());
+        let mut store = GraphStore::from_graph("probe", CodeGraph::new());
         store.save_json(&path).unwrap();
 
         assert!(GraphStore::json_file_is_current(&path));
@@ -3362,7 +3845,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             });
         }
         for i in 0..2 {
@@ -3390,7 +3873,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let store = GraphStore::from_graph("test", graph);
@@ -3415,7 +3898,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::Table {
             schema: Some("public".to_string()),
@@ -3440,7 +3923,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let store = GraphStore::from_graph("test", graph);
@@ -3469,7 +3952,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::Table {
             schema: Some("schema_a".to_string()),
@@ -3494,7 +3977,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::View {
             schema: Some("schema_b".to_string()),
@@ -3533,7 +4016,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::Table {
             schema: Some("public".to_string()),
@@ -3571,7 +4054,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::Function {
             id: crate::graph::RoutineId {
@@ -3582,7 +4065,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let store = GraphStore::from_graph("test", graph);
@@ -3606,7 +4089,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let store = GraphStore::from_graph("test", graph);
@@ -3632,7 +4115,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let proc_a = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -3643,7 +4126,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let proc_b = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -3654,7 +4137,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         // Give proc_a a call edge → more connections → should rank higher
         graph.add_edge(
@@ -3693,7 +4176,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let proc_b = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -3704,7 +4187,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table = graph.add_node(crate::graph::Node::Table {
             schema: Some("public".to_string()),
@@ -3791,7 +4274,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let orphan = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -3805,7 +4288,7 @@ mod tests {
                 line: 2,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let caller = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -3819,7 +4302,7 @@ mod tests {
                 line: 3,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_edge(
             caller,
@@ -3859,7 +4342,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let b = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -3873,7 +4356,7 @@ mod tests {
                 line: 2,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_edge(
             a,
@@ -3920,7 +4403,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let caller = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -3934,7 +4417,7 @@ mod tests {
                 line: 2,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let grandcaller = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -3948,7 +4431,7 @@ mod tests {
                 line: 3,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_edge(
             caller,
@@ -3993,7 +4476,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         }
     }
 
@@ -4293,7 +4776,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table_idx = graph_a.add_node(crate::graph::Node::Table {
             schema: None,
@@ -4495,7 +4978,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table_a = graph_a.add_node(crate::graph::Node::Table {
             schema: None,
@@ -4536,7 +5019,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table_b = graph_b.add_node(crate::graph::Node::Table {
             schema: None,
@@ -4674,7 +5157,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table = graph_a.add_node(crate::graph::Node::Table {
             schema: Some("public".into()),
@@ -4713,7 +5196,7 @@ mod tests {
             },
             location: loc,
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let store_b = GraphStore::from_graph("b", graph_b);
 
@@ -4809,7 +5292,7 @@ mod tests {
         let mut graph = CodeGraph::new();
         graph.add_node(anon_index(vec!["col_a".into()]));
         graph.add_node(anon_index(vec!["col_b".into()]));
-        let store = GraphStore::from_graph("test", graph);
+        let mut store = GraphStore::from_graph("test", graph);
         assert!(
             store.node_key_index.len() < store.graph.node_count(),
             "fixture must exercise NodeKey collapse: keys={} nodes={}",
@@ -5382,11 +5865,11 @@ mod tests {
                     line: 1,
                 },
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             };
             graph.add_node(proc);
 
-            let store = GraphStore::from_graph("test", graph);
+            let mut store = GraphStore::from_graph("test", graph);
             let dir = TempDir::new().unwrap();
             let path = dir.path().join("test.bincode");
 
@@ -5937,11 +6420,11 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: vec![crate::graph::ProcedureBodySql {
+            body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                 sql_text: "SELECT * FROM t_orders WHERE id = p_id FOR UPDATE".to_string(),
                 kind: "SELECT".to_string(),
                 line: Some(5),
-            }],
+            }]),
         });
         let store = GraphStore::from_graph("test", graph);
         let results = store.search_by_sql("for update");
@@ -6140,7 +6623,7 @@ mod tests {
             "lock",
             Some("SELECT * FROM t FOR UPDATE"),
         ));
-        let store = GraphStore::from_graph("test", graph);
+        let mut store = GraphStore::from_graph("test", graph);
         assert_eq!(store.lock_clause_index()["for_update"].len(), 1);
 
         let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -6174,7 +6657,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let _p2 = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -6185,7 +6668,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         // A third node that calls p2 (the duplicate).
@@ -6198,7 +6681,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         // Add edge from caller to p2 (index 1, the duplicate).
@@ -6279,7 +6762,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: true,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         // Non-partial procedure with same key.
         let _full = graph.add_node(crate::graph::Node::Procedure {
@@ -6291,7 +6774,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let mut store = GraphStore::from_graph("test", graph);
@@ -6381,7 +6864,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let pb = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -6392,7 +6875,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         // Two identical DirectCall edges.
@@ -6439,7 +6922,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -6450,7 +6933,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let mut store = GraphStore::from_graph("test", graph);
@@ -6483,7 +6966,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -6494,7 +6977,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -6505,7 +6988,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let mut store = GraphStore::from_graph("test", graph);
@@ -6535,7 +7018,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let p2 = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -6546,7 +7029,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         // Two identical Unresolved nodes (same raw_expr + context).
@@ -6641,7 +7124,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let _proc2_idx = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -6652,7 +7135,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_edge(pkg_idx, proc1_idx, crate::graph::Edge::ContainsRoutine);
         graph.add_edge(pkg_idx, _proc2_idx, crate::graph::Edge::ContainsRoutine);
@@ -6690,7 +7173,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let store = GraphStore::from_graph("test", graph);
@@ -6725,7 +7208,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let store = GraphStore::from_graph("test", graph);
@@ -6779,7 +7262,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             });
         }
 
@@ -6803,7 +7286,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::Table {
             schema: Some("public".to_string()),
@@ -6846,7 +7329,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -6857,7 +7340,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let store = GraphStore::from_graph("test", graph);
@@ -6889,7 +7372,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let store = GraphStore::from_graph("test", graph);
@@ -6940,7 +7423,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             });
         }
 
@@ -6974,7 +7457,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             });
         }
 
@@ -7020,7 +7503,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let proc2 = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -7031,7 +7514,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let proc3 = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -7042,7 +7525,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         graph.add_edge(pkg, proc1, crate::graph::Edge::ContainsRoutine);
@@ -7223,7 +7706,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let proc_b = graph.add_node(crate::graph::Node::Procedure {
             id: crate::graph::RoutineId {
@@ -7234,7 +7717,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table = graph.add_node(crate::graph::Node::Table {
             schema: Some("public".to_string()),
@@ -7318,7 +7801,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             });
         }
         let store = GraphStore::from_graph("test", graph);
@@ -7345,11 +7828,11 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: vec![crate::graph::ProcedureBodySql {
+            body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                 sql_text: "SELECT order_id FROM orders WHERE status = 'OPEN'".to_string(),
                 kind: "SELECT".to_string(),
                 line: Some(5),
-            }],
+            }]),
         });
         let mut store = GraphStore::from_graph("test", graph);
         assert!(
@@ -7389,18 +7872,24 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: vec![crate::graph::ProcedureBodySql {
+            body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                 sql_text: "SELECT id FROM orders FOR UPDATE".to_string(),
                 kind: "SELECT".to_string(),
                 line: Some(3),
-            }],
+            }]),
         });
 
-        let store = GraphStore::from_graph("stream-v1", graph);
+        let mut store = GraphStore::from_graph("stream-v1", graph);
         store.save_bincode(&store_path).unwrap();
 
-        // Overwriting an existing store must also succeed cleanly and leave no temp files.
-        let mut store2 = GraphStore::from_graph("stream-v2", store.graph().clone());
+        // Overwriting an existing store must also succeed cleanly and leave no temp
+        // files. Since v18 the second save starts from the store as saved — a graph
+        // cloned out of it would carry body pointers with no container to read them
+        // from, so it could not index them. `drop(store)` releases the first handle
+        // before the container is renamed over it.
+        let mut store2 = GraphStore::load_bincode(&store_path).unwrap();
+        drop(store);
+        store2.project_name = "stream-v2".to_string();
         store2.update_manifest(vec![]);
         store2.save_bincode(&store_path).unwrap();
 
@@ -7429,8 +7918,8 @@ mod tests {
     #[test]
     fn should_skip_derived_graph_indexes_on_disk_and_rebuild_on_load() {
         assert_eq!(
-            STORE_VERSION, 17,
-            "Tier 2 slimmed store layout bumps STORE_VERSION to 17"
+            STORE_VERSION, 18,
+            "Tier 4 4b-2 moves body_sql to the records sidecar and bumps STORE_VERSION to 18"
         );
 
         let dir = TempDir::new().unwrap();
@@ -7450,11 +7939,11 @@ mod tests {
                 line: 10,
             },
             partial: false,
-            body_sql: vec![crate::graph::ProcedureBodySql {
+            body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                 sql_text: "SELECT id FROM orders FOR UPDATE".to_string(),
                 kind: "SELECT".to_string(),
                 line: Some(12),
-            }],
+            }]),
         });
         let t_idx = graph.add_node(Node::Table {
             schema: Some("sales".to_string()),
@@ -7488,7 +7977,7 @@ mod tests {
             },
         );
 
-        let store = GraphStore::from_graph("v17-test", graph);
+        let mut store = GraphStore::from_graph("v17-test", graph);
         store.save_bincode(&bin_path).unwrap();
         store.save_json(&json_path).unwrap();
 
@@ -7558,11 +8047,11 @@ mod tests {
             },
             location: loc_a.clone(),
             partial: false,
-            body_sql: vec![crate::graph::ProcedureBodySql {
+            body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                 sql_text: "SELECT id FROM t_a FOR UPDATE".to_string(),
                 kind: "SELECT".to_string(),
                 line: Some(3),
-            }],
+            }]),
         });
         let proc_b = graph.add_node(Node::Procedure {
             id: crate::graph::RoutineId {
@@ -7573,11 +8062,11 @@ mod tests {
             },
             location: loc_b.clone(),
             partial: false,
-            body_sql: vec![crate::graph::ProcedureBodySql {
+            body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                 sql_text: "SELECT name FROM t_b FOR SHARE".to_string(),
                 kind: "SELECT".to_string(),
                 line: Some(3),
-            }],
+            }]),
         });
         let table_a = graph.add_node(Node::Table {
             schema: Some("s".to_string()),
@@ -7607,7 +8096,7 @@ mod tests {
             },
             location: loc_a.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let builtin_substr = graph.add_node(Node::BuiltinFunction {
             name: "substr".to_string(),
@@ -7750,11 +8239,11 @@ mod tests {
             },
             location: loc_a,
             partial: false,
-            body_sql: vec![crate::graph::ProcedureBodySql {
+            body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                 sql_text: "SELECT id FROM t_a_v2 FOR NO KEY UPDATE".to_string(),
                 kind: "SELECT".to_string(),
                 line: Some(3),
-            }],
+            }]),
         });
         let reindexed = HashSet::from([PathBuf::from("a.sql")]);
         let rebuilt = GraphStore::from_incremental_graph(
@@ -8024,11 +8513,11 @@ mod tests {
                     line: 1,
                 },
                 partial: false,
-                body_sql: vec![crate::graph::ProcedureBodySql {
+                body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                     sql_text: "SELECT * FROM t_users WHERE status = 'ACTIVE'".to_string(),
                     kind: "SELECT".to_string(),
                     line: Some(3),
-                }],
+                }]),
             });
             let store = GraphStore::from_graph("test", graph);
             let results = store.search_by_sql("select * from t_users where status");
@@ -8051,11 +8540,11 @@ mod tests {
                     line: 1,
                 },
                 partial: false,
-                body_sql: vec![crate::graph::ProcedureBodySql {
+                body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                     sql_text: "SELECT COUNT(*) FROM t_orders".to_string(),
                     kind: "SELECT".to_string(),
                     line: Some(3),
-                }],
+                }]),
             });
             let store = GraphStore::from_graph("test", graph);
             let results = store.search_by_sql("select count(*) from t_orders");
@@ -8078,7 +8567,7 @@ mod tests {
                     line: 1,
                 },
                 partial: false,
-                body_sql: vec![
+                body_sql: crate::graph::BodySqlSlot::from(vec![
                     crate::graph::ProcedureBodySql {
                         sql_text: "UPDATE t_orders SET status = 'DONE'".to_string(),
                         kind: "UPDATE".to_string(),
@@ -8089,7 +8578,7 @@ mod tests {
                         kind: "INSERT".to_string(),
                         line: Some(4),
                     },
-                ],
+                ]),
             });
             let store = GraphStore::from_graph("test", graph);
             let results = store.search_by_sql("insert into t_log");
@@ -8111,11 +8600,11 @@ mod tests {
                     line: 1,
                 },
                 partial: false,
-                body_sql: vec![crate::graph::ProcedureBodySql {
+                body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
                     sql_text: "SELECT * FROM t_users".to_string(),
                     kind: "SELECT".to_string(),
                     line: Some(3),
-                }],
+                }]),
             });
             let store = GraphStore::from_graph("test", graph);
             let results = store.search_by_sql("insert into t_orders");
@@ -8260,7 +8749,7 @@ mod tests {
                 "findById",
                 Some("SELECT * FROM users WHERE id = __XML_PARAM_id__"),
             ));
-            let store = GraphStore::from_graph("test", graph);
+            let mut store = GraphStore::from_graph("test", graph);
 
             assert!(!store.sql_fingerprint_index().is_empty());
             let fp_count = store.sql_fingerprint_index().len();
@@ -8808,5 +9297,670 @@ mod tests {
                 1
             );
         }
+    }
+
+    // ------------------------------------------------------------ Tier 4 4b-2 (§8)
+    // From STORE_VERSION 18 every non-empty routine body lives in the records
+    // container; these tests pin what callers may observe about that move.
+
+    /// One routine node per `(name, fragments)` pair, bodies still inline the way a
+    /// parse leaves them. `functions` are `Node::Function` instead of `Node::Procedure`.
+    fn mixed_store(
+        project: &str,
+        procedures: &[(&str, &[&str])],
+        functions: &[(&str, &[&str])],
+    ) -> GraphStore {
+        fn fragments_of(texts: &[&str]) -> crate::graph::BodySqlSlot {
+            crate::graph::BodySqlSlot::from(
+                texts
+                    .iter()
+                    .map(|sql| crate::graph::ProcedureBodySql {
+                        sql_text: (*sql).to_string(),
+                        kind: "SELECT".to_string(),
+                        line: Some(2),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+        let mut graph = CodeGraph::new();
+        for (name, texts) in procedures {
+            graph.add_node(Node::Procedure {
+                id: crate::graph::RoutineId {
+                    schema: Some("app".to_string()),
+                    package: None,
+                    name: (*name).to_string(),
+                    kind: crate::graph::RoutineKind::Procedure,
+                },
+                location: crate::graph::SourceLocation {
+                    file: Arc::new(PathBuf::from(format!("{}.sql", name))),
+                    line: 1,
+                },
+                partial: false,
+                body_sql: fragments_of(texts),
+            });
+        }
+        for (name, texts) in functions {
+            graph.add_node(Node::Function {
+                id: crate::graph::RoutineId {
+                    schema: Some("app".to_string()),
+                    package: None,
+                    name: (*name).to_string(),
+                    kind: crate::graph::RoutineKind::Function,
+                },
+                location: crate::graph::SourceLocation {
+                    file: Arc::new(PathBuf::from(format!("{}.sql", name))),
+                    line: 1,
+                },
+                partial: false,
+                body_sql: fragments_of(texts),
+            });
+        }
+        GraphStore::from_graph(project, graph)
+    }
+
+    fn sidecar_store(project: &str, bodies: &[(&str, &[&str])]) -> GraphStore {
+        mixed_store(project, bodies, &[])
+    }
+
+    /// `(name, fragment texts)` for every routine, ordered by name so the same helper
+    /// works before the flush, after it, and across a reload.
+    fn bodies_of(store: &GraphStore) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = store
+            .graph()
+            .node_indices()
+            .filter_map(|idx| routine_name(store.graph(), idx).map(|name| (name, idx)))
+            .map(|(name, idx)| {
+                let texts = store
+                    .node_body_sql(idx)
+                    .expect("fixture bodies are readable")
+                    .iter()
+                    .map(|f| f.sql_text.clone())
+                    .collect();
+                (name, texts)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// `(name, fragment_count, total_bytes)` — the answers the graph must give on its
+    /// own once the text is externalized.
+    fn body_shape(store: &GraphStore) -> Vec<(String, usize, u64)> {
+        let mut out: Vec<(String, usize, u64)> = store
+            .graph()
+            .node_indices()
+            .filter_map(|idx| routine_name(store.graph(), idx).map(|name| (name, idx)))
+            .map(|(name, idx)| {
+                (
+                    name,
+                    store.body_sql_fragment_count(idx),
+                    store.body_sql_total_bytes(idx),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn routine_name(graph: &CodeGraph, idx: NodeIndex) -> Option<String> {
+        match &graph[idx] {
+            Node::Procedure { id, .. } | Node::Function { id, .. } => Some(id.name.clone()),
+            _ => None,
+        }
+    }
+
+    fn routine_index(store: &GraphStore, name: &str) -> NodeIndex {
+        store
+            .graph()
+            .node_indices()
+            .find(|&idx| routine_name(store.graph(), idx).as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("fixture has no routine {}", name))
+    }
+
+    #[test]
+    fn should_keep_body_sql_accessor_equal_to_inline_across_sidecar() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = mixed_store(
+            "sidecar-equal",
+            &[
+                ("p_alpha", &["SELECT a FROM t_a", "SELECT b FROM t_b"]),
+                ("p_beta", &["SELECT c FROM t_c"]),
+            ],
+            &[("f_gamma", &["SELECT d FROM t_d"])],
+        );
+        let expected_bodies = bodies_of(&store);
+        let expected_shape = body_shape(&store);
+        assert_eq!(expected_bodies.len(), 3, "fixture carries three bodies");
+
+        store.save_bincode(&path).unwrap();
+
+        // The save moved all three bodies out of the graph...
+        let meta = store
+            .sidecar_meta()
+            .expect("a store with bodies publishes a container");
+        assert_eq!(meta.generation, 1);
+        assert_eq!(meta.record_count, 3, "one record per body carrier");
+        // ...without changing the answers the graph gives on its own, and without
+        // reading a single record to do it...
+        assert_eq!(body_shape(&store), expected_shape);
+        assert_eq!(store.sidecar_reads(), 0, "shape getters must not hydrate");
+        // ...while the accessor still returns exactly the inline fragments, now from
+        // the container.
+        assert_eq!(bodies_of(&store), expected_bodies);
+
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(body_shape(&loaded), expected_shape);
+        assert_eq!(bodies_of(&loaded), expected_bodies);
+    }
+
+    #[test]
+    fn should_split_body_sql_into_records_sidecar_on_save() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let marker = "SELECT marker_zulu FROM t_marker";
+        let mut store = sidecar_store(
+            "sidecar-split",
+            &[("p_marker", &[marker]), ("p_plain", &["SELECT 1"])],
+        );
+
+        store.save_bincode(&path).unwrap();
+
+        let records_path = crate::graph::sidecar::records_sidecar_path(&path);
+        assert!(records_path.exists(), "bodies land in their own file");
+        let store_bytes = std::fs::read(&path).unwrap();
+        let records_bytes = std::fs::read(&records_path).unwrap();
+        assert!(
+            !store_bytes
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes()),
+            "the graph segment still carries body text"
+        );
+        assert!(records_bytes
+            .windows(marker.len())
+            .any(|w| w == marker.as_bytes()));
+        assert_eq!(GraphStore::peek_version(&path), Some(STORE_VERSION));
+        // The container is the only extra file; no writer temp survives the save.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected temp files: {:?}",
+            leftovers
+        );
+    }
+
+    #[test]
+    fn should_still_index_fingerprint_and_lock_clause_before_flush() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store(
+            "eager-index",
+            &[("p_locked", &["SELECT acct_id FROM accounts FOR UPDATE"])],
+        );
+        let fingerprints_before = store.sql_fingerprint_index().clone();
+        let locks_before = store.lock_clause_index().clone();
+        assert_eq!(
+            fingerprints_before.len(),
+            1,
+            "the body was fingerprinted while still inline"
+        );
+        assert!(locks_before.contains_key("for_update"));
+
+        store.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+
+        // Indexing happened before the flush, so both indexes persisted intact and a
+        // reload needs no body reads to answer either indexed query path (§4.2).
+        assert_eq!(loaded.sql_fingerprint_index(), &fingerprints_before);
+        assert_eq!(loaded.lock_clause_index(), &locks_before);
+        assert_eq!(loaded.sidecar_reads(), 0);
+        assert_eq!(
+            loaded
+                .search_by_sql("SELECT acct_id FROM accounts FOR UPDATE")
+                .len(),
+            1
+        );
+        assert_eq!(
+            loaded.sidecar_reads(),
+            0,
+            "indexed searches never touch the container"
+        );
+    }
+
+    #[test]
+    fn should_search_body_sql_after_sidecar_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store(
+            "scan",
+            &[
+                (
+                    "p_orders",
+                    &["SELECT order_id FROM orders WHERE status = 'OPEN'"],
+                ),
+                ("p_customers", &["SELECT name FROM customers"]),
+            ],
+        );
+        let names = |hits: Vec<(NodeIndex, String, f64)>, store: &GraphStore| -> Vec<String> {
+            let mut out: Vec<String> = hits
+                .iter()
+                .map(|(idx, _, _)| routine_name(store.graph(), *idx).unwrap_or_default())
+                .collect();
+            out.sort();
+            out
+        };
+        let before = names(
+            store.search_by_sql("select order_id from orders where status"),
+            &store,
+        );
+        assert_eq!(before, vec!["p_orders".to_string()]);
+
+        store.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+
+        // The substring scan reaches into the container for the bodies it tests and
+        // answers exactly as it did while they were inline.
+        let orders = names(
+            loaded.search_by_sql("select order_id from orders where status"),
+            &loaded,
+        );
+        assert_eq!(
+            orders, before,
+            "a search must survive the move to the container"
+        );
+        let customers = names(loaded.search_by_sql("select name from customers"), &loaded);
+        assert_eq!(
+            customers,
+            vec!["p_customers".to_string()],
+            "hydrating one body must not bleed into another"
+        );
+        assert!(
+            loaded.sidecar_reads() > 0,
+            "the scan must hydrate the nodes it matches"
+        );
+    }
+
+    #[test]
+    fn should_hydrate_body_sql_in_json_document_export() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let big = format!("SELECT {} FROM t_export", "x".repeat(70 * 1024));
+        let mut store = sidecar_store(
+            "json-export",
+            &[
+                ("p_export", &["SELECT small FROM t_small"]),
+                ("p_big", &[big.as_str()]),
+            ],
+        );
+        store.save_bincode(&path).unwrap();
+        let mut loaded = GraphStore::load_bincode(&path).unwrap();
+
+        let json = loaded.to_json_document().unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let nodes = doc
+            .pointer("/graph/nodes")
+            .and_then(serde_json::Value::as_array)
+            .expect("exported graph nodes");
+        let mut exported: Vec<(String, Vec<String>)> = nodes
+            .iter()
+            .filter_map(|node| {
+                let routine = node.get("Procedure").or_else(|| node.get("Function"))?;
+                let name = routine.pointer("/id/name")?.as_str()?.to_string();
+                let texts = routine
+                    .get("body_sql")?
+                    .as_array()?
+                    .iter()
+                    .map(|f| {
+                        f.get("sql_text")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .collect();
+                Some((name, texts))
+            })
+            .collect();
+        exported.sort();
+        assert_eq!(
+            exported.len(),
+            2,
+            "every exported body is an array, never a Stored pointer"
+        );
+
+        // `body_sql` keeps the array-of-fragments shape JSON has always had, with the
+        // text whole — the export never previews (§4.3-14).
+        assert_eq!(
+            exported,
+            vec![
+                ("p_big".to_string(), vec![big.clone()]),
+                (
+                    "p_export".to_string(),
+                    vec!["SELECT small FROM t_small".to_string()]
+                ),
+            ]
+        );
+        // Hydrating for the export leaves the store usable: the next save re-publishes
+        // the same two bodies as a new generation.
+        assert_eq!(bodies_of(&loaded).len(), 2);
+        loaded.save_bincode(&path).unwrap();
+        assert_eq!(loaded.sidecar_meta().unwrap().generation, 2);
+        assert_eq!(
+            GraphStore::load_bincode(&path)
+                .unwrap()
+                .sidecar_meta()
+                .unwrap()
+                .record_count,
+            2
+        );
+    }
+
+    #[test]
+    fn should_repack_surviving_records_on_the_next_save() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store(
+            "repack",
+            &[
+                ("p_keep", &["SELECT keep_me FROM t_keep"]),
+                ("p_go", &["SELECT drop_me FROM t_go"]),
+                ("p_go_too", &["SELECT also_drop_me FROM t_go"]),
+            ],
+        );
+        store.save_bincode(&path).unwrap();
+        let records_path = crate::graph::sidecar::records_sidecar_path(&path);
+        let first_len = std::fs::metadata(&records_path).unwrap().len();
+
+        // Re-indexing p_go.sql and p_go_too.sql evicts two of the three carriers, whose
+        // bodies still point into generation 1; the survivor keeps pointing there until
+        // the next save (§4.4).
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+        let dirty = HashSet::from([PathBuf::from("p_go.sql"), PathBuf::from("p_go_too.sql")]);
+        let snapshot = loaded.prepare_incremental_update(&dirty);
+        assert!(
+            snapshot.preserved_indexes.carried_records.is_some(),
+            "stored bodies carry their container through the snapshot"
+        );
+        let mut rebuilt = GraphStore::from_incremental_graph(
+            "repack",
+            snapshot.graph,
+            snapshot.preserved_indexes,
+            &HashSet::new(),
+            snapshot.procedure_predicates,
+            snapshot.routine_parameters,
+            snapshot.manifest,
+        );
+        let kept = routine_index(&rebuilt, "p_keep");
+        assert_eq!(rebuilt.body_sql_fragment_count(kept), 1);
+        assert_eq!(
+            rebuilt.node_body_sql(kept).unwrap()[0].sql_text,
+            "SELECT keep_me FROM t_keep"
+        );
+
+        rebuilt.save_bincode(&path).unwrap();
+        let meta = rebuilt.sidecar_meta().unwrap();
+        assert_eq!(meta.generation, 2, "every save publishes a generation");
+        assert_eq!(meta.record_count, 1, "evicted bodies are not carried along");
+        let repacked = std::fs::read(&records_path).unwrap();
+        assert!(repacked.len() < first_len as usize);
+        assert!(
+            !repacked
+                .windows(b"drop_me".len())
+                .any(|w| w == &b"drop_me"[..]),
+            "orphans must not survive the re-pack"
+        );
+
+        let after = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(
+            bodies_of(&after),
+            vec![(
+                "p_keep".to_string(),
+                vec!["SELECT keep_me FROM t_keep".to_string()]
+            )]
+        );
+    }
+
+    #[test]
+    fn should_merge_stores_without_dangling_body_refs() {
+        let a_dir = TempDir::new().unwrap();
+        let b_dir = TempDir::new().unwrap();
+        let out_dir = TempDir::new().unwrap();
+        let a_path = a_dir.path().join("a.bincode");
+        let b_path = b_dir.path().join("b.bincode");
+        let mut a = sidecar_store("a", &[("p_alpha", &["SELECT 1 FROM t_alpha"])]);
+        a.save_bincode(&a_path).unwrap();
+        let mut b = sidecar_store(
+            "b",
+            &[("p_beta", &["SELECT 2 FROM t_beta", "SELECT 3 FROM t_gamma"])],
+        );
+        b.save_bincode(&b_path).unwrap();
+
+        // Each store's pointers belong to its own container, so a merge that copied the
+        // slots verbatim would leave half the bodies unreadable (§4.3-9).
+        let loaded_a = GraphStore::load_bincode(&a_path).unwrap();
+        let loaded_b = GraphStore::load_bincode(&b_path).unwrap();
+        let merged = GraphStore::merge(vec![loaded_a, loaded_b], "merged");
+        assert!(
+            merged.sidecar_meta().is_none(),
+            "the merged store has no container of its own"
+        );
+        let expected = vec![
+            (
+                "p_alpha".to_string(),
+                vec!["SELECT 1 FROM t_alpha".to_string()],
+            ),
+            (
+                "p_beta".to_string(),
+                vec![
+                    "SELECT 2 FROM t_beta".to_string(),
+                    "SELECT 3 FROM t_gamma".to_string(),
+                ],
+            ),
+        ];
+        assert_eq!(bodies_of(&merged), expected);
+
+        let merged_path = out_dir.path().join("merged.bincode");
+        let mut merged = merged;
+        merged.save_bincode(&merged_path).unwrap();
+        assert_eq!(merged.sidecar_meta().unwrap().record_count, 2);
+        let reloaded = GraphStore::load_bincode(&merged_path).unwrap();
+        assert_eq!(bodies_of(&reloaded), expected);
+    }
+
+    #[test]
+    fn should_refuse_to_hydrate_when_the_records_container_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store("lost", &[("p_lost", &["SELECT lost FROM t_lost"])]);
+        store.save_bincode(&path).unwrap();
+        std::fs::remove_file(crate::graph::sidecar::records_sidecar_path(&path)).unwrap();
+
+        // A store whose container is gone must not load as "procedures with no SQL":
+        // the error is what makes `Project::take_or_load_store` fall back to a full
+        // re-analyze (§3.4).
+        let err = match GraphStore::load_bincode(&path) {
+            Ok(_) => panic!("a store with unreadable bodies must not load"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            crate::error::CodeWebError::SidecarMismatch { .. }
+        ));
+        assert!(
+            err.to_string().contains("codeweb analyze"),
+            "the repair command is named: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn should_report_body_sql_totals_without_hydration() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store(
+            "totals",
+            &[
+                ("p_one", &["SELECT 1"]),
+                ("p_many", &["SELECT a", "SELECT b", "SELECT c"]),
+                ("p_none", &[]),
+            ],
+        );
+        let expected_shape = body_shape(&store);
+        assert_eq!(
+            expected_shape,
+            vec![
+                ("p_many".to_string(), 3, 24),
+                ("p_none".to_string(), 0, 0),
+                ("p_one".to_string(), 1, 8),
+            ]
+        );
+
+        store.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+
+        // `stats`/summaries ask for counts and sizes for thousands of nodes; those
+        // answers are 24 bytes wide and cost no reads (§4.3-4).
+        assert_eq!(body_shape(&loaded), expected_shape);
+        assert_eq!(
+            loaded.sidecar_meta().unwrap().record_count,
+            2,
+            "an empty body publishes no record"
+        );
+        assert_eq!(loaded.sidecar_reads(), 0);
+        assert!(!loaded.search_nodes("p_many").is_empty());
+        assert_eq!(
+            loaded.sidecar_reads(),
+            0,
+            "name search never touches bodies"
+        );
+
+        // One node's body costs exactly one record read.
+        let preview = loaded
+            .body_sql_preview(routine_index(&loaded, "p_one"), false)
+            .unwrap()
+            .expect("p_one has a body");
+        assert_eq!(loaded.sidecar_reads(), 1);
+        assert!(!preview.truncated);
+        assert_eq!(preview.total_bytes, 8);
+        assert_eq!(preview.text(&preview.fragments[0]), "SELECT 1");
+        assert!(
+            loaded
+                .body_sql_preview(routine_index(&loaded, "p_none"), false)
+                .unwrap()
+                .is_none(),
+            "a bodyless routine is omitted from the response, as before v18"
+        );
+    }
+
+    #[test]
+    fn should_preview_a_body_over_the_limit_and_keep_the_whole_on_request() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let big = format!("SELECT {} FROM t_big", "x".repeat(70 * 1024));
+        let mut store = sidecar_store(
+            "preview",
+            &[("p_big", &[big.as_str()]), ("p_small", &["SELECT 1"])],
+        );
+        store.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+
+        let preview = loaded
+            .body_sql_preview(routine_index(&loaded, "p_big"), false)
+            .unwrap()
+            .expect("p_big has a body");
+        assert!(preview.truncated);
+        assert_eq!(preview.total_bytes, big.len() as u64);
+        assert_eq!(
+            preview.text(&preview.fragments[0]).chars().count(),
+            BODY_SQL_PREVIEW_CHARS,
+            "the response carries a bounded prefix"
+        );
+
+        // A caller that asks for the whole body still gets it (§4.3-6).
+        let full = loaded
+            .body_sql_preview(routine_index(&loaded, "p_big"), true)
+            .unwrap()
+            .expect("p_big has a body");
+        assert!(!full.truncated);
+        assert_eq!(full.text(&full.fragments[0]), big);
+
+        let small = loaded
+            .body_sql_preview(routine_index(&loaded, "p_small"), false)
+            .unwrap()
+            .expect("p_small has a body");
+        assert!(!small.truncated);
+        assert_eq!(small.text(&small.fragments[0]), "SELECT 1");
+    }
+
+    #[test]
+    fn should_retire_the_records_container_when_no_body_is_left() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let records_path = crate::graph::sidecar::records_sidecar_path(&path);
+        let mut store = sidecar_store("retire", &[("p_last", &["SELECT last FROM t_last"])]);
+        store.save_bincode(&path).unwrap();
+        assert!(
+            records_path.exists(),
+            "a save with bodies publishes a container"
+        );
+
+        // Rewrite-per-save keeps no tombstones, so a graph that cites nothing must also
+        // remove the file: an orphan container next to a bodyless store is the state
+        // §3.3 exists to prevent, and it would survive as dead weight forever.
+        let mut empty = GraphStore::from_graph("retire", CodeGraph::new());
+        empty.save_bincode(&path).unwrap();
+        assert!(
+            empty.sidecar_meta().is_none(),
+            "the persisted binding is cleared with the file"
+        );
+        assert!(!records_path.exists(), "nothing cites it, so it is gone");
+
+        let reloaded = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(reloaded.graph().node_count(), 0);
+        assert!(reloaded.sidecar_meta().is_none());
+    }
+
+    #[test]
+    fn should_error_instead_of_exporting_an_unhydrated_body_pointer() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store("unhydrated", &[("p_ptr", &["SELECT ptr FROM t_ptr"])]);
+        store.save_bincode(&path).unwrap();
+        let ptr = routine_index(&store, "p_ptr");
+        assert!(
+            store.body_sql_slot(ptr).unwrap().is_stored(),
+            "saving moves the body out of the graph"
+        );
+
+        // With the container handle gone, the export must fail loudly. `[]` would be
+        // indistinguishable from "this procedure has no SQL" (§4.3-14).
+        store.records = None;
+        let err = store
+            .node_body_sql(ptr)
+            .expect_err("a stored pointer with no reader is not an empty body");
+        assert!(
+            matches!(err, crate::error::CodeWebError::SidecarMismatch { .. }),
+            "the query path names the missing container: {err}"
+        );
+        let err = store
+            .to_json_document()
+            .expect_err("an unreadable pointer must not export");
+        assert!(
+            matches!(err, crate::error::CodeWebError::SidecarMismatch { .. }),
+            "hydration names the missing container: {err}"
+        );
+
+        // The serde bridge is the last line of defence for a caller that serializes the
+        // store without going through `to_json_document`.
+        let json =
+            serde_json::to_string(&store).expect_err("Stored must not serialize as an array");
+        assert!(
+            json.to_string().contains("records sidecar"),
+            "the error names the fix: {json}"
+        );
     }
 }

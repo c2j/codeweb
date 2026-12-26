@@ -270,9 +270,9 @@ Add to `claude_desktop_config.json`:
 | `codeweb_diff` | List files changed since the last analysis |
 | `codeweb_stats` | Project statistics (node/edge/file counts by type) |
 | `codeweb_nodes` | List nodes with search, type filter, pagination |
-| `codeweb_node_detail` | Node properties, callers, and callees by ID |
+| `codeweb_node_detail` | Node properties, callers, and callees by ID. Bodies over 64 KiB are cut to 400 chars per fragment and flagged `body_sql_truncated` + `body_sql_total_bytes`; pass `body_sql_full: true` for the whole text |
 | `codeweb_trace` | Bidirectional call chain tracing from a node name |
-| `codeweb_search_sql` | Search nodes by SQL text content with scoring |
+| `codeweb_search_sql` | Search nodes by SQL text content with scoring. Same body preview rule as `codeweb_node_detail`: over 64 KiB → 400 chars per fragment unless `body_sql_full: true` |
 | `codeweb_query` | Execute declarative JSON QuerySpec for complex traversals |
 | `codeweb_column_analysis` | Aggregate column-analysis for a procedure/package |
 | `codeweb_lineage` | Table-level and column-level lineage analysis |
@@ -632,9 +632,9 @@ codeweb mcp --project /path/to/your/project
 | `codeweb_diff` | 列出相对上次分析变更的文件 |
 | `codeweb_stats` | 项目统计（各类型节点/边/文件数量） |
 | `codeweb_nodes` | 节点列表（搜索、类型过滤、分页） |
-| `codeweb_node_detail` | 节点详情：属性 + 上游调用方 + 下游被调用方 |
+| `codeweb_node_detail` | 节点详情：属性 + 上游调用方 + 下游被调用方。过程体超过 64 KiB 时按每片段 400 字符截断，并给出 `body_sql_truncated` / `body_sql_total_bytes`；传 `body_sql_full: true` 取全文 |
 | `codeweb_trace` | 从节点名双向追踪调用链 |
-| `codeweb_search_sql` | 按 SQL 文本搜索节点（含相关性评分） |
+| `codeweb_search_sql` | 按 SQL 文本搜索节点（含相关性评分）。body 预览口径同 `codeweb_node_detail`：超过 64 KiB 截到每片段 400 字符，`body_sql_full: true` 取全文 |
 | `codeweb_query` | 执行声明式 JSON QuerySpec，支持复杂多步遍历 |
 | `codeweb_column_analysis` | 按过程/包聚合列级分析结果 |
 | `codeweb_lineage` | 表级与列级血缘分析 |

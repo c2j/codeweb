@@ -867,7 +867,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let builtin_count = graph.add_node(crate::graph::Node::BuiltinFunction {
@@ -964,7 +964,7 @@ mod tests {
             },
             location: make_loc(),
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         })
     }
 
@@ -1289,7 +1289,7 @@ mod tests {
             },
             location: loc_in(file),
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         })
     }
 

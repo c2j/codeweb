@@ -939,7 +939,7 @@ mod tests {
             },
             location: loc(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table = graph.add_node(Node::Table {
             schema: None,

@@ -958,7 +958,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table_idx = graph.add_node(Node::Table {
             schema: None,

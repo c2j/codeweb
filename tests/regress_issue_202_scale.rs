@@ -99,7 +99,7 @@ fn should_flush_buffered_parse_log_on_flush_and_summary() {
 }
 
 #[test]
-fn should_roundtrip_v17_store_with_rebuilt_indexes_and_slim_column_analysis() {
+fn should_roundtrip_v18_store_with_rebuilt_indexes_and_slim_column_analysis() {
     use codeweb::graph::columns::column_analysis_of_routine;
     use codeweb::graph::lineage::{lineage_table, LineageConfig, LineageDirection};
     use codeweb::graph::store::STORE_VERSION;
@@ -133,11 +133,13 @@ SELECT c1, c2 FROM app.dst_tbl WHERE c1 = 'OK';
     )
     .unwrap();
 
-    let mut project = Project::init_at(tmp.path(), &[src_dir], "issue-202-v17").unwrap();
+    let mut project = Project::init_at(tmp.path(), &[src_dir], "issue-202-v18").unwrap();
     project.analyze().unwrap();
 
     let store = project.load_store().unwrap();
-    assert_eq!(STORE_VERSION, 17);
+    // v18 = v17 layout plus `body_sql` in the records container (#202 Tier 4 4b-2),
+    // so this roundtrip also reloads the sidecar the store was saved with.
+    assert_eq!(STORE_VERSION, 18);
     assert_eq!(store.version, STORE_VERSION);
 
     // All 7 derived graph indexes must be reconstructed on load from disk.
@@ -153,7 +155,7 @@ SELECT c1, c2 FROM app.dst_tbl WHERE c1 = 'OK';
     assert!(store.schema_index().contains_key("app"));
     assert!(!store.edges_by_category("dataflow").is_empty());
 
-    // Verify slimmed ColumnAnalysis survived v17 bincode roundtrip.
+    // Verify slimmed ColumnAnalysis survived v18 bincode roundtrip.
     let mut saw_dst = false;
     let mut saw_src_a = false;
     let mut saw_view_dep = false;
@@ -211,7 +213,7 @@ SELECT c1, c2 FROM app.dst_tbl WHERE c1 = 'OK';
     }
     assert!(saw_dst && saw_src_a && saw_view_dep);
 
-    // Downstream queries (columns --table and upstream lineage) work on reloaded v17 store.
+    // Downstream queries (columns --table and upstream lineage) work on reloaded v18 store.
     let diag = column_analysis_of_routine(store.graph(), proc_idx.unwrap(), Some("src_a"))
         .expect("routine column diagnostics");
     assert!(!diag.hard_filters.is_empty());

@@ -1,0 +1,813 @@
+# codeweb Tier 4：内存线性占有（路径 B）线性化设计
+
+> 对象：issue `c2j/codeweb#202` 路径 B。当前基线 `main` = `2fc2b9a`（Tier 3 P2），`v0.9.13`，`STORE_VERSION = 17`（`src/graph/store.rs:56`）。
+> 本文只设计 **4b / 4c / 4d**。4a（硬上限守卫）与 4e（大项目验收夹具）仅在 §1.3 与 §9 作为范围边界出现。
+> 命名遵循 `docs/plans/` 既有惯例（中文正文 + 英文标识符原样保留）。
+
+## 1. 背景与验收映射
+
+### 1.1 为什么 #202 仍然 open
+
+路径 A（O(N²) 挂起）已由三个 PR 关闭（`81433ca` Tier 1 / `33e059a`+`b42b8cb` Tier 2 / `a779ae1`+`2fc2b9a` Tier 3）。评审保留 issue 的理由是路径 B（内存线性占有）只得到改善：
+
+| 指标（评审实测） | Tier 1 前 | 当前合并态 |
+|---|---:|---:|
+| 全量 init 峰值 RSS（14,616 文件 / 263 MB 源码） | 2,235 MB | 1,854 MB（−17%） |
+| `store.bincode` | 398 MB | 261 MB（−35%） |
+| 单文件编辑 analyze | 22.8 s / 2,054 MB（全量重建） | 3.5 s / 719 MB（真增量） |
+| `mcp` 冷启动 | — | 1.09 s / 1,161 MB ≈ **store × 4（未解决）** |
+
+规模外推（评审实测）：2× 合并语料 29,232 文件 → init 27.0 s / 1,949 MB；合成 128k 文件（448,498 节点 / 1,151,993 边）→ init 10.6 s / 2,311 MB，增量 13.6 s / 1,523 MB，`mcp` 冷启动 1.09 s / 1,161 MB（store 289 MB × 4）。
+
+### 1.2 验收条目 → 本文小节映射
+
+| 评审硬性验收 | 子项目 | 本文 | 落点 |
+|---|---|---|---|
+| **硬上限守卫** | 4a | ✗ 不设计 | §1.3 / §9.1 |
+| **常驻大头按需化** | 4b + 4c | ✓ §4 + §5 | `body_sql` / `column_analysis` 入 sidecar |
+| **加载路径亚线性** | 4d | ✓ §6 | 分节信封 + 骨架/权重分离 + 索引分层 |
+| **大项目验收点** | 4e | ✗ 不设计 | §9.4 |
+
+### 1.3 范围边界
+
+- **4a** 是独立小 PR：新增 `CODEWEB_RSS_LIMIT_MB`（默认由物理内存推导），越限时**主动优雅终止并输出可执行建议**，消除"无 panic、无日志、被内核杀掉"。只加 warn-only 的 `CODEWEB_RSS_WARN_MB` 不满足验收——该开关已存在（`src/project/runtime.rs:16-17`，`DEFAULT_RSS_WARN_THRESHOLD_MB = 2048` 是**固定值、不随物理内存缩放**），它的提示文案（`rss_warning_message` `src/project/runtime.rs:127-142`）已包含"缩小扫描范围 / `analysis.sql_chunk_size` / 拆分语料"三条建议，可直接复用为 4a 的终止文案。
+  - **默认阈值 = 物理内存的 ~75%**（评审采纳）：16 GB 机 → 12,288 MB。留出 25% 给页缓存、内核与桌面，避免"自己把自己逼进 swap 后由 OOM killer 收尾"。用户显式给 `CODEWEB_RSS_LIMIT_MB` 时不叠加百分比。
+  - **需要一个物理内存探测点**（仓内目前只有 RSS 探测、没有总内存探测，已核实 `src/` 无 `MemTotal`/`hw.memsize` 引用）：Linux 读 `/proc/meminfo` 的 `MemTotal`，macOS 走 `sysctl -n hw.memsize`。macOS 用 `std::process::Command` 与既有 `current_rss_bytes()` 在 mac 上 `ps -o rss= -p <pid>`（`src/project/runtime.rs:100-111`）同口径 —— **零新增依赖、零 `unsafe`**，也不需要新 feature flag。取不到总内存时退回固定 2048 MB 并在文案里说明"未能探测物理内存"。
+  - **覆盖面含 `mcp` / `serve`**，不只是 `analyze`：验收表里 1,161 MB 那一行是 `mcp` 冷启动，4a 只在 analyze 生效等于没覆盖它。检查点放在既有 `log_stage_metrics` 的调用节奏上（analyze 各 stage）+ `mcp`/`serve` 加载 store 后的首次探测。
+  - 测试除 `should_terminate_with_advice_on_rss_limit` 外，**必须再加 `should_leave_store_intact_when_rss_limit_terminates`**：越限终止后 `.codeweb/` 里不得留下半成品（`.tmp` 文件、被截断的 store），且下次启动仍能正常加载或明确报版本不符。终止路径不得走 `panic!`/`unwrap`（AGENTS.md：库代码不用 panic 做控制流）——返回 `Err` 并由 CLI 统一 `ExitCode`。
+- **4e** 是验收夹具（16 GB 机器 / ~80k `.sql` / 1.5 GB 源码跑通 init 且可 mcp 查询、进程退出码 0），不含新代码路径。
+
+### 1.4 本文必须守住的硬约束
+
+1. **持久化布局 feature 无关**（项目记忆规则 `codeweb GraphStore 持久化布局 feature 无关不变量`；代码依据 `src/graph/store.rs:41-49` 的 v16 说明 + `src/graph/mod.rs:955` 的守卫测试 + `src/graph/store.rs:2144-2171` 的 `StoreStats` 注释）：任何参与序列化的字段/变体一律不得加 `cfg(feature = ...)`。**新增的 `SidecarRef` 与 `read_tables` 内联字段同样受此约束**，`analyze` / `mcp` / `serve` / `jsp` / `search-sql-v2` 任意组合下布局字节级一致。
+2. **确定性（issue #175）**：sidecar 记录顺序必须是图 slot 顺序的纯函数（`project/mod.rs:228-236` 的确定性注释、NDJSON 导出字节一致）。
+3. **`ensure_consistency` 在健康 store 上必须是 no-op**（Tier 2 P1 修复 `b42b8cb`，`src/graph/store.rs:723-743`）——4d 的惰性索引不得把它变成每次启动都重建。
+4. **STORE_VERSION 阶梯**：本文每处布局变更都 bump（18 → 19 → 20），拒绝旧 store 的路径复用 `CodeWebError::StoreVersionMismatch`（`src/error.rs:73-82`，其建议命令是 `codeweb analyze -p <root>`，不是 `codeweb init`）。
+5. AGENTS.md：TDD Red→Green→Refactor；库代码禁 `anyhow` / `unwrap` / `expect` 控制流 / `panic!`；**新增运行时依赖、`unsafe`、新 feature flag 属 Ask first**——本设计因此刻意不引入 `memmap2`、不使用 `mmap`（见 §3.5、§6.6）。
+
+## 2. 现状量化
+
+### 2.1 度量方法（实测，非估算）
+
+为避免 3 分钟以上的 workspace 编译，我没有跑 `cargo`，而是**按 wire 的精确定义手写了一个 bincode 解码器**（Python `struct`，`python3 -I -` 直读，不落盘任何文件），在真实 store 上逐字段走流，以**全流对齐**（图段结束位置恰好等于后续段起始、最终消费偏移恰好等于文件大小）作为解码正确性证明。
+
+- 样本 **S1**：`fluxgauss-verify16/extracted_dg/.codeweb/store.bincode`，`STORE_VERSION = 16`，project `fluxgauss-verify16-dg`，567 个 `.sql`，988 节点 / 4,826 边 slot，10,671,933 B。
+- 样本 **S2**（评审补充要求 1，本文原来的 `[估算]` 已被它替换）：`/tmp/codeweb-issue202-bench/runs/tier3-tip/.codeweb/store.bincode`，`STORE_VERSION = 17`，**交付语料本体 14,616 个 `.sql`**（只读，未改动交付目录），43,436 节点 / 286,324 边 slot，282,701,810 B。
+- 解码器验证链：① 先用 S1 复现已有的 §2.2–§2.4 全部数字 → **63 checks / 0 mismatches**；② 由 `git show 33e059a^:src/graph/store.rs` 与 HEAD 对比得出 v16→v17 的**唯一 wire 差异是 `GraphStore` 字段表**（7 个派生索引改 `#[serde(skip)]`、`file_edges`/`reverse_deps` 删除），`graph/mod.rs`、`parser/extractor.rs`、`predicates.rs`、`routine.rs`、`fingerprint.rs`、`graph/key.rs` 两个 commit 之间**逐字节相同** ⇒ 同一解码器可直接用于 v17；③ 在 S2 上跑，最终消费偏移 **282,701,810 == 文件大小**、`graph_end` == 首个非图段起点、`node_holes` = 0、`edge_bound` = live slot ⇒ 对齐成立。
+- 独立交叉核对（不依赖解码器自证）：解出的 manifest 段 **4,041,576 B == 磁盘上 `store.bincode.manifest` 的实际大小**；manifest 条目 **14,616 == `.sql` 文件数**；`routine_parameters` 条目 **20,596 == Procedure+Function 节点数**；`sql_fingerprint_index` 条目 **125,373 == body fragment 数**。四项全中。
+- S1 是 view/DDL 密集的小切片，**占比与 S2 差得很远**（见 §2.6 的对照表）；本文凡引 S1 比例处都已补上 S2 实测值。
+- **口径约定**（复现必需，S1/S2 同法）：图段 = 绝对结束偏移（13 B 头 + 49 B meta + 图字节）；节点/边 payload = 变体字段字节之和（`Σ bytes[v] − 4×count`，变体 tag 与 slot 的 9 B 计入 framing）；`body_sql` = `Vec` 载荷（含 8 B 前缀）**加上**无 body 的 routine 节点的空 `Vec` 前缀（S1 为 41 个）；`column_analysis` = 结构体字节 + **全部** `Option` tag（含 `None` 的 1 B）。
+- 格式依据（vendor 源码核对）：bincode 1.3.3 `LegacyEncoding` = LE + `FixintEncoding`（自然宽度，`usize`→`u64` 8 B）+ `U32` variant tag + `Option` 1 B tag + seq/map 长度 8 B + string 8 B len；`bitflags` 2.10 非 human-readable = 原始 bits（`AccessMode: u8` = 1 B）；`petgraph::Graph` 序列化 = `collect_seq_exact`，节点**无 Option tag**、`node_holes` 恒为空、每边 = `u8(1)` tag + `u32 src` + `u32 dst` + `E`（`petgraph-0.7.1/src/graph_impl/serialization.rs`，见 §6.2）。
+- 解码器与产物：`/tmp/codeweb-v17-wire/`（`wire_v17.py`、`validate_s1.py`、`derive.py`、`gen_tables.py`、`s1.json`、`s2.json`、`RESULTS.md`）。
+
+### 2.2 磁盘字节分布（S1，实测）
+
+| 项 | 字节 | 占文件 | 占图段 |
+|---|---:|---:|---:|
+| 文件总计 | 10,671,933 | 100% | — |
+| 图段（graph） | 8,576,417 | 80.4% | 100% |
+| ├ 节点 payload | 2,167,026 | 20.3% | 25.3% |
+| ├ 边 payload | 6,342,611 | 59.4% | 74.0% |
+| └ framing（计数/EdgeProperty/tag） | 66,780 | 0.6% | 0.8% |
+| 非图段（v16 持久化索引 + manifest + side tables） | 2,095,516 | 19.6% | — |
+
+节点变体（988 个，holes = 0）：Procedure 218 / 1,451,227 B、Table 381 / 513,677 B、Function 105 / 96,630 B、View 67 / 63,118 B、BuiltinFunction 88 / 19,333 B、Package 81 / 17,314 B、Sequence 27 / 3,584 B、Unresolved 20 / 1,741 B、MaterializedView 1 / 402 B。
+
+边变体（4,826 slot，全部 live）：**DependsOn 308 / 3,422,004 B（图段 39.9%，均 11,110 B）**、**TableAccess 1,125 / 2,339,958 B（27.3%，均 2,080 B）**、AnchorsOn 1,360 / 277,947、UsesBuiltinFunction 957 / 169,959、DirectCall 740 / 134,539、UsesSequence 61 / 10,676、ContainsRoutine 275 / 1,100（均 4 B）。
+
+### 2.3 评审点名的两块常驻大头（实测）
+
+| payload | S1 字节 | S1 占图段 | S2 字节（v17 交付语料，实测） | S2 占图段 | S2 占文件 | 载体 |
+|---|---:|---:|---:|---:|---:|---|
+| `body_sql` | 1,469,334（Procedure 1,397,612 + Function 71,722） | 17.1% | **86,248,777**（Procedure 84,525,365 + Function 1,699,188） | **35.87%** | **30.51%** | `Node::Procedure/Function`（`src/graph/mod.rs:459-478`，元素类型 `ProcedureBodySql{sql_text,kind,line}` 在 `src/graph/mod.rs:452-457`） |
+| `column_analysis` | 5,504,266 | **64.2%** | **97,736,000**（TableAccess 82,042,861 + DependsOn 15,614,458） | **40.65%** | **34.57%** | `Edge::TableAccess`（`src/graph/mod.rs:806`）**与** `Edge::DependsOn`（`src/graph/mod.rs:811`） |
+
+⇒ **交付语料上两者是 53 : 47，不是 S1 显示的 75 : 25。** 这直接改变了 4b/4c 的优先级判断：4b 一步就搬走文件 **30.5%** 的字节（原按 S1 外推只有 ~14%），而 §9.2 里「常驻 payload 归零」这条的两半收益比初稿预估均衡得多。
+
+`column_analysis` 按字段的字节分布（S1 实测，降序）：`column_mappings` 3,822,669（图段 44.6%）、`column_refs` 894,536、`select_into` 155,576、`hard_filters` 141,336、`join_conditions` 129,778、`insert_columns` 126,466、`alias_map` 100,372、`read_tables` 43,870、`enum_mappings` 41,503、`update_columns` 24,378、`cross_table_equalities` 22,349。
+
+> 原列表末项「结构头 11,416」在复核中**不可复现**：按 §2.1 的口径，S1 的 CA 结构内 framing 是 **1,433 B**；11,416 = 1,427 个 map × 8 B 长度前缀，是 §5.3-7 讨论空容器开销时用的另一个作用域，两处此前混用了标签。S2 上同类数字见 §2.6 的 CA 内部 framing 分解。
+
+**presence（S1 实测）**：TableAccess 1,125/1,125 带 analysis；DependsOn 302/308 带 analysis；`read_tables` 在全部 1,125 条 TableAccess 上均为 `Some`。剥离 analysis 后裸边：TableAccess 211,885 B = **188 B/边**，DependsOn 45,811 B = **149 B/边**。也就是说 **DependsOn 字节的 98.7%、TableAccess 字节的 90.9% 都是 `column_analysis`**——评审点 2 的判断在字节层完全成立。
+
+**presence（S2 实测，同一结论更强）**：TableAccess 75,519 Some / 19 None；DependsOn 3,133 Some / 10 None（合计 78,652 个 analysis）。CA 字节/边 vs 裸边字节/边：TableAccess **1,087.1 vs 127.6（CA 占 89.5%）**，DependsOn **4,969.0 vs 88.0（CA 占 98.3%）**。CA 结构体大小 min 89 / max **157,756** B，>1 kB 21,535 个、>10 kB 1,151 个、>100 kB 6 个；均值 97,736,000 / 78,652 = **1,242 B/条**。⇒ 容器侧无压力（4b-1 的单记录上限是 `u32::MAX`，实测最大值只用到 0.004%），但 **§5.3-1 的 hydrate LRU 必须按字节封顶而不是按条数**：512 条听起来很小，撞上 1,151 条 >10 kB 的分布就可能常驻几十 MB，把 4c 省下的又吃回去。落地为「LRU 总字节 ≤ 8 MB 且 ≤ 512 条」。
+
+v17 已删的 `column_refs`(894,536) + `alias_map`(100,372) = 994,908 B（文件 9.3%）解释了 Tier 2 的 398→261 MB 的一部分；但 `column_mappings` 原样存活（写边 + view `DependsOn`，见 `src/graph/builder.rs:1279-1286`：view 的 `DependsOn` 只保留 `column_mappings`），因此 **`column_analysis` 在 v17 仍是头号持久化项**。
+
+### 2.4 结构密度与内存放大模型
+
+实测元素计数（S1，`column_analysis` 作用域，与 §2.1 口径一致）：`ColumnMapping` 25,931、`ColumnSource` 26,282（1.01 个/映射）、`FilterValue` 4,203、字符串 **168,638** 个（均长 **17.82 B**）、seq **56,310** 个共 **108,042** 项、`Option` tag **135,881** 个；全文件作用域则是字符串 **252,627**、seq **61,894**、`Option` tag **186,651**。
+
+> 复核更正：初稿这里的「字符串 206,482 个均长 27.0 B、seq 58,299 个共 125,598 项、Option 161,744 个」在两个作用域里都对不上（介于 CA 作用域与全文件作用域之间，疑为走流中途的部分计数），字节列可复现、计数列不可。§2.5-② 已改用上面带作用域标签的数字。S2 全文件口径备查：字符串 5,390,301 个 / 203,836,392 B、seq 1,466,495 个 / 2,502,495 项、map 78,657 个 / 118,213 条、`Option` tag 3,060,947 个。
+
+实测出现率（S1，`column_mappings` 内）：`target_table` Some 100.0%、`position` Some 100.0%、`expression` Some 10.5%；`kind` = Direct 89.5% / Derived 10.1% / Aggregated 0.4%；`ColumnSource` = Column 19,810 / Literal 5,238 / Variable 1,234，其中 Column 的 `table` Some 90.4%。
+
+**同一分布的 S2 实测（345,695 个 mapping，替换初稿靠 S1 外推的 ±5pp 置信）**：`target_table` Some **100.0%**、`position` Some **100.0%**、`expression` Some **14.5%**；`kind` = Direct 85.5% / Derived 12.9% / Aggregated 1.6%；`ColumnSource` = Column 57.6% / Literal 16.5% / **Variable 25.9%（S1 只有 4.7%，5.5 倍差）** / Dynamic 0；Column 的 `table` Some 82.3%。每条 mapping 摊到 **127.9 B** CA 字节（S1：147.4 B）；`ColumnSource` 363,510（1.05 个/映射）、`FilterValue` 368,730。
+
+**S2 的 CA 内部 framing 分解（这是 §2.5-②「短字符串/容器内联头是主因」的直接证据）**：字符串载荷 52,231,488 B = **53.48%**（均长 **16.97 B**）、定长整数/枚举 tag/bool 8,663,712 = 8.87%，其余全是"结构开销"——字符串长度前缀 24,619,976 = **25.21%**（3,077,497 个）、容器长度前缀 10,472,328 = **10.72%**（1,230,389 个 seq + 78,652 个 map，其中 **map 条目数 = 0**）、`Option` tag 1,669,815 = 1.71%。⇒ **CA 字节的 35.93% 与真实数据无关，只是 wire 侧的头；同一批头在内存里更贵（8 B → 24 B 头 + 取整堆块）。** 另：`alias_map` 与 `column_refs` 在 S2 的 75,519 条 TableAccess 上**全部为空**（各只占 0.64%，即 8 B 空容器头 × 条数），说明 Tier 2 的裁剪在交付语料上已经彻底清空这两项——4c 若把它们从 `ColumnAnalysis` 里删干净，还能再省 1,258,432 B 的头部（0.45% 文件），且不影响任何现有查询。
+
+⇒ **初稿给的「±5 个百分点外推」不够：真实语料的 `Variable` 来源占比高出一个数量级，`column_mappings` 占 CA 的比例差约 24 个百分点。** 对 4c 的影响是正向的：`Variable` 来源多意味着列级血缘的"可静态解析"比例更低、更多查询根本不需要 hydrate 全量 mapping，inline `mapping_count` + `read_tables` 的设计（§5.2）因此更划算。
+
+单条 `ColumnMapping` 的 wire vs RAM（**wire 实测，RAM 为 `[估算]`**，方法：按 `src/parser/extractor.rs:2165-2181` 字段表逐项算 64-bit 布局，macOS malloc 16 B quantum + 16 B header，`String` 按实测均长 27 B 归入 48 B 档）：
+
+| 项 | wire | RAM |
+|---|---:|---:|
+| 内联 struct（6 字段） | 8+8 计长度前缀 ≈ 40 | 136（`Option<String>`24 + `String`24 + `Option<usize>`8 + `Vec`24 + `MappingKind`32 + `Option<String>`24） |
+| `sources`（1.01 × `ColumnSource` 56 B） | 8 + 56 | 72（vec 分配）+ 80（内嵌字符串） |
+| 短字符串（table/column/expression，按实测出现率） | ≈ 45 | ≈ 101 |
+| 合计 | **147.0（实测均值）** | **≈ 389** |
+
+⇒ **`column_mappings` 的内存放大 ≈ 2.65×（S1 wire 147 B 口径）**；按 S2 实测 **127.9 B/mapping** 重算，同一条 RAM ≈ 389 B 不变（RAM 由字段表决定，与语料无关），放大约 **3.0×** —— 语料越"程序密集"（`Variable` 来源 25.9%、字符串更短），wire 更省而内存不省，**放大税比初稿估计的更重**。`body_sql` 因为是"少量大字符串"，放大仅 ≈ 1.15× `[估算]`（S1 wire 8+867 → RAM 24+880+24+40 = 976 B/fragment；S2 的 `sql_text` 均长 656.5 B，量级同上）。这决定了 **4b 的收益主要来自"搬走"，4c 的收益同时来自"搬走"和"不再放大"**。
+
+### 2.5 启动 RSS ≈ store × 4 的四项假设判定
+
+| 假设贡献者 | 判定 | 依据 |
+|---|---|---|
+| ① bincode `Vec` 倍增预留 | **不成立** | petgraph 用 `collect_seq_exact`，bincode 在 `deserialize_seq` 前给出精确 `size_hint`，`Vec` 一次 `with_capacity` 到位；`load_bincode` 也已是 `BufReader`+`deserialize_from` 流式（`src/graph/store.rs:1530-1617`），**不存在"整文件读进 Vec"** |
+| ② 短字符串/容器的内联头放大 | **主因** | S2 实测更直接：CA 字节的 **35.93% 纯粹是 wire 侧的头**（字符串长度前缀 25.21% + 容器长度前缀 10.72% + Option tag 1.71%），真实载荷只占 62.35%（§2.4 末）。S1 侧同口径：CA 作用域 168,638 个均长 17.82 B 的字符串、56,310 个 seq、135,881 个 Option；wire 上 8 B 长度前缀，内存里 24 B 头 + 取整堆块 |
+| ③ `rebuild_graph_indexes` 的 7 个派生索引 | **次主因** | `src/graph/store.rs:199-272` 单遍分配全部 7 个（`node_key_index`/`node_summaries`/`file_nodes`/`type_tag_index`/`name_index`/`schema_index`/`edge_category_index`），全部 O(节点/边)；`node_key_index` 以 `NodeKey`（含 String/PathBuf）为哈希键 |
+| ④ 枚举宽度税 | **次主因** | `CodeGraph = petgraph::Graph<Node, Edge>`（`src/graph/mod.rs:847`），节点存储是 `Vec<Node<N,u32>>`，**每个 slot 恒为 `size_of::<Node>()`（受最宽变体决定）+ 8 B**（`next: [EdgeIndex;2]`），边 slot 恒为 `size_of::<Edge>() + 16 B`。仓内已有守卫 `node_enum_size_below_200_bytes`（`src/graph/mod.rs:1612-1619`）与打印点 `synthetic_100k_nodes_memory_report`（`src/graph/mod.rs:1622-1701`，`eprintln!("Node size: {} bytes", ...)`）——**4b 落地前先跑这两个测试，把 `[估算]` 换成实测** |
+
+### 2.6 交付语料 v17（S2）实测分布 —— 替换初稿的 `[估算]` 外推
+
+评审补充要求 1：4b-2 之前必须用全量真实语料重跑 wire 解码。已完成，S1 复核 63/63 一致后在 S2 上取到**字节精确**结果（对齐证明见 §2.1）。
+
+| 项 | 字节 | 占文件 | 占图段 |
+|---|---:|---:|---:|
+| 文件总计 | 282,701,810（269.6 MiB） | 100.00% | — |
+| 头 + `GraphStore` meta | 46 | 0.02% | — |
+| **图段** | **240,428,237** | **85.05%** | 100% |
+| ├ 节点 payload | 105,979,323 | 37.49% | 44.08% |
+| ├ 边 payload | 130,552,884 | 46.18% | 54.30% |
+| └ framing（节点 tag 173,744 + 边 tag 1,145,296 + slot 9 B × 286,324 + 图计数 28 + 头 46） | 3,896,030 | 1.38% | 1.62% |
+| **非图段合计** | **42,273,573** | **14.95%** | — |
+| ├ `procedure_predicates` | 16,671,457 | 5.90% | — |
+| ├ `sql_fingerprint_index` | 13,492,342 | 4.77% | — |
+| ├ `routine_parameters` | 8,047,638 | 2.85% | — |
+| ├ manifest 段 | 4,041,576 | 1.43% | — |
+| └ `lock_clause_index` | 20,560 | 0.01% | — |
+
+节点侧：43,436 节点 / holes 0；**Procedure 18,441 个 / 88,109,251 B（图段 36.62%，4,773.9 B/节点）**，其中 **96.02% 是 `body_sql`**（剥掉 body 后 Procedure 只剩 190.3 B/节点）；Table 9,315 / 12,466,713、Index 9,493 / 2,131,230、Function 2,155 / 2,103,715、View 1,190 / 923,544、Package 1,715 / 273,229，其余变体合计 < 0.15%。未出现的变体（0 个）：MappedStatement、JavaSql、JavaMethod、JavaClass、Trigger、Type、Event、Custom、JspPage、JspSql。
+
+边侧（286,324 slot，**dead/None slot = 0**）：TableAccess 75,538 / 92,735,990 B（图段 38.57%）、DependsOn 3,143 / 15,935,126（6.63%，**5,070 B/边**）、AnchorsOn 66,604 / 10,166,161、UsesBuiltinFunction 70,823 / 8,942,631、DirectCall 37,205 / 4,846,521、ContainsRoutine 19,415 / 252,395。
+
+**dead slot = 0 这个事实顺手确认了 §6.4 的 `EDGE_SKELETON` 尺寸**：12 B × 286,324 = **3,435,888 B**，且没有"死槽压缩"可捡——骨架段就是全量。
+
+`body_sql` 的细分（S2 vs S1，全部实测）：
+
+| 量 | S2 | S1 |
+|---|---:|---:|
+| 口径总量 | **86,248,777**（30.51% 文件 / 35.87% 图段） | 1,469,334 |
+| 可搬走的 `Vec` 载荷（含 8 B 前缀） | 86,224,553 | 1,469,006 |
+| 其中 `sql_text` 载荷 | 82,305,113 | 1,415,541 |
+| fragment 数 / 携带者数 | **125,373 / 17,568**（Proc 15,807 of 18,441；Func 1,761 of 2,155） | 1,694 / 282 |
+| fragment/携带者 · `sql_text` B/fragment | 7.14 · **656.5** | 6.01 · 835.6 |
+| `SqlFragment` 定长部分（31 B × frags） | 3,886,563 | 52,514 |
+| 每携带者 min / max / >10 kB | 37 / **1,294,589** / 1,806 | 85 / 244,368 / 25 |
+| `kind` 直方图 | SELECT 72,741 · INSERT 24,878 · UPDATE 10,915 · DELETE 9,540 · SQL 6,956 · MERGE 343 | SELECT 1,071 · UPDATE 247 · INSERT 221 · SQL 89 · DELETE 52 · MERGE 14 |
+
+⇒ 最大单个 body_sql 记录 **1,294,589 B（1.23 MB）**，1,806 个携带者 >10 kB。这再次说明按字节封顶的 hydrate 缓存对 4b 也必要（同 §2.3 末）。
+
+**初稿 `[估算]` 与实测的差（诚实记账）**：
+
+| 量 | 初稿估算 | S2 实测 | 偏差 |
+|---|---:|---:|---|
+| `store.bincode` | 261 MB | 269.6 MiB | +3.3%（口径：MiB） |
+| `body_sql` | ≈ 40 MB | **82.2 MiB** | **+105%** |
+| `column_analysis` | ≈ 123 MB | **93.2 MiB** | **−24%** |
+| CA : body | 75 : 25 | **53 : 47** | 主次反转 |
+| `column_mappings` 占 CA | ≈ 69.5% | **45.29%**（TA 内 35.16% / DO 内 98.54%） | −24 pp |
+
+CA 字段级降序（S2，占 CA）：`column_mappings` 44,230,017 = **45.29%**、`select_into` 15,216,032 = 15.58%、`hard_filters` 11,113,268 = 11.38%、`join_conditions` 8,910,401 = 9.12%、`enum_mappings` 6,176,741 = 6.32%、`insert_columns` 4,352,156 = 4.46%、**`read_tables` 3,843,413 = 3.94%**、`update_columns` 1,282,584 = 1.31%、`cross_table_equalities` 1,274,275 = 1.30%、`alias_map` / `column_refs` 各 629,216 = 0.64%（两者在 S2 **全部为空**）。
+
+⇒ §5.2 的「`read_tables` 内联」在 S2 上的成本是 **3,843,413 B / 75,519 = 50.9 B/边**（S1 估的 39 B/边），仍然远小于整条 CA 的 1,087 B/边，结论不变；但 `column_mappings` 单项只占 CA 的 45%（不是 70%），意味着 **4c 若只裁 `column_mappings` 拿不到预期的一半收益**，必须整条 `ColumnAnalysis` 入 sidecar（本设计的做法）。
+
+### 2.6b 4b+4c 之后的两文件拆分（**推断**：S2 实测字节 × 本文的内联/记录形状，未编译未运行）
+
+| 文件 | 字节 | 说明 |
+|---|---:|---|
+| `store.bincode` | **104,658,023**（99.8 MiB） | 今日文件的 **37.02%**（初稿估 37.5%，聚合巧合接近，内部构成已按实测重写） |
+| `store.bincode.records` | **180,582,707**（172.2 MiB） | 64 B 文件头 + 96,220 × 8 B 记录头；kind1 86,365,097 / kind2 78,806,733 / kind3 15,410,813 |
+| 磁盘合计 | **285,240,730** | **+0.90%**（见 §3.7 的更正） |
+| 记录数 | 96,220（body 17,568 / CA 75,519 / DO-mappings 3,133） | 均值 1,877 B |
+
+推导：body 86,224,553 → 17,568 × 24 B 内联 = 421,632（净减 85,802,921）；CA(TA) 82,118,380 → 75,519 × 21 B = 1,585,899 + `read_tables` 3,840,280 留在内联（净减 76,692,201）；CA(DO) 15,617,591 → 3,133 × 21 B + 3,133（净减 15,548,665）。
+
+> 上式的 24 B / 21 B 是**内联字段宽度合计的占位**（body：`SidecarRef` 12 + `fragment_count` 4 + `total_bytes` 8；CA：`SidecarRef` 12 + `mapping_count` 4 + `edge_kind_tag` 1 + 变体 tag 4），4b-2 / 4c-1 定稿结构体后必须按 `bincode` 实际编码宽度重算一遍；两者对总量的影响 < 0.6 MB，不会推翻 §3.7 的 +0.90% 结论，但 §9 的验收表要用重算值，不要沿用这里。
+>
+> **4b-2 已重算 body 侧（实测，非手算）**：`total_bytes` 定稿为 `u32` 而非占位假设的 `u64`，加 4 B 变体判别码 ⇒ `BodySqlSlot::Stored` 的 bincode 宽度 = **24 B**（判别码 4 + `SidecarRef` 12 + `fragment_count` 4 + `total_bytes` 4），常驻 `size_of::<BodySqlSlot>()` = **32 B**（8 字节对齐后的填充）。对 S2 的 20,596 个 routine：占位口径 24 B（12+4+8）与定稿口径 24 B 相同 ⇒ 上表的 86,224,553 → 421,632 B 换算**不变**，§3.7 的 +0.90% 与 §9 的磁盘验收线原样沿用。宽度由守卫测试 `guard_body_sql_slot_variant_indices`（`src/graph/mod.rs`，`bincode::serialized_size(&Stored) == 24` 且 `size_of::<BodySqlSlot>() <= 32`）钉死，改字段必须显式 bump `STORE_VERSION`。CA 侧待 4c-1 定稿后同法重算。
+
+**4b-2 实测回填本表（推断 → 实测，仅 body 侧）**：同一次 `init` 产出的两个文件为 `store.bincode` **196,911,038 B** + `store.bincode.records` **86,365,161 B**（§9.2b）。对上表的推导逐项校验：
+
+- `store.bincode` 净减 **85,790,772 B**（282,701,810 → 196,911,038）vs 推导 85,802,921 → 差 **12,149 B（0.014%）**。差值来源：推导按 20,596 个 routine 全建 carrier × 24 B 内联，实测只有 **17,568** 个非空 slot 建 carrier（§4.2 空 body 不落记录），其余为空 `Inline`（4 B 长度前缀）。
+- `records` 实测 86,365,161 B vs 推导 kind1 86,365,097 B → 差 **64 B**，即文件头单列与否；区域字节（`records_len` = 86,365,100）与推导一致到 3 B 以内。
+- 剩余待 4c 拿走的份额 = 196,911,038 − 本表终值 104,658,023 = **92,253,015 B**，与 §2.6 的 `column_analysis` 图段占比自洽。
+- 磁盘合计 +0.20% 实测 vs §3.7 修正后的 +0.90% 预算：4b-2 只搬 body，CA 侧的 8 B 记录头与 mapping 拆分尚未发生，因此**此处 +0.20% 不是 §3.7 那行的复核结论**，4c-1 须另测合计是否仍 ≤ +1%。
+
+### 2.6c 仍然只能 `[估算]` 的量
+
+**4b-2 已闭合（实测）**：
+
+```
+$ cargo test --features full -- node_enum_size_below_200_bytes synthetic_100k_nodes_memory_report -- --nocapture
+Node size: 192 bytes
+Edge size: 80 bytes
+```
+
+即 §2.5-④ 的枚举宽度税取真值 `size_of::<Node>()` = **192 B**、`size_of::<Edge>()` = **80 B**（守卫 `node_enum_size_below_200_bytes` 通过，192 < 200）。换算：
+
+- §6.3 的节点槽预算 `448,498 × (size_of::<Node>() + 8)` = 448,498 × **200 B** = **89,699,600 B（85.5 MiB）**，落在原 `≤ 93 MB` 上界内。
+- 边槽 `1,151,993 × (80 + 16)` = **110,591,328 B（105.5 MiB）**（128k 合成语料的 `edge_bound`，见 §2.6 末的规模行）。
+- 4b-2 的 `Vec<ProcedureBodySql>` → `BodySqlSlot` 让 `body_sql` 字段从 24 B 变 32 B，但 routine 变体不是 `Node` 的最宽变体（`Procedure` 其余字段 + 最宽变体决定 192 B），**枚举宽度未变**；该字段的常驻收益因此来自 payload 本体（S2 实测 86,248,777 B）离开 `Node`，而不是槽位变窄。
+
+§2.4 的 RAM 列与 §6.5 的预算分解按上述真值口径记账；`mcp` 冷启动的实测常驻仍以 §9.3 的采样为准。
+
+### 2.7 实测 / 推算 分界声明
+
+- **实测**：§2.1–§2.4 的 S1 全部字节与计数（63/63 复核一致）、**§2.6 的 S2 交付语料 v17 全部字节与计数（字节精确对齐 + 四项独立交叉核对）**、§1.1 的评审指标（来自任务书转述的评审数据）。
+- **推断**：§2.6b 的两文件拆分（实测字节 × 本文形状，未编译）、§2.4 的 RAM 列（布局手算 + malloc 档位假设）、§6.5 的启动预算分解。
+- **~~`[估算]` 未闭合~~**：`size_of::<Node>()` = 192 B / `size_of::<Edge>()` = 80 B 已由 §2.6c 的两个既有测试取到真值（4b-2）。仍为推算的是 §2.4 的 RAM 列与 §6.5 的预算分解（malloc 行为未实测）。
+- ~~**`[估算]`**：§2.6 的语料外推~~ —— **已作废**：评审补充要求 1 完成后，§2.6 改为 S2 实测，初稿的外推表与其 ±5pp 置信声明一并由实测替换（偏差见 §2.6 末的记账表：`body_sql` +105%、`column_analysis` −24%、主次反转）。
+
+## 3. Sidecar 总体布局
+
+### 3.1 文件与命名
+
+沿用仓内既有 sidecar 先例：`manifest_sidecar_path()` 用**完整文件名**（`file_name()`，不是 `file_stem()`）派生 sidecar 名（`src/graph/store.rs:1522-1528`，写读入口 `save_manifest_sidecar`/`load_manifest_sidecar` `src/graph/store.rs:1466-1521`）。4b-1 已按同一口径实现：
+
+```rust
+// src/graph/sidecar.rs（新文件，已实现）
+/// Sidecar path for a given store path, following the `store.bincode.manifest`
+/// precedent: derived from the *full* file name, so two stores in one directory
+/// can never share one sidecar.
+pub fn records_sidecar_path(store_path: &Path) -> PathBuf {
+    let stem = store_path.file_name().map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "store".to_string());
+    store_path.with_file_name(format!("{stem}.records"))
+}
+```
+
+新文件：`.codeweb/store.bincode` + `.codeweb/store.bincode.records`（同目录，随 `.codeweb/` 既有忽略规则覆盖，目录由 `src/project/mod.rs:116-120` 创建）。
+
+> 评审纠正采纳：设计稿初稿写的是 `file_stem()` → `store.records`，与仓内先例不一致（`file_stem()` 把 `store.bincode` 削成 `store`，同目录下不同 store 会撞同一个 sidecar）。实现按先例走 `file_name()`，路径名随之为 `store.bincode.records`。
+
+### 3.2 记录寻址：为什么三把候选 key 都不能用
+
+| 候选 key | 结论 | 依据 |
+|---|---|---|
+| `NodeIndex` / `EdgeIndex` | **不可跨 save 稳定**：`Graph` 无洞（`petgraph/serialization.rs`："node_holes is always empty"），`remove_node` 是 swap-remove，`prepare_incremental_update` 因此必须**降序**删除（`src/graph/store.rs:530-534`）；任何一次删除都会重排高位 slot | 外部索引文件一旦按 index 建表，增量后全部失效 |
+| `NodeKey` | **不唯一**：真实语料 43,438 节点 / 43,390 唯一 key，且 `node_key_index` 因 NodeKey 合法重复被排除出 `needs_index_rebuild`（Tier 2 P1，`b42b8cb`；`src/graph/store.rs:723-728`） | 需要额外 disambiguation，且 24–40 B/条 key 落在 sidecar 索引里反而更贵 |
+| `(src_key, dst_key, tag)` 三元组 | 边侧更糟：`DependsOn`/`TableAccess` 同端点可并行多边（`write_kinds` 不同），三元组不是主键；且三元组 wire 成本 ≥ 记录本身收益 | 见 §5.1 |
+
+**采用方案**：ref **内联在 payload 里**，无独立索引文件——
+
+```rust
+/// 指向 sidecar 中一条记录。12 B，Copy，feature 无关（禁止 cfg）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarRef {
+    pub offset: u64, // 相对 records 区起始
+    pub len: u32,    // 记录总长（含 8 B 记录头）
+}
+```
+
+若未来需要"按 slot 扫描"的旁路索引，用**稠密位置数组** `Vec<(u64 off, u32 len)>`（12 B/slot，448,498 节点 = 5.4 MB）而不是哈希表（≥ 3× 且键膨胀）；本文不建该文件，因为 §6 的骨架加载已经给出 slot 顺序。
+
+### 3.3 append-only vs rewrite-per-save
+
+| 维度 | append-only + freelist | **rewrite-per-save（选定）** |
+|---|---|---|
+| 崩溃一致性 | 需 tombstone + GC；store 与 sidecar 可能引用已回收偏移 | 每次 save 全量重排，两文件同代次发布，无 orphan 记录 |
+| 确定性 #175 | offset 依赖 sidecar 历史状态 → 同一图两次构建得到不同 offset，违反"纯函数"要求 | offset 是 slot 顺序的纯函数，天然确定 |
+| save 写放大 | 只写增量 | **不比今天更贵**：`save_bincode` 本来就整体重序列化图（`src/graph/store.rs:1391-1464`），4b/4c 只是把同样的字节从 `store.bincode` 挪到 `store.bincode.records`，总写字节不变 |
+| 增量编辑后的垃圾 | 长期累积（500 次编辑） | 无 |
+| 实现复杂度 | 高（freelist 持久化 + 压缩 + 校验） | 低 |
+
+### 3.4 崩溃一致性与代次绑定
+
+写入顺序与既有原子写路径（`store.bincode` 用 `.{file_name}.{pid}.{seq}.tmp` + rename，Windows 下 rename 重试，`src/graph/store.rs:1391-1464`）一致：
+
+1. 写 `.store.bincode.records.{pid}.{seq}.tmp` → `flush` → `fsync` → rename 到 `store.bincode.records`（`SidecarWriter::{create, append, finish}`，`src/graph/sidecar.rs`；`Drop` 在未 `finish` 时删临时文件，故中止的 save 不留半成品）；
+2. 再走今天的 `save_bincode`（其中 `META` 段持久化 `sidecar_generation: u64` + `sidecar_digest: [u8; 16]`）。
+
+`generation` 取 store 内单调计数（不用时钟，避免同秒覆盖）。`digest = blake3(&records_region)` 截断 16 B——**blake3 已是非 optional 依赖**（`Cargo.toml`），零新增。
+
+若在 1、2 之间崩溃 → 新 sidecar + 旧 store：旧 store 的 generation 与新 sidecar 头部不匹配，`load_bincode` 报 `CodeWebError::SidecarMismatch`（新增 `thiserror` 变体，放 `src/error.rs`，与 `StoreVersionMismatch` 同风格、同样给出 `codeweb analyze -p <root>` 建议）→ 走 `Project::stale_store_version` 自愈重分析路径（`src/project/mod.rs:758-780`、`src/project/mod.rs:974-980`）。**绝不静默降级为"查不到 payload"**。
+
+**`SidecarReader::open` 只做 O(1) 浅检（4b-1 已实现，与设计稿初稿的措辞有差别，以此为准）**：能否打开 + 头部 magic/version + `generation` 相等 + **头部 `digest` 字段值**等于 store 引用值 + `records_start + records_len ≤ 文件大小`。头部里存的是 digest 的**值**，浅检只比对这个值、不重算 records 区哈希——每次 `mcp` 启动都重算 ~160 MB 会把 Tier 4 省下的时间吃回去。真正的全量重算放在显式 API `SidecarReader::verify_digest()`，给 `doctor` 与测试用。因此"records 区内容被逐字节改写但长度与头部未动"这类损坏在 open 阶段不可见，会在 `read()` 解码该条记录时以 `CodeWebError::CorruptRecord { offset, .. }` 暴露（每条记录自带 `record_len` ⇒ 能定位到具体记录，不会误读邻居）。
+
+### 3.5 读取 API：不用 mmap
+
+```rust
+// src/graph/sidecar.rs（4b-1 已实现；无 unsafe、无新依赖）
+pub enum RecordKind { BodySql = 1, ColumnAnalysis = 2, ColumnMappings = 3 }   // #[repr(u32)]
+pub trait SidecarRecord: Serialize + DeserializeOwned { const KIND: RecordKind; }
+
+pub struct SidecarReader { records_path: PathBuf, file: PositionalFile,
+                           header: SidecarHeader, hydrate_count: AtomicU64 }
+
+impl SidecarReader {
+    pub fn open(store_path: &Path, expected_generation: u64,
+                expected_digest: &[u8; 16]) -> crate::error::Result<Self>;   // §3.4 的浅检
+    pub fn read<T: SidecarRecord>(&self, reference: &SidecarRef) -> crate::error::Result<T>;
+    pub fn has_kind(&self, kind: RecordKind) -> bool;   // 只查头部 kind_bits，O(1)
+    pub fn hydrate_count(&self) -> u64;                 // 验收 4b/4c 的"按需"是否真的按需
+    pub fn verify_digest(&self) -> crate::error::Result<bool>;   // 深检，doctor/测试用
+}
+```
+
+`read` 内部：按 `records_start + offset` 定位读 `8 B 记录头 + payload`，校验 `record_len == reference.len`、`kind == T::KIND`，再 `bincode` 定宽解码；任何不符返回 `CorruptRecord { offset, .. }` 而不是邻居记录的内容。
+
+`PositionalFile` 是 cfg 别名：unix 下就是 `File`（`FileExt::read_at` 是幂等偏移读，`&self` 即可并发）；**`#[cfg(not(unix))]` 下是 `Mutex<File>`**，因为 Windows 只提供 `seek_read`，它会移动共享文件指针，多线程并发读会互相踩。两条路径都不用 `unsafe`、都不加依赖。
+
+`read_at` 是 `&self` + 幂等偏移读，天然线程安全，可放进 `Arc<GraphStore>`；页缓存负责热记录，**不计入进程 RSS**。被否决的替代方案：`memmap2`（新增运行时依赖 → AGENTS.md Ask first）、`libc::mmap`（`unsafe` → Ask first，且带来 §7 的 mmap 生命周期风险：store 替换后旧映射悬垂）。
+
+### 3.6 字节布局草图
+
+```
+store.bincode.records
+┌ offset  size  field ─────────────────────────────────────────────┐
+│ 0       8     magic  b"CWEBRECS"                                  │
+│ 8       4     format version (u32 = 1)                            │
+│ 12      4     header size (u32 = 64)                              │
+│ 16      8     generation (u64)  ── 与 store META 侧一致           │
+│ 24      16    blake3(records)[..16]                               │
+│ 40      4     record_count (u32)                                  │
+│ 44      4     kind_count (u32 = 3)                                │
+│ 48      8     records_start (u64, 8-byte aligned)                 │
+│ 56      8     records_len (u64)                                   │
+│ 64      …     padding to records_start                            │
+├ records 区（每条自描述，便于损坏后逐条跳过）──────────────────────┤
+│ 0       4     record_len (u32) = 8 + payload_len                  │
+│ 4       4     kind   (u32: 1=BodySql 2=ColumnAnalysis 3=ColumnMappings) │
+│ 8       n     payload = bincode(Fixint) of Vec<ProcedureBodySql> / ColumnAnalysis / Vec<ColumnMapping> │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+一条 body_sql 记录（S1 实测均值：1,694 fragment / 282 节点 = 6.0 fragment，867.4 B/fragment）：
+
+```
+00000000  38 21 00 00  01 00 00 00  06 00 00 00 00 00 00 00   !8....1.........
+00000010  a4 03 00 00 00 00 00 00  53 45 4c 45 43 54 20 ...   ........SELECT
+             ^record_len=0x2138   ^kind=1  ^seq len=6   ^str len=0x3a4
+```
+
+（草图为示意：首 8 B 是 `record_len`+`kind`，随后是 bincode 的 `Vec<ProcedureBodySql>` 长度前缀 8 B、每项的 `sql_text` 8 B 长度 + 字节、`kind` 字符串、`Option<usize>` tag+8 B。）
+
+### 3.7 字节预算
+
+| 文件 | 今天（S2 实测） | 4b+4c 后（§2.6b 推断） | 常驻? |
+|---|---:|---:|---|
+| `store.bincode` | 282,701,810 B（269.6 MiB） | **104,658,023 B（99.8 MiB）** = 今天的 37.02% | 是（加载后） |
+| `store.bincode.records` | — | **180,582,707 B（172.2 MiB）** | **否**（按需页缓存） |
+| `store.manifest` | 已有 sidecar（4,041,576 B，实测与图内 manifest 段一致） | 不变 | 部分是 |
+| 磁盘合计 | 282,701,810 B | **285,240,730 B = +0.90%** | — |
+
+> **更正**：初稿写的是"磁盘不变"。按 S2 实测字节 × 内联形状推算，落盘总量实际**多 0.90%**（+2,538,920 B），来源是记录头（96,220 × 8 B = 769,760）+ 文件头 + `read_tables`/`mapping_count`/`edge_kind_tag` 的内联重复（约 1.77 MB）。**这仍在 §9.2「磁盘不显著回退」的容忍内**，但措辞必须从"不变"改成"≤ +1%"，不能让评审按字面"不变"验收。
+>
+> **另一处必须核对的口径**：评审给的交付语料基线是 store **261 MB**，而本轮实测同一个 bench run 目录下的 v17 store 是 **282,701,810 B（269.6 MiB）**。两者差 ~3%，可能是语料快照或统计方式（`ls -l` vs `du -h`）不同。**§9.3 验收时以"同一次 analyze 产出的两个文件的 `stat` 字节数"为分母**，不要混用跨 run 的 261 MB。
+
+### 3.8 STORE_VERSION 与守卫
+
+| PR | 变更 | STORE_VERSION |
+|---|---|---|
+| 4b-2 | `body_sql` → `BodySqlSlot` | 17 → **18** |
+| 4c-1 | `column_analysis` → `ColumnDataSlot`（+ `read_tables` 内联） | 18 → **19** |
+| 4d-1/2 | 分节信封 + 骨架/权重分离 | 19 → **20** |
+
+**阶梯已定（2026-12-26 决定）**：逐步 bump，不把 4b/4c/4d 压成单个版本号——每步只引入一类布局变更，回归可精确定位到 PR。代价是每个 bump 都要重跑一次 `codeweb analyze -p`（交付语料全量 init 27.0 s 实测，可接受），且**已发布版本的布局不得再变**。三处 bump 都复用现有拒绝路径：`peek_version`/`file_is_current`（`src/graph/store.rs:1623-1645`，只读 13 B 头）、`load_bincode` 的 magic+version 预检（`src/graph/store.rs:1558-1575`）、以及 `should_keep_persisted_enum_variants_feature_independent` 守卫（`src/graph/mod.rs:955`、`src/graph/store.rs:7432-7433` 的 `STORE_VERSION == 17` 断言需同步改为 18/19/20）。新增断言：sidecar 相关字段上不得出现任何 `cfg`（用 JSON 导出可见性验证：human-readable serde 下 `"sidecar"` 键在所有 feature 组合都存在）。
+
+## 4. 4b `body_sql` 按需化
+
+### 4.1 数据模型
+
+```rust
+// src/graph/mod.rs（替换 Procedure/Function 的 body_sql: Vec<ProcedureBodySql>；4b-2 已实现）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]   // 无 Copy，见下
+pub enum BodySqlSlot {
+    /// 构建期内联（尚未 flush）：AST 抽取与指纹/锁子句索引共享同一份数据
+    Inline(Vec<ProcedureBodySql>),
+    /// 已落 sidecar：常驻 32 B / 落盘 24 B
+    Stored {
+        sidecar: SidecarRef, // offset u64 + len u32 → 12 B（bincode 自然宽度，无需 serde(with)）
+        fragment_count: u32, // 4 B：search 预筛 / stats 计数 / 上限保护
+        total_bytes: u32,    // 4 B：hydration 前的内存守卫 + 截断展示（§9.1 的 4a 语义）
+    },
+}
+
+#[serde(default, with = "body_sql_slot_serde")] body_sql: BodySqlSlot,   // 两个 routine 变体同此标注
+```
+
+三处与初稿不同，均以实现为准：
+
+1. **不能是 `Copy`**：`Inline` 拥有 `Vec<ProcedureBodySql>`，`Copy` 与 Drop 冲突（初稿把 `#[derive(Copy)]` 写上去是错的，`cargo check` 直接拒绝）。Tier 4 要的是"槽位小、移动便宜"，`Clone` 已足够；槽位本身仍只有 32 B。
+2. **宽度是 24 B 落盘 / 32 B 常驻，不是 20 B**：初稿漏算了 4 B 变体判别码；`total_bytes` 从 `u64` 收成 `u32`（单条 body 记录远小于 4 GiB，超限在 `flush_body_sql` 里报 `ExportError`），所以 `Stored` = 4 + 12 + 4 + 4 = **24 B**，`size_of::<BodySqlSlot>()` 因 8 字节对齐是 **32 B**。两条都由 `guard_body_sql_slot_variant_indices` 用 `bincode::serialized_size` / `size_of` 钉死（§2.6b 的换算因此不变）。
+3. **需要一个 serde 桥**：初稿"无需 `serde(with)`"只对 bincode 成立。`save_json`/导出的 JSON 契约是裸数组 `"body_sql": [...]`，而 derive 会输出 `{"Stored":{...}}`；`body_sql_slot_serde` 按 `is_human_readable()` 分流——JSON 走数组（`Stored` 无法在 JSON 里指向文件，故**报错而非静默发 `[]`**，导出路径先 hydrate），bincode 1.3.3 报 `false` 走 derive。加上 `#[serde(default)]`，v17 及更早的 store 缺字段时读回 `Inline(空)`，语义与"body 已被裁剪"一致。
+
+`Inline`/`Stored` 是枚举变体、参与序列化 ⇒ 受 §1.4-1 约束（无 cfg），且变体 index 变更必须 bump 版本 ⇒ 在守卫测试里钉死：`guard_body_sql_slot_variant_indices`。
+
+**为什么不用评审提的另一方案"持久化 file+offset 指向源文件"**：`ProcedureBodySql.sql_text` 并非总是源码子串——`Execute` 的参数是非字面表达式时走 `format!("{:?}", ...)` 合成分支（`src/parser/extractor.rs:138`，同文件 `:704`、`:4414`、`:4570` 是同类"Debug 合成串"点），指向源文件会丢内容。专用 sidecar 无此风险。（评审纠正：初稿把这一条挂在 `src/graph/builder.rs:3928-3960` 的 `procedure_body_infos_with_fallback` 上，位置错了——合成发生在抽取器，不在图构建器。）
+
+### 4.2 生产者与 flush 点（4b 的关键：**构建期即落盘**，直接压 init 峰值）
+
+`body_sql` 只有三个生产点，全部在 routine 节点定稿处，且**没有任何合并语义**（不像 `ColumnAnalysis` 要 union）：
+
+| 生产点 | 位置 | 动作 |
+|---|---|---|
+| 独立 `CREATE PROCEDURE/FUNCTION` | `src/graph/builder.rs:1040-1100`（slot 写入 `body_sql` 见 :1069、:1098） | 节点 upsert 前 flush |
+| package item 内的 routine | `src/graph/builder.rs:2282-2320`（:2311、:2320） | 同上 |
+| `upsert_routine_node` | `src/graph/builder.rs:2327-2341` | 覆盖写：新记录 append，旧 ref 随 rewrite-per-save 自然作废 |
+
+flush 时机 = 指纹/锁子句索引建完之后（顺序不可颠倒，见 §4.3 第 1、2 行）。写入顺序 = 节点创建顺序 = 确定性成立（§1.4-2）。
+
+**4b-2 实现把 flush 点从"构建期三处"改成了"save 时一处"（`GraphStore::flush_body_sql`，由 `save_bincode` 调用）**，理由三条：
+
+| 初稿方案（builder 三处 flush） | 实际采用的 save 时 flush | 为什么换 |
+|---|---|---|
+| 每个生产点 append 一条记录 | 只在 save 时按存活图整体重排 | `upsert_routine_node` 是**首定义优先**（`src/graph/builder.rs:2327-2341` 只在目标槽为空时写入），构建期 flush 后被丢弃的定义仍会留下记录；同名 routine 在 package/独立 DDL 两处出现时，构建期 append 出的记录直接成为孤儿，只能靠额外的墓碑/GC 收尾——与 §3.3"无 freelist、无 tombstone、无孤儿"的选择冲突 |
+| 生产点写侧要拿到 writer（`builder.rs` 无 store 路径上下文） | builder 只负责把片段放进 `Inline` | 传 `SidecarWriter` 进 `finalize_graph` 调用链需要新增参数与生命周期，改动面远大于收益 |
+| 构建期 flush 才能压 init 峰值 | save 时 flush | init 峰值的真正大头是 `column_analysis`（S2 实测 97,736,000 B / 40.65%，且 `merge_table_access_edges` 要求全量在内存），`body_sql` 侧的峰值收益在 §5.4/4c-2 才兑现；4b-2 兑现的是**磁盘搬家 + 加载后按需**，见 §9.2 实测行 |
+
+eager 索引因此**天然**位于 flush 之前（`from_graph` / `rebuild_graph_indexes` 之后才可能 save），两个索引入口走 `indexable_body_texts`，该函数带 `debug_assert!(!slot.is_stored(), ...)`：一旦有人把顺序改反，debug 构建立刻炸，而不是静默少索引条目。`rebuild_secondary_indexes` 与 `ensure_consistency_with_progress` 是显式重建入口，先 `hydrate_body_sql_for_reindex()` 再索引（§4.3-11）。
+
+### 4.3 消费点逐个处置（`body_sql` 全仓 201 处，真实读取点如下）
+
+| # | 读取点 | 现状 | 处置 | 理由 |
+|---|---|---|---|---|
+| 1 | `src/graph/store.rs:315-327` `index_sql_fingerprint_for_node`（Procedure） | 遍历 `body_sql` 调 `sql_match::sql_fingerprint` | **保持 eager**：在 flush 之前调用，签名不变 | 评审明确要求"必须留在 eager" |
+| 2 | `src/graph/store.rs:328-340` 同上（Function） | 同 | 同 | 同 |
+| 3 | `src/graph/store.rs:383-389` `index_lock_clause_for_node` | `body_sql.iter().map(\|s\| s.sql_text.as_str())` | **保持 eager**（与 1/2 同一 flush 前窗口） | 索引是 AST 派生、必须持久化（`src/graph/store.rs:50-55`） |
+| 4 | `src/graph/store.rs:963` `search_by_sql`（注意：真实函数名是 `search_by_sql`，不是 brief 里的 `search_text`），其 body_sql 全扫在 `:1026-1049` | 逐节点读 `body_sql` | **改为 records 区顺序扫**：`SidecarReader::scan(kind=BodySql)` 按 1 MiB 滑窗顺序解码，边解边匹配，只回传命中节点的 slot；先走 fingerprint/lock 快路径（`src/graph/store.rs:965-990`） | 顺序读 + 页缓存友好，RSS O(window)，不 O(payload)。**4b-2 现状：仍是逐节点扫，但读取改走 `store.body_sql_for_scan(idx)`（内部 `node_body_sql` ⇒ 只为正在测的那个节点 hydrate）**，顺序扫扫描器与 §9.2 的 p95 ≤ 3 s 预算在 4b-3 兑现 |
+| 5 | `src/main.rs:2999-3067` `codeweb search-sql` 打印（过滤匹配 fragment、最多 5 段） | 直接读 `body_sql` | 命中后按 slot 定向 hydrate（几十条） | 有界 |
+| 6 | `src/mcp/tools.rs:640-673` `codeweb_node_detail`；`:772-799` 搜索结果详情 | 输出 `body_sql` 数组 | **lazy hydrate**，并加 `truncated: true` + `total_bytes` 提示（`total_bytes > 64 KiB` 时默认只回片段摘要）。**4b-2 已实现**：`GraphStore::body_sql_preview(idx, full)` 返回 `BodySqlPreview{fragments, total_bytes, truncated}`，`BODY_SQL_PREVIEW_LIMIT = 64 KiB` / `BODY_SQL_PREVIEW_CHARS = 400`；MCP 的 `codeweb_node_detail`/`codeweb_search_by_sql` 与 HTTP 的 `/api/v1/nodes/:id`、`/api/v1/nodes/search-sql` 新增 `body_sql_full` / `?full=` 逃生阀，截断时额外给出 `body_sql_truncated` / `body_sql_total_bytes` / 每片 `sql_bytes`，读不到容器时给出 `body_sql_error`（不再静默返回空数组），JSON 字段名与数组形状不变 | mcp 冷启动是主要受益路径 |
+| 7 | `src/server/handlers.rs:165-193`（`"body_sql"` JSON 字段）、`:372-402`（properties） | 直接读 | 同 6，保持 JSON 字段名与形状不变（前端零改动） | 兼容性 |
+| 8 | `src/mark.rs:185-186`、`all_body_sql` `:295-300`、匹配 `:365-371` | 借用 `&ProcedureBodySql` | **4b-2 已实现**：删除 `all_body_sql(node)`，改为 `caller_body_sql(store, idx) -> Vec<ProcedureBodySql>`（内部 `node_body_sql`，签名从借用变拥有；读不到容器时报 `mark: …` 并跳过该 caller） | `codeweb mark` 是 CLI 批处理，hydrate 成本可接受；顺序扫 §4.3-4 复用同一实现 |
+| 9 | `src/graph/store.rs:868-898` `stats()` | **不读 body_sql**（纠正 brief 的"stats 需要 body_sql"） | 新增 `body_sql_fragments` / `body_sql_bytes` 由 inline 计数直接求和（O(1)/节点，无 hydrate）。**4b-2 已具备数据面**：`body_sql_fragment_count` / `body_sql_total_bytes` 对 `Stored` 也零 hydrate 作答（`should_report_body_sql_totals_without_hydration` 锁定 `sidecar_reads() == 0`），`StoreStats` 加字段本身留给 4b-3 与扫描器同批 | 给评审要的可见性，且内存中性 |
+| 10 | `src/graph/store.rs:930-957` `enrich_fingerprint_index_with_variants` | **完全不碰 Procedure/Function**：只遍历 `variant_map` 的 `mapper:` NodeKey（纠正 brief） | 无需改动；补一条断言测试防止未来误改 | — |
+| 11 | `src/graph/store.rs:1874-1878` `rebuild_secondary_indexes` | 需要全部 body_sql 重建两个持久化索引 | 走 §4.3-4 的扫描器，`eprintln!` 阶段计时（复用 `format_stage_metrics`，`src/project/runtime.rs`）。**4b-2 现状：`hydrate_body_sql_for_reindex()` 先整体水合再重建两个持久化索引**（流式化留到 4b-3）；`load_bincode` 不在这条路上——两个索引是 `#[serde(default)]` 持久化的，健康 store 加载后直接可用，冷启动一条 body 都不读（`should_still_index_fingerprint_and_lock_clause_before_flush` 断言 `sidecar_reads() == 0`） | 已知昂贵路径，显式化 |
+| 12 | `src/export/ndjson.rs:1-160` | **从不导出 body_sql**（节点记录只有 `record/id/type_tag/type/name/schema`；边记录只有 `record/source/target/type`）——纠正 brief 的"ndjson 为兼容保持 inline" | **零改动** | — |
+| 13 | `src/export/json.rs` | 不导出 body_sql（只导出 `column_analysis`，见 :297/:780-823） | 零改动（4c 处理） | |
+| 14 | `GraphStore::save_json` / `load_json`（`src/graph/store.rs:1670-1709`） | serde derive 全量 dump，**隐式包含 body_sql** | 新增 `to_json_document()` 水合式序列化：遍历图 hydrate 后输出，`load_json` 读回时再走 `Inline → flush` 同一路径；否则 `--format json` 的既有消费者会看到 `{"Stored":{...}}` 而破坏 | 这是 4b 最容易被漏掉的破坏点 |
+| 15 | `src/tui/app.rs` | **今天没有 body viewer**（`body_sql` 只出现在 :1226 测试夹具；:1162-1191 展示的是 `MappedStatement`/`JavaSql` 的 `sql`）——纠正 brief | 作为 4b 之后的可选项：详情面板按需 `node_body_sql()`；**不在关键路径** | — |
+| 16 | dot / mermaid 导出 | 不携带 payload | 零改动（对应 brief 的"dot/mermaid skip"，实际为"本来就没有"） | |
+
+### 4.4 与 `prepare_incremental_update` 的交互（评审点名的踩雷区）
+
+必须显式定义的三件事：
+
+1. **脏文件节点被驱逐**（`src/graph/store.rs:530-534` 的降序 `remove_node`、`:536-582` 的孤儿清理环）：其 sidecar 记录**不标记 freed、不就地重写**——因为 §3.3 选定 rewrite-per-save，本轮 save 会以存活图为准整体重排 records，被驱逐节点的记录自然消失。因此 sidecar 无 freelist、无 tombstone、无孤儿。
+2. **边界边 stash**（`src/graph/store.rs:518-523`，`StashedBoundaryEdge { dst_node: self.graph[dst].clone(), edge: graph[edge_idx].clone() }`）：今天这里深克隆 `body_sql`（以及 `column_analysis`，见 §5.3）。4b 后 `Node::Procedure.body_sql` 变成 32 B 的 `Stored`（§4.1 实测口径），**stash 的克隆成本从 KB 级降到 32 B**——这是 719 MB（单文件增量）与 1,523 MB（128k 增量）的免费改善。
+3. **重解析后 re-add**：**append 新记录，不复用旧 offset**。同一例程的 body_sql 内容通常相同，但复用 offset 需要内容哈希比对 + 变长处理，收益只有 save 时的写字节（已被 §3.3 论证不是瓶颈）。
+
+`restore_stashed_boundary_edges` + `from_incremental_graph`（`src/graph/builder.rs:781-851+`、`src/graph/store.rs:601+`、`src/project/mod.rs:610-663`）只用 `NodeKey` 建 `key_to_idx` 映射，不读 payload，因此 4b 对其透明。
+
+### 4.5 测试计划（TDD，先 Red）
+
+| 层 | 测试名 | 断言 |
+|---|---|---|
+| 单元 | `should_keep_body_sql_accessor_equal_to_inline_across_sidecar` | 对同一图，`Inline` 形态与"flush→reload→hydrate"形态的 `Vec<ProcedureBodySql>` 逐字段相等（含 `kind`/`line` 顺序） |
+| 单元 | `guard_body_sql_slot_variant_indices` | `BodySqlSlot::Inline` = 0、`Stored` = 1；扩到 `Node::Procedure` 变体 index 不变 |
+| 集成 | `should_split_body_sql_into_records_sidecar_on_save` | `store.bincode` 体积下降 ≥ body_sql 占比，`store.bincode.records` 出现且 `record_count` = 携带 ≥1 fragment 的 routine 数 |
+| 集成 | `should_still_index_fingerprint_and_lock_clause_before_flush` | 两个持久化索引在 4b 后条目集合与 Tier-3 基线完全一致（这是 eager 守门测试） |
+| 集成 | `should_stream_scan_body_sql_for_search_by_sql` | `search_by_sql` 结果集与内联基线一致，且峰值 RSS < 阈值（用 `current_rss_bytes()`，`src/project/runtime.rs`） |
+| Fuzz/鲁棒 | `should_reject_truncated_record_and_report_sidecar_mismatch` + 随机截断/翻转 records 区字节的 round-trip fuzz | 返回 `SidecarMismatch`/`CorruptRecord`，**不 panic**（AGENTS.md never 清单） |
+| 兼容 | `should_hydrate_body_sql_in_json_document_export` | `save_json`/`load_json` 往返后 payload 等价，且 JSON 中仍是 `"body_sql": [...]` 形状 |
+
+**4b-2 实际落地**（`src/graph/store.rs` 的 `mod tests`，除首条外均为本阶段新增；全部先 Red 后 Green）：
+
+| 测试 | 锁住的行为 |
+|---|---|
+| `should_keep_body_sql_accessor_equal_to_inline_across_sidecar` | 同一图上 `Inline` 形态、flush 之后的 `Stored` 形态、reload 之后的 `Stored` 形态，三者 `node_body_sql` 逐字段相等（Procedure 与 Function 都覆盖）；且形态切换不改 `fragment_count`/`total_bytes` |
+| `guard_body_sql_slot_variant_indices`（`src/graph/mod.rs`） | 判别码 `Inline`=0/`Stored`=1、`Node::Procedure`=0 不变；`Stored` 落盘 24 B、`size_of::<BodySqlSlot>()` ≤ 32 B；JSON 侧仍是裸数组 |
+| `should_split_body_sql_into_records_sidecar_on_save` | `store.bincode` 里搜不到 body 文本字节、`store.bincode.records` 里搜得到；`peek_version` = 18；save 后不留 `.tmp` |
+| `should_still_index_fingerprint_and_lock_clause_before_flush` | eager 索引条目集合跨 save+load **完全相等**，且 `load_bincode` 与 fingerprint/lock 快路径查询全程 `sidecar_reads() == 0` |
+| `should_search_body_sql_after_sidecar_round_trip` | `search_by_sql` 慢路径（逐节点 hydrate）结果集与内联基线一致，两个 body 互不串台，并确实产生了记录读（`sidecar_reads() > 0`） |
+| `should_hydrate_body_sql_in_json_document_export` | 70 KB 的 body 在 JSON 文档里**整段**出现（导出不截断），形状是数组；水合后 store 仍可用，下一次 save 发布 generation 2 |
+| `should_repack_surviving_records_on_the_next_save` | 增量驱逐两个 carrier 后：快照携带 `carried_records`、存活节点在下次 save 前仍可读旧代次；save 后 `generation`+1、`record_count` 从 3 降到 1、被驱逐正文在容器里字节级消失 |
+| `should_merge_stores_without_dangling_body_refs` | `merge` 后不留悬垂 `SidecarRef`（合并 store 无容器、body 回到 `Inline`），再 save 才重新发布 records，往返后两个 body 完整 |
+| `should_refuse_to_hydrate_when_the_records_container_is_missing` | 删掉 `.records` 后 `load_bincode` 返回 `CodeWebError::SidecarMismatch` 并给出 `codeweb analyze` 修复命令，**绝不**退化成"该过程没有 SQL" |
+| `should_report_body_sql_totals_without_hydration` | 图内作答的计数/字节数与内联基线相等，空 body 不发布记录，`search_nodes` 零容器读；单节点 `body_sql_preview` 恰好 1 次记录读 |
+| `should_preview_a_body_over_the_limit_and_keep_the_whole_on_request` | >64 KiB 的 body 默认截到 `BODY_SQL_PREVIEW_CHARS` 且带 `total_bytes`；`full = true` 拿全文；未超限不截 |
+| `should_retire_the_records_container_when_no_body_is_left` | 无 carrier 的保存必须**删掉**容器并清空 `sidecar_meta()`：rewrite-per-save 不留墓碑，也不该在 bodyless store 旁边留一个 86 MB 孤儿文件；reload 后绑定仍为空（§3.3） |
+| `should_error_instead_of_exporting_an_unhydrated_body_pointer` | 容器句柄为 `None` 时三条出口全部报错而非退化：`node_body_sql` → `SidecarMismatch`、`to_json_document()` → 水合失败、直接 `serde_json::to_string(&store)` → 桥接层拒绝（`Stored` 永不以 `[]` 出厂，§4.3-14） |
+
+4b-1 的容器层测试（`src/graph/sidecar.rs`：round-trip、代次错位、截断、越界 ref、确定性字节、12 B ref 宽度）原样保留。**三条容器层测试是本阶段新增**——4b-1 只有 API 没有调用点，接入时才暴露这些缺口：
+
+| 测试 | 锁住的行为 |
+|---|---|
+| `should_copy_records_through_raw_bytes_without_reencoding` | `read_raw` + `append_raw` 的搬运是字节级的：重存后记录 payload 与原容器逐字节相同、kind 一致，且 raw 路径**不**计进水合读次数（否则 §9.2 的"按需"指标被搬运污染） |
+| `should_only_report_sidecar_tmp_files_old_enough_to_be_abandoned` | `stale_tmp_paths` 只报本进程命名形态且 `modified < cutoff` 的 tmp；新鲜的与形状不符的文件不得被 `sweep_stale_tmp_files` 删掉（否则误删并发 analyze 的在写文件） |
+| `should_keep_every_record_kind_within_the_kind_bits_field` | `ALL_RECORD_KINDS` 登记了每一个 `RecordKind` 且各自的 bit 互不相同——头里只有 4 B `kind_bits`，第 33 个 kind 会静默挤掉别人 |
+
+**非永真自检（mutation matrix）**：把每条生产守卫各弄坏一处（每次只改一个 token，跑完整 16 条测试集，跑完立刻还原），14 条变异里 **13 条变红**。矩阵逐条与捕获测试名见 4b-2 PR（#208）描述；mutation harness 是一次性脚本，未入库。唯一 `MISSED` 是 `M13`（删掉 `RecordKind::bit()` 的 `debug_assert!`）：现有 kind 编号都 ≤ 32，断言今天不可能触发，属**前瞻守卫**而非可捕获行为；捕获它需要新增第 33 个 `RecordKind`，不在本阶段范围。`M03`（容器缺失时返回空 body）由 `should_error_instead_of_exporting_an_unhydrated_body_pointer` 捕获，`M01`（carrier 过滤器放宽到空 slot）由 `should_report_body_sql_totals_without_hydration` 捕获——两条都是 sibling 测试抓到而非点名的那条，这正是跑整组而不是跑单条的原因。
+
+## 5. 4c `column_analysis` 按需化
+
+### 5.1 边侧 key space 为何不同，以及为什么仍选内联 ref
+
+`column_analysis` 挂在 **petgraph 边权重**（`src/graph/mod.rs:766-812`：`Edge::TableAccess{ flow_kind, modes, write_kinds, location, column_analysis }` 在 :806、`Edge::DependsOn{ ..., column_analysis }` 在 :811，**两处都有**，`Option<Box<ColumnAnalysis>>`）。候选 key：
+
+- **`EdgeIndex`**：`Graph`（非 `StableGraph`）边存储是稠密 `Vec<Edge<E,u32>>`，无洞；删除节点会连带重排高位边 slot ⇒ 跨 save 不稳定，与 §3.2 同一结论。
+- **`(src_key, dst_key, tag)` 三元组**：`tag`（`Edge` 判别值）不足以定主键——`TableAccess` 允许同端点并行边（`write_kinds`/`flow_kind` 不同），`merge_table_access_edges`（`src/graph/builder.rs:4443+`）之前也可能并存；三元组需要再加 disambiguator，且 `NodeKey` 本身 24–40 B，索引开销反噬收益。
+- **选定**：**内联 `SidecarRef`**（12 B，`Copy`）。slot 顺序即图顺序，`rewrite-per-save` 保证 ref 与 records 同代次。
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColumnDataSlot {
+    Inline(Box<ColumnAnalysis>),                 // 构建期（merge 需要）
+    Stored { sidecar: SidecarRef,               // 12 B
+             mapping_count: u32,                 // 4 B：lineage 诊断用，免 hydrate
+             edge_kind_tag: u8,                  // 1 B：见下
+             read_tables: ReadTablesInline },    // 见 §5.2
+}
+```
+
+两处按评审意见收紧：
+
+- **`read_tables` 用 `ReadTablesInline = Box<[Box<str>]>`（boxed slice，不是 `Vec<String>`）**：`Vec` 是 cap 字段（24 B 头）+ 每元素 24 B 的 `String` 头，内联字段只为承载实测 39 B/边（S1）/ **50.9 B/边（S2）**的内容，用 `Vec<String>` 会把刚省下的放大税在热路径上重新买回来。boxed slice 无 cap、元素头 16 B，且 serde 布局与 `Vec` 完全一致（`u64 len` + 元素序列），不改变 wire 兼容性。
+- **`edge_kind_tag` 必须与 `Edge` 的 serde 判别值同源**：`src/graph/mod.rs:767` 的 `pub enum Edge` 是 plain serde derive，判别值即声明序号（`TableAccess` = 10、`DependsOn` = 11，已按声明顺序点数核实）。因此 tag 不得由手写常量给出，而应由**同一个 match 的分支**（或 `Edge::kind_tag()` 与 serde 共用的枚举序号）产生，并配守卫测试 `should_keep_edge_kind_tag_in_sync_with_serde_discriminants`：对每种 `Edge` 变体断言 `kind_tag() ==` 该变体 bincode 编码的首个 `u32` 变体索引。漏了这条守卫，插入一个变体就会让 4c 之后重建的 store 把 `TableAccess` 的列数据错认成别的边类型，且不会有任何报错。
+
+### 5.2 内联保留哪些字段（实测依据）
+
+`read_tables` 在 S1 只占 43,870 B（**39 B/边**）、S2 实测 3,843,413 B（**50.9 B/边**，126,150 个条目 / 2,151,409 B 字符串，即均 1.67 项/边、17 B/项）且 100% present，而 lineage 的语句级跳数限制**每个 hop 都要读它**（`src/graph/lineage.rs:504-520`，Downstream/Upstream 双向）。内联成本对比整条 CA：S2 上 50.9 B 内联换掉 1,087.1 B hydrate（**省 95.3%**）。`mapping_count` 服务 `edges_without_column_data` 诊断（`src/graph/lineage.rs:429-460` 的 `column_analysis.as_ref().is_none_or(|a| a.column_mappings.is_empty())`）。
+
+⇒ **`read_tables` + `mapping_count` 内联，其余全部入 sidecar**。这样 lineage 遍历的 hop 过滤与"无列数据"统计**不需要任何 hydrate**，只有真正输出列级血缘时才按边 hydrate。`cross_table_equalities`(22 KB)/`enum_mappings`(42 KB)/`select_into`(156 KB) 是纯诊断面，随 `ColumnAnalysis` 整体入 sidecar。
+
+### 5.3 消费点逐个处置
+
+| # | 读取点 | 需求 | 处置 |
+|---|---|---|---|
+| 1 | `src/graph/lineage.rs:300-330`（routine 走 `TableAccess.column_analysis.column_mappings`、view 走 `DependsOn.column_analysis.column_mappings`） | 每条 hop 的列映射 | 按 `EdgeIndex` hydrate（一次查询 ≤ 邻居数，实测每 routine 邻居 O(10)）；`Arc<SidecarReader>` 上挂 hydrate 缓存，**按字节与条数双封顶（≤ 8 MB 且 ≤ 512 条，见 §2.3 末）**，重复遍历不重复读 |
+| 2 | `src/graph/lineage.rs:429-460`（`edges_without_column_data`） | 只要"是否为空" | 用 inline `mapping_count`，**不 hydrate** |
+| 3 | `src/graph/lineage.rs:504-520`（`read_tables` 跳数限制） | 每 hop | inline `read_tables`（§5.2） |
+| 4 | `src/graph/columns.rs:399 column_analysis_of_routine`、`:443 column_analysis_of_package`（调用方：`src/main.rs:2060-2062`、`src/mcp/tools.rs:870-881`、`src/server/handlers.rs:557-568`，即 `codeweb columns` / `codeweb_column_analysis`） | 单个 routine/package 的全部列面 | hydrate 该 routine 邻边集合（有界），聚合逻辑本身不变 |
+| 5 | `src/graph/builder.rs:4443+` `merge_table_access_edges`（`ColumnAnalysisMergeSets` 对每个 Vec 字段做并集） | **必须两个操作数都完整** | 因此 4c-1 的分割点必须在 `finalize_graph` **之后**（`src/graph/builder.rs:764-772` 的 `dedup_table_view_nodes → apply_deferred_column_comments → merge_table_access_edges → resolve_unresolved_nodes → drop_identical_duplicate_edges`，落点在 `src/project/mod.rs:610-663` 的 `finalize_graph → from_incremental_graph → save_store` 之间） |
+| 6 | `src/graph/builder.rs:4005-4044`（Tier 2 的 `column_refs.clear()` / `alias_map.clear()` 裁剪点）与 `:4044-4131` `read_only_template`（只留 `join_conditions`/`hard_filters`/`enum_mappings`/`select_into`/`cross_table_equalities` + `ca.read_tables = Some(read_tables)`） | 生产/裁剪 | 保持；4c-1 只改最终存放位置 |
+| 7 | `src/graph/builder.rs:1279-1286`（view `DependsOn` 只保 `column_mappings`） | 记录类型不同 | 落 sidecar 时用 `kind = ColumnMappings`（记录 3），省掉 `ColumnAnalysis` 的 11 个空字段头（实测 S1 空容器头开销 11,416 B / 1,427 = 8 B/记录，可忽略，但**记录类型区分让 §6 的"选择性重建"能按 kind 跳过**） |
+| 8 | `src/graph/conflict.rs`（`conflicts`） | **零处引用 `column_analysis`**（已核实） | 无需改动——**纠正 brief 把 `conflicts` 列为消费方**。`conflicts` 依赖 `AccessMode`/`write_kinds`/lock-clause 索引，全部仍内联/持久化 |
+| 9 | `src/export/json.rs:297, 780-823` | 唯一把 `column_analysis` 复制进导出文档的导出器 | 走 hydrate；`column_analysis` 输出形状与字段名保持不变 |
+| 10 | `src/embed.rs:795, 803, 849`、`src/graph/traverse.rs`（7 处）、`src/graph/query/{spec,traversal,filter}.rs`（共 7 处）、`src/graph/cluster.rs`、`src/import/parser.rs`、`src/graph/store.rs` 测试 | 全部是 `column_analysis: None` 的**构造点** | 机械改名 `ColumnDataSlot::Empty`（或 `None` 的 slot 形态）。**这 30+ 处是 4c-1 LOC 的主要来源**（全仓 `column_analysis` 出现 157 次） |
+| 11 | `src/export/ndjson.rs` | 不携带 | 零改动 |
+| 12 | `save_json` / `load_json` | 隐式含 `ColumnAnalysis` | 同 §4.3-14 的水合式文档输出 |
+
+### 5.4 4c-1 只降常驻、4c-2 才降峰值（必须让评审知道差别）
+
+- **4c-1（save 时分割）**：影响"加载后常驻"与"增量编辑" ——`mcp` 冷启动 1,161 MB、单文件增量 719 MB、128k 增量 1,523 MB，以及 §4.4-2 的 stash 深克隆。
+- **init 峰值（1,854 / 2,311 / 1,949 MB）基本不动**：因为 `merge_table_access_edges` 要求全量 `ColumnAnalysis` 在内存。若 4c-1 后仍达不到评审目标，再做 **4c-2（构建期 flush + sidecar-backed merge）**：按 `analysis.sql_chunk_size`（`src/project/mod.rs:366` `DEFAULT_SQL_CHUNK_SIZE = 100`）分批，只 hydrate 本批涉及的边。4c-2 风险显著更高（触碰 `builder.rs:4443+` 合并语义与 #175 确定性）。
+
+**4c-2 是"条件阻塞"而非"可选优化"（评审措辞采纳）**：路径 B 的验收里 init 峰值那一行（§9.2）在 4c-2 之前**不会达标**。因此 4c-2 的条件不是"评审想不想要"，而是"§9.2 峰值那一行判不判"。PR-4c-1 的描述必须原样带上这句：
+
+> PR 4c-1 只兑现「加载后常驻」与「增量编辑」两行验收（`mcp` 冷启动 1,161 MB、单文件增量 719 MB、128k 增量 1,523 MB）；**init 峰值 1,854 MB 一步不动**，因为 `merge_table_access_edges` 需要完整 `ColumnAnalysis` 在内存。若按 §9.2 的峰值阈值判本 PR，结果是「未达标」，这是预期而非回归；峰值收益在条件项 4c-2（构建期 flush + sidecar-backed merge）兑现。
+
+### 5.5 迁移与测试
+
+v18/v19 均不做自动迁移（沿用 `StoreVersionMismatch` 语义，`src/error.rs:73-82`）。测试：
+
+| 测试名 | 断言 |
+|---|---|
+| `should_keep_lineage_columns_identical_after_column_analysis_sidecar` | 用现有 lineage/columns 快照测试（`src/graph/columns.rs:983` 一类）逐字节比对 4c 前后输出 |
+| `should_not_hydrate_for_lineage_hop_filter` | 以 `SidecarReader::hydrate_count()` 计数器断言：只要 `read_tables`/`mapping_count` 足够就为 0（防止 inline 字段被悄悄删掉） |
+| `should_split_view_dependency_as_column_mappings_record` | view `DependsOn` 落 `kind=3` 记录，`record_count` 与 302/308 的实测 presence 语义一致 |
+| `should_keep_persisted_enum_variants_feature_independent`（扩展现有守卫） | 新 slot 类型在各 feature 下 index 不变 |
+| `should_produce_identical_records_bytes_for_repeated_builds` | records 区字节一致（比较 records 区，排除 header 的 generation） |
+
+## 6. 4d `load_bincode` 流式化 / 分节加载
+
+### 6.1 前提纠正
+
+`load_bincode` **今天已经是流式**：只读 13 B 头做 magic/version 预检（`src/graph/store.rs:1530-1575`，`BufReader::with_capacity(256 * 1024)` + `with_fixint_encoding().allow_trailing_bytes().with_limit(payload_limit).deserialize_from(&mut reader)`），Tier 1 起就没有"整文件读入 Vec"。因此"改成流式解码"**不是 4d 的内容**；4d 要解决的是**单一不可分割的 bincode 字节流无法跳过/延迟任何部分**。
+
+### 6.2 索引保持的关键事实（4d 全部可行性的基础）
+
+`CodeGraph = petgraph::Graph<Node, Edge>`（`src/graph/mod.rs:847`），其 serde 布局（`petgraph-0.7.1/src/graph_impl/serialization.rs`）：
+
+```
+u64 node_count | node_count × N (无 Option tag)
+u64 0 (node_holes 恒空，deser_graph_node_holes 遇非空直接报错)
+u32 EdgeProperty (Directed = 1)
+u64 edge_bound | bound × [ u8(1) tag, u32 src, u32 dst, E ]
+```
+
+（S1 实测：node_count 988 / holes 0 / edge slots 4,826 / 全 live，与本布局完全吻合。）
+
+`Graph::add_node` 的返回 index = `nodes.len()`（mod.rs:530），`Graph::add_edge` = `edges.len()`（mod.rs:567）且其头插 `next` 链（mod.rs:574-587）与反序列化用的 `link_edges()` 等价。**⇒ 只要按 slot 升序 replay `add_node` / `add_edge`，就能用纯公开 API 重建出 index 与邻接迭代顺序完全相同的图**——这正是把边权重拆成可跳过段的前提，也是 NDJSON 导出（id 来自 index，`src/export/ndjson.rs:1-160`）在 4d 后仍然确定的原因。
+
+### 6.3 分节信封
+
+```
+store.bincode (v20)
+[9] magic "CWEBSTORE" | [4] version = 20 | [4] section_count | [8] flags
+section table: section_count × 32 B { tag: u32, kind: u32, offset: u64, len: u64, crc32: u32, reserved: u32 }
+sections（8-byte 对齐，各自独立可解）:
+  META            → project_name, created_at, updated_at, sidecar_generation, sidecar_digest, STORE_VERSION
+  GRAPH_NODES     → u64 n + n × Node                       （Node 已无 payload，≈ 706 B/节点 实测 S1）
+  EDGE_SKELETON   → u64 m + m × (u32 src, u32 dst, u8 kind_tag)   ← 12 B/边，无权重
+  EDGE_WEIGHTS    → m × [u32 len, bincode(Edge 除 column_analysis)]，slot 升序，可 seek 单条
+  MANIFEST / FINGERPRINTS / LOCK_CLAUSES / PREDICATES / ROUTINE_PARAMS
+```
+
+加载剖面（不引入 feature flag，改为运行时参数 + 默认全量，避开 AGENTS.md 的"新 feature flag = Ask first"）：
+
+```rust
+pub struct LoadProfile { pub sections: SectionSet, pub edge_weights: EdgeWeightsMode }
+impl LoadProfile {
+    pub fn full() -> Self;            // analyze / save 前回读：今天的等价行为
+    pub fn query_serving() -> Self;   // mcp / serve：META+GRAPH_NODES+EDGE_SKELETON(+hot 索引延迟)
+}
+```
+
+### 6.4 每查询惰性边权重解码
+
+`EDGE_WEIGHTS` 段每条自描述长度 ⇒ `EdgeWeightIndex`（稠密 `Vec<(u64,u32)>`，12 B × 1,151,993 = **13.8 MB**，一次性载入并可被 §6.5 预算覆盖）。`EdgeIndex` → `(offset,len)` 直取，`read_at` + 定长 buffer 解码。
+
+查询路径今天普遍 `&g[e]` 取 `&Edge`，无法容忍"可能失败"。折中：`query_serving` 剖面**仍然 eager 解 `EDGE_WEIGHTS`**（它只有 ~190 B/边，S1 实测 TableAccess 裸 188 B / DependsOn 裸 149 B），**真正跳过的是 `column_analysis`（已被 4c 移走）**；`EDGE_WEIGHTS` 的按需解留作 `stats_only` 剖面（serve 的健康检查、`codeweb stats`）。这样既兑现分节信封，又不把 `?` 传播到全部遍历代码（LOC 与风险都可控）。
+
+### 6.5 启动 RSS 预算（合成 128k，store 289 MB；全部 `[估算]`，方法见注）
+
+| 项 | 预算 |
+|---|---:|
+| `Vec<petgraph Node slot>` = 448,498 × (≤`size_of::<Node>()` + 8) ≤ 448,498 × 208 | ≤ 93 MB |
+| `Vec<petgraph Edge slot>` = 1,151,993 × (≤88 + 16) | ≤ 120 MB |
+| `EdgeWeightIndex`（12 B/slot） | 14 MB |
+| hot：`name_index`（`Vec<(String,NodeIndex)>`，`store.rs:199-272` 排序） | ≈ 14 MB |
+| hot：`node_summaries` | ≈ 35 MB |
+| **延迟**：`node_key_index`/`type_tag_index`/`schema_index`/`file_nodes`/`edge_category_index` | 0（首次使用才建，≈ 150–220 MB） |
+| `store.bincode` 的 `EDGE_WEIGHTS` 段 eager 解码 | ≈ 35 MB |
+| BufReader 256 KiB + 解码临时 | < 5 MB |
+| **合计（eager）** | **≈ 310–330 MB** |
+
+`≤ store × 2` 的口径已定（2026-12-26 决定）：**两个分母都写进 §9.3 验收清单**，不做取舍——
+
+- **主口径 = 持久化总足迹（`store.bincode` + `store.bincode.records`）**，因为 sidecar 字节不再常驻。128k：2 × (289 × 1.009) ≈ **583 MB** ⇒ 达标（当前 1,161 MB，需降 ≥50%；按 §6.5 预算 310–330 MB 落在约 −72%）。这是 4d-1/4d-2/4d-3 三步就能兑现的目标。
+- **参考口径 = 仅 `store.bincode`**（字面兑现评审原话）。4b+4c 后 128k store ≈ 107 MB ⇒ 阈值 ≈ 214 MB，比 §6.5 的 310–330 MB 预算更紧，**需追加两项 4d 之外的工**：`node_summaries` 转惰性物化（≈ 35 MB）+ 枚举宽度税（§2.5-④，box 掉 `Node::Table`/`Node::Index` 的宽变体，≈ 40–60 MB `[估算]`）。列为 4d-4；**是否纳入验收推迟到 4d-3 合并后按 §9.3 实测缺口决定**（评审采纳：不在设计期拍板）。
+
+两口径同表报告，避免验收时的分母歧义。
+
+### 6.6 被否决的替代方案
+
+| 方案 | 否决原因 |
+|---|---|
+| 单遍流式（bincode `read` API，无 seekable 布局） | bincode 是**无框位的定位流**，`Deserializer` 只有 `Read`，没有 skip/`seek` 能力（`src/graph/store.rs:1532` 甚至要 `Seek` 只为一处边界处理）：要跳过一段就必须先按顺序解出它的每一个长度前缀，等于把 5.5 MB/64% 的字节全部过一边，**省不了 CPU 也省不了峰值临时对象**。必须有外部分节 ⇒ 即 §6.3 |
+| 按 NodeKind 分节惰性加载（评审提的第二方案） | 4b/4c 之后节点段只剩 ~706 B/节点（S1 实测），按 kind 分段带来的可跳过字节 < 20%，却要求 `Vec<Node>` 变成多段拼接并重构 index；**被 §6.3 的 skeleton/weights 分离吸收**。作为 4d-3 之后的可选项保留 |
+| 把 `GraphStore.graph` 换成 `Graph<NodeSkeleton, EdgeSlotRef>` | 需重写 lineage/query/columns 全部 `&Edge` 读取（数十处），且 §1.4-1 与 #175 风险最大 |
+| `memmap2` / `libc::mmap` | 新增依赖 / `unsafe`，均属 AGENTS.md Ask first；且 store 热替换（issue #171 的 `codeweb_analyze` 热替换路径）会让旧映射悬垂（§7-2）。`read_at` 已足够 |
+| 改用 `StableGraph` 以获得 index 稳定性 | 变体 index、`store.rs:530-534` 降序删除、以及全部 `raw_nodes()`/`raw_edges()` 断言（如 `src/graph/store.rs:2632`）都要重写，收益已被 §3.2 的内联 ref 覆盖 |
+
+### 6.7 `ensure_consistency` 必须保持 no-op（Tier 2 P1 的延续）
+
+风险：`needs_index_rebuild()` 只检查 `node_summaries`/`name_index`/`type_tag_index` 是否与实际图相符（`src/graph/store.rs:723-728`），`ensure_consistency`（`:730-743`）在检测到过期时 `eprintln!("store: stale indexes ... rebuilding...")` 并重建，`ensure_consistency_with_progress`（`:745-850`）同理。**惰性加载会让这三个"未物化"的索引看起来为空 ⇒ 每次 mcp 启动都触发全量重建，直接抵消 4d。**
+
+处置：给 `GraphStore` 增加一个 `#[serde(skip)] materialized: IndexTiers`（位集）；`needs_index_rebuild()` / `ensure_consistency()` 只对**已物化**的 tier 做校验，未物化 tier 由 `require_index(IndexTier)` 在使用点物化。`node_key_index` 维持 Tier 2 P1 的排除规则不变（NodeKey 合法重复）。测试 `should_not_flag_lazy_store_as_needing_index_rebuild` 断言：`query_serving` 剖面加载后 `needs_index_rebuild() == false` 且 `ensure_consistency()` **无任何 stderr 输出**。
+
+### 6.8 v18/v19/v20 迁移故事
+
+- 三处 bump 都只走**拒绝 + 重分析**，不做 in-place 迁移（与 v15→v16、v16→v17 一致，`src/graph/store.rs:41-55`）。
+- `peek_version`/`file_is_current`（`src/graph/store.rs:1623-1645`）**只读 store.bincode 前 13 B**，不依赖 sidecar 存在 ⇒ 只读工具（`codeweb stats`、SpinDuck 的健康探测）在 sidecar 缺失时仍能正确报告版本，随后 `load_bincode` 才给 `SidecarMismatch`。
+- 自愈路径保持可用：`stale_store_version`/`store_is_current`（`src/project/mod.rs:758-780`）+ `Project::analyze` 后的 `load_bincode` 断言（`src/project/mod.rs:974-980`）。
+- 升级即"重跑一次 analyze"：交付语料全量 init 27.0 s（2× 语料实测）可接受，文档在 §9 给出命令。
+
+## 7. 风险与回退
+
+| # | 风险 | 触发场景 | 缓解 | 逃生开关 |
+|---|---|---|---|---|
+| 1 | **sidecar 损坏 / 半写**：store 与 records 代次错位，静默返回错误结果 | 崩溃在两次 rename 之间；磁盘满；误删 `store.bincode.records` | §3.4 的 generation + blake3 digest 双检（open 阶段的浅检，深检走 `verify_digest()`）；`SidecarMismatch` 给出与 `StoreVersionMismatch` 同文案的 `codeweb analyze -p <root>`；每条记录自带 `record_len` ⇒ 截断可定位到具体记录并区分"整体损坏 vs 单条损坏" | 不需要新 feature flag；`CODEWEB_RECORDS_OPTION=off` 类运行开关**不做**（Ask first），回退方式就是 revert 4b-2/4c-1 这两个 commit（布局回到 v17 时旧 store 仍被拒，需重分析——已在 §9 写明） |
+| 2 | **mmap 生命周期**：热替换 store 后旧映射悬垂 | `codeweb_analyze` 热替换（issue #171 引入的行为） | **本设计不使用 mmap**（§6.6）：`SidecarReader` 持 `File`，随 `Arc<GraphStore>` 一起 drop；新 store 打开新 reader，代次校验拦住混用 | n/a |
+| 3 | **`ensure_consistency` 被重新触发**：每次启动全量重建索引，4d 收益归零甚至变负 | 惰性 tier 未物化被误判为空 | §6.7 的 `IndexTiers` 位集 + 三条守门测试（`should_not_flag_lazy_store_as_needing_index_rebuild`、现有的 `duplicate-NodeKey` 一致性测试 `src/graph/store.rs:4825-4831`、`load_bincode` 后 `needs_index_rebuild()==false`） | 若分层过于脆弱：4d-3 单独 revert，保留 4d-1/4d-2 的分节信封（全量 eager 加载），仍拿到 4b/4c 的全部收益 |
+| 4 | 水合把 `&` 借用变所有权，诱发 clone 风暴 | `lineage.rs`/`columns.rs`/`mark.rs` 热路径 | hydrate 返回 `Vec`/`Box`，但只在**输出边界**调用；遍历内部一律用 inline 摘要字段（`mapping_count`/`read_tables`）；LRU 按字节与条数双封顶（§2.3 末）防重复读 | — |
+| 5 | `save_json` 语义漂移伤害 SpinDuck 等外部消费者 | §4.3-14 | 先落 `to_json_document()`（水合）再动 bincode 布局；JSON 字段名与形状列入 §9 的兼容性断言 | — |
+
+## 8. 实施分解与顺序
+
+每个 PR 独立可发布（tree 不断：4b-1 只加模块；4b-2 起每步 bump 版本并同 PR 更新守卫测试）。
+
+| PR | 范围 | TDD Red 测试名 | 约 LOC | 依赖 |
+|---|---|---|---:|---|
+| 4b-1 | `src/graph/sidecar.rs`（`SidecarRef`/`SidecarWriter`/`SidecarReader`/header/generation/blake3）+ `CodeWebError::{SidecarMismatch, CorruptRecord}` + `records_sidecar_path` | `should_round_trip_sidecar_records_by_ref` | 450 | — |
+| 4b-2 | `Node::Procedure/Function.body_sql → BodySqlSlot`；~~builder 三处 flush~~ → **`save_bincode` 里的 `flush_body_sql` 一处**（理由见 §4.2 末）；eager 索引保持 flush 前；accessor；消费点 1–14；`to_json_document()`；**STORE_VERSION 17→18** | `should_keep_body_sql_accessor_equal_to_inline_across_sidecar` | 900 → **实测见 §4.5 末与 PR 描述** | 4b-1 |
+| 4b-3 | `search_by_sql` records 顺序扫 + `stats()` body_sql 计数 + `rebuild_secondary_indexes` 流式化。**含延迟预算（评审采纳）**：128k 语料上 `search_by_sql` 的 p95 ≤ **3 s**（records 顺序扫 ≈183 MB，冷页缓存下按 ~60 MB/s 计 ≈3 s）。测不到就退回"只为 Stored 记录建 fingerprint 摘要索引"，不得靠加内存换回 | `should_stream_scan_body_sql_for_search_by_sql` | 250 | 4b-2 |
+| 4c-1 | `Edge::TableAccess/DependsOn.column_analysis → ColumnDataSlot` + inline `read_tables`/`mapping_count`；**finalize_graph 之后**分割；lineage/columns/json export hydrate；30+ 构造点改名；**18→19** | `should_keep_lineage_columns_identical_after_column_analysis_sidecar` | 1,100 | 4b-1 |
+| 4c-2（条件） | 构建期 flush + sidecar-backed `merge_table_access_edges`（仅当 4c-1 后 init 峰值仍未达标） | `should_keep_merge_results_with_chunked_column_analysis` | 600 | 4c-1 |
+| 4d-1 | 分节信封 + section table + `crc32` + `LoadProfile::full()`（默认行为不变）；`peek_version` 适配；**19→20** | `should_read_v20_section_table_and_skip_unused_sections` | 700 | 4b-2, 4c-1 |
+| 4d-2 | `GRAPH_NODES` / `EDGE_SKELETON` / `EDGE_WEIGHTS` 三分 + 升序 replay 重建 + index 一致性断言 | `should_reconstruct_identical_graph_indices_from_skeleton_and_weights` | 600 | 4d-1 |
+| 4d-3 | `IndexTiers` 分层物化 + `needs_index_rebuild`/`ensure_consistency` tier-aware + `mcp`/`serve` 用 `query_serving()`。**除 §6.7 的三条守门测试外，评审点名再加一条回归**：`should_still_rebuild_indexes_after_inline_write_back` —— `Inline` slot 被写回（编辑/mark 路径）后重新加载，`needs_index_rebuild()` 仍须为 true 且索引真的重建。tier-aware 最容易漏的就是"惰性判定把脏 store 也当成干净"，那会让查询静默用旧索引 | `should_not_flag_lazy_store_as_needing_index_rebuild` | 350 | 4d-2 |
+| 4d-4（条件，**决策推迟**） | 仅当评审按"≤ 2× `store.bincode` 单算"判验收时追加：`node_summaries` 惰性物化 + box 掉 `Node::Table`/`Node::Index` 宽变体（触碰遍历代码，风险最高）。**评审采纳：不在设计期拍板**，改为 4d-3 合并、按 §9.3 参考口径实测出数后，用实测缺口决定做/不做/做到哪一半 | `should_keep_query_results_with_lazy_node_summaries` | 500 | 4d-3 |
+| （边界）4a | `CODEWEB_RSS_LIMIT_MB` 优雅终止（默认物理内存 ~75%，覆盖 analyze + mcp/serve，见 §1.3） | `should_terminate_with_advice_on_rss_limit`、`should_leave_store_intact_when_rss_limit_terminates` | 150 | 可与 4b 并行 |
+| （边界）4e | 80k 文件验收夹具 + `examples/` 或 `tests/` harness | — | 200 | 4b/4c/4d 后 |
+
+**4b-2 交付补充（评审四条非阻塞建议的落点）**：
+
+1. 公开 API 不得悬空 —— 建议要求"接到 `doctor` 的真实调用点上"。落法：`sidecar::stale_tmp_paths()` 由 `save_bincode` 末尾的 `sweep_stale_tmp_files()` 真实调用（每次 save 都清理 >1 h 的陈旧 `.store.bincode*.tmp` / `.store.bincode.records*.tmp`，不 race 并发 analyze）；`SidecarReader::verify_digest()` 属**深检**，挂在 4b-3 的 `stats()`/doctor 汇总里，与 §9.2 的 body_sql 计数同批，避免 4b-2 为凑调用点在每次加载重算 180 MB 哈希。
+2. hydrate 缓存（§5.3-1 的"≤ 8 MB 且 ≤ 512 条"双封顶）**未在 4b-2 建**：4b-2 的读取点全是"单节点一次读"（`node_body_sql`），没有重复遍历同一节点的路径；LRU 挂在 4c-1 的 lineage 按边 hydrate 上才有对象。该行为记在 §4.3 第 4/9/11 行的"现状"里；等 4b-3/4c-1 出现重复读取同一记录的遍历路径时再建封顶缓存。
+3. `#[serde(default)]` + `#[serde(with)]` 的 v17→v18 兼容：v17 store 因 `STORE_VERSION` 守卫直接被拒（§3.8 的"布局回到 v17 时旧 store 仍被拒，需重分析"），`default` 只服务同一 v18 布局内字段缺失（例如手工编辑的 JSON 文档、`load_json` 的旧导出）。
+4. `total_bytes` 用 `u32` 的上限保护：单 routine body > 4 GiB 时 `flush_body_sql` 报 `ExportError` 并指明节点 index，不截断计数。
+
+CI 门（每个 PR）：`cargo fmt --all -- --check`、`cargo clippy --features full -- -D warnings`、`cargo test --features full -- --skip test_path_mapping_applied --skip test_serve_`。**不得新增 `#[allow]` 或关闭 lint**（AGENTS.md Ask first）；不得自行 push/merge。
+
+## 9. 验收清单
+
+四小节标题即评审原文的 Tier 4 硬性验收短语。所有命令假定在 `lib/codeweb/` 下执行，`/path/to/corpus` 为占位（**不得**指向 `AbsoluteDONTUpload*` 或交付语料本体）。`/usr/bin/time -l` 的 `maximum resident set size` 即峰值 RSS（字节）。
+
+### 9.1 硬上限守卫（4a）
+
+```bash
+cargo build --release --features full
+CODEWEB_RSS_LIMIT_MB=6000 /usr/bin/time -l ./target/release/codeweb analyze -p /path/to/corpus; echo "exit=$?"
+ls /path/to/corpus/.codeweb/            # 不得留下 .tmp / 半成品
+```
+期望：越限**非 0 退出并打印可执行建议**（缩小扫描范围 / `analysis.sql_chunk_size` / 分批构建，文案复用 `src/project/runtime.rs` 的 `rss_warning_message`），无"被内核静默杀掉"；且**终止后 `.codeweb/` 仍是上一次完整可用的状态**——不留 `.tmp`、store 不被截断、下次 `codeweb mcp` 能正常加载（由 `should_leave_store_intact_when_rss_limit_terminates` 锁定）。不设 `CODEWEB_RSS_LIMIT_MB` 时默认取物理内存 ~75%，`mcp`/`serve` 冷启动路径同样生效。
+
+### 9.2 常驻大头按需化（4b + 4c）
+
+```bash
+# 1) 基线数字先由既有守卫测试落到实测（替换 §2.5-④ 的 [估算]）
+cargo test --features full node_enum_size_below_200 -- --nocapture
+cargo test --features full synthetic_100k_nodes_memory_report -- --nocapture   # 打印 Node/Edge size
+
+# 2) 全量 init：真实语料
+/usr/bin/time -l ./target/release/codeweb analyze -p /path/to/corpus 2>&1 | tail -3
+du -h /path/to/corpus/.codeweb/store.bincode /path/to/corpus/.codeweb/store.bincode.records
+# 3) 增量（评审已实测的 3.5 s / 719 MB 场景）
+touch /path/to/corpus/<one_file>.sql
+/usr/bin/time -l ./target/release/codeweb analyze -p /path/to/corpus 2>&1 | tail -3
+```
+
+| 指标 | 当前基线 | 验收线 |
+|---|---:|---:|
+| init 峰值 RSS（14,616 文件 / 263 MB 源） | 1,854 MB | ≤ 263×4 = **1,052 MB** |
+| 同上，按千文件 | ≈ **127 MB/千文件**（1,854/14.616） | ≤ **60 MB/千文件**（≈ 877 MB，比 ×4 更严，取更严者） |
+| 单文件增量 analyze | 3.5 s / 719 MB | ≤ 4 s / **≤ 300 MB** |
+| `store.bincode` + `store.bincode.records` | 评审基线 261 MB；本轮 S2 实测同一 run 目录为 282,701,810 B（§3.7 已标出口径差，验收须用同一次 analyze 的 `stat` 值） | 合计 ≤ 今天 × **1.01**（§2.6b 推断为 +0.90%；**磁盘不显著回退**，非"字节不变"） |
+| 常驻 payload 字节 | `column_analysis` 图段 64.2%（S1）/ **40.65%（S2 实测）**，`body_sql` 17.1%（S1）/ **35.87%（S2 实测）** | 加载后图段内两者占比 = **0%**（`store.bincode` 内不再出现这两段） |
+| 语义回归 | — | fingerprint/lock-clause 索引集合、lineage/columns/conflicts/search-sql、NDJSON 导出字节**全部与 Tier 3 基线一致** |
+| `search_by_sql` p95（4b-3 的 records 顺序慢路径） | 内存全扫（无实测基线） | 128k 语料 **≤ 3 s**；超预算走 §8「4b-3」的退路（为 Stored 记录建 fingerprint 摘要索引），不得加回内存常驻 |
+
+注意：init 峰值达标依赖 §5.4 的 4c-2；4c-1 单步只兑现"加载后常驻"与增量两项。**这条判断要在 PR-4c-1 描述里原样带上 §5.4 末尾那段引文，避免评审按 4c-1 判 1,052 MB 失败。**
+
+### 9.2b 4b-2 实测验收（2026-12-26，S2 交付语料副本）
+
+**方法（口径自洽，按下述步骤可复跑）**：两个 `--release --features full` 二进制取自相邻两个提交——v17 = `c182312`（4b-1 头，`body_sql` 仍内联）、v18 = `951641b`。语料为交付目录的只读副本（14,616 个 `.sql` / 269,492 KiB），**每个标签各自 `cp -c -R` 出一份 APFS clone**，避免 v17 的增量步骤污染 v18 看到的语料状态；跑前对每份 clone 执行 `find … -name '*.sql' -exec cat {} +` 预热 page cache——clone 共享数据块，不预热则后跑的一侧白捡缓存。计时用 `/usr/bin/time -l` 的 `maximum resident set size`。本轮 harness（`accept.sh` / `accept-b.sh` / `accept-c.sh` + `logs/`）是一次性验收脚本，留在 `/tmp/codeweb-4b2-accept/`，**未入库**——按上一步骤重跑即可，不必依赖那些文件存在。
+
+| 场景 | v17 | v18 | 差 | 对照 §9.2 / §9.3 验收线 |
+|---|---:|---:|---:|---|
+| 冷 `init`（同一次 run 的 `stat`） | 14.01 s / 1,496 MiB | 13.30 s / 1,205 MiB | **−291 MiB (−19.5%)** | 未达标：≤1,052 MB 与 ≤60 MB/千文件（此处 82.4）依赖 4c-1 让 `column_analysis`（图段 40.65%）也走 sidecar |
+| `store.bincode` | 282,701,810 B | 196,911,038 B | **−85,790,772 B (−30.3%)** | 与 §2.6 实测 `body_sql` 占图段 35.87% 同量级 |
+| `store.bincode.records` | 不存在 | 86,365,161 B | +86,365,161 B | 两文件合计 283,276,199 B = **+0.20%**，在 §3.7 的 ≤+1% 线内 |
+| `mcp` 冷启动 · `codeweb_stats` | 591 MiB | **491 MiB** | −100 MiB (−16.9%) | RSS/(store+records) 2.19× → **1.82×**，§9.3 主口径 ≤2× **已达标** |
+| `mcp` 冷启动 · `search_sql`（preview / `body_sql_full`） | 597 / 598 MiB | 501 / 501 MiB | −96 / −97 MiB | 两种口径 RSS 相同 ⇒ 响应差异只来自片段是否截断，非常驻变化 |
+| 单文件增量 `analyze`（真实 body 文本改动） | 3.24 s / 630 MiB | 3.26 s / 571 MiB | −59 MiB / 时间持平 | ≤300 MB 线仍属 4c-1；4b-2 只兑现 sidecar 那一半 |
+
+**结构等价**（同一处语料改动，两个二进制各跑一遍）：
+
+- 增量摘要逐字相同：`incremental build: 14616 files (14615 unchanged, 1 changed, 0 added, 0 deleted) → 43436 nodes, 286324 edges`；
+- `codeweb stats` 文本 `diff` 为空；`export -f ndjson` 24,758,941 B **md5 一致**（`fc6b2f4c9477695f7c4fa919541b51ac`）；
+- MCP `codeweb_search_sql` 的命中集合、`id`/`score`/度数、以及 `body_sql` 片段文本全部相等（preview 与 `body_sql_full:true` 两种口径下均为 11,934 字符）；v18 另外给出 `body_sql_total_bytes`（5,700 / 6,234），v17 该字段不存在——纯新增字段，不改既有值；
+- 三轮保存后 `.codeweb/` 无 `.tmp` 残留，`mcp` stderr 无 `store: stale indexes`（§6.7 保持成立）。
+
+**字节搬家直证**：把 `1_PROC_DARTS_FULL_SYNC.sql` 里的 `= 'DARTS_CONFIG'` 改成 `= '4B2MARKER9F3C71'` 再增量一次。v17 的 `store.bincode` +3 B 且标记命中 1 处；v18 的 `store.bincode` **字节不变、0 命中**，`store.bincode.records` +3 B / 1 处命中。这是 §9.2「常驻 payload 字节」一行对 `body_sql` 的兑现证据（`column_analysis` 属 4c）。
+
+**records 头实测**（v18，init + 两轮增量之后）：magic `CWEBRECS`、container format v1、header 64 B、generation **3**（= 保存次数，印证 §3.3 rewrite-per-save）、`record_count` **17,568**、`kind_bits` **0x1**（仅 `BodySql` 一种 kind 在用）、`records_start` 64、`records_len` 86,365,100 → 64 + 86,365,100 = 86,365,164 = 文件实际大小。carrier 数 17,568 < 例程节点 20,596（18,441 procedure + 2,155 function），因为空 body 不建 carrier（§4.2）。
+
+**本节不声称完成的部分**：§9.2 的 init 峰值 / 每千文件 / 增量 ≤300 MB 三条线，§9.2「常驻 payload 占比 = 0%」中的 `column_analysis` 半边，以及 §9.2 末行 `search_by_sql` records 顺序扫 p95 ≤3 s——分别属 4c-1、4c、4b-3。
+
+### 9.3 加载路径亚线性（4d）
+
+```bash
+# mcp 冷启动（RSS 采样法，避免管道时序抖动）
+./target/release/codeweb mcp -p /path/to/corpus & pid=$!
+peak=0; while kill -0 $pid 2>/dev/null; do
+  r=$(ps -o rss= -p $pid); peak=$(( r > peak ? r : peak )); sleep 0.05; done
+echo "peak_rss_mb=$(( peak / 1024 ))"
+STORE_KB=$(( $(stat -f%z /path/to/corpus/.codeweb/store.bincode)/1024 ))
+TOTAL_KB=$(( STORE_KB + $(stat -f%z /path/to/corpus/.codeweb/store.bincode.records)/1024 ))
+echo "rss/store=$(( peak * 1024 / STORE_KB ))  rss/(store+records)=$(( peak * 1024 / TOTAL_KB ))"
+```
+再用一条真实查询确认没有隐藏的全量水合：`codeweb mcp -p /path/to/corpus` 上发 `initialize` + `codeweb_lineage`（带列级输出）+ `codeweb_node_detail`（Procedure），观察 stderr **不应出现** `store: stale indexes ... rebuilding...`（§6.7）。
+
+| 指标 | 当前基线（评审实测） | 验收线 |
+|---|---:|---:|
+| `mcp` 冷启动 RSS / **持久化总足迹**（128k：`store.bincode` ≈107 + `store.bincode.records` ≈185 = **292 MB**，含 §3.7 的 +0.90% 净增）— **主口径** | 1,161 / 289 = **4.02×** | **≤ 2×**（≈ 583 MB；§6.5 预算 310–330 MB ⇒ 达标） |
+| `mcp` 冷启动 RSS / **仅 `store.bincode`**（4b+4c 后 ≈106 MB）— **参考口径** | 1,161 / 289 = 4.02× | 目标 ≤ 2× = **≈214 MB**：§6.5 预算下**不达标**。是否追加 **4d-4**（`node_summaries` 惰性化 + box 宽 `Node` 变体，见 §6.5 末）**推迟到 4d-3 合并后按本行实测缺口决定**；4d-1/2/3 完成时此行按"报告值"记录，不判失败 |
+| 冷启动耗时 | 1.09 s | ≤ 1.6 s（分节多一遍 seek，允许 +50%） |
+| 加载后 `needs_index_rebuild()` | false（Tier 2 P1 保证） | **仍为 false**，且 `ensure_consistency()` 无输出 |
+| **Inline 写回后重载** | 全量 eager，无从退化 | `needs_index_rebuild()` = **true** 且索引确实重建（`should_still_rebuild_indexes_after_inline_write_back`，§8「4d-3」） |
+| RSS vs 节点数 | 线性于 payload | 线性项改为 O(nodes + edges)，payload 段为常数 |
+
+### 9.4 大项目验收点（4e）
+
+```bash
+# 16 GB 机器 / ~80k 真实 .sql（约 1.5 GB 源码）
+/usr/bin/time -l ./target/release/codeweb analyze -p /path/to/80k_corpus 2>&1 | tail -3; echo "exit=$?"
+./target/release/codeweb stats -p /path/to/80k_corpus
+./target/release/codeweb mcp -p /path/to/80k_corpus   # 必须能完成一次 codeweb_search_by_sql
+```
+期望：init 与 mcp 查询均成功、**退出码 0**（不是靠 swap 苟活：`vm_stat`/`sysctl vm.swapusage` 前后对比记录在验收日志）。按 §9.2 的 ≤60 MB/千文件换算，80k 文件的预算是 **≈ 4.8 GB**——在 16 GB 机器上可行但依赖 4c-2 兑现峰值收益。
+
+## 10. 附：明确不做的事
+
+1. **不改 `NodeKey` 语义**：`NodeKey` 继续允许合法重复（Tier 2 P1 正是据此把 `node_key_index` 排除出 `needs_index_rebuild`，`src/graph/store.rs:723-728`）；本设计用内联 `SidecarRef` 绕开"给 payload 找 key"，不引入 disambiguator、不改 `NodeKey::from_node`、不动守卫测试里钉死的变体 index（`src/graph/mod.rs:958-1010`）。
+2. **不引入 namespace 层**：不为 sidecar 记录新增命名空间/作用域概念，也不把 `Node::MappedStatement.namespace` 提升为图分区。
+3. **不删 7 个查询热路径派生索引**：`node_key_index`、`node_summaries`、`file_nodes`、`type_tag_index`、`name_index`、`schema_index`、`edge_category_index`（`src/graph/store.rs:199-272` 单遍重建）**只延迟物化**（§6.7 tier），签名、语义、`ensure_consistency` 判定口径都不变。
+4. **库代码不引入 `anyhow`**：新增错误一律 `thiserror` 变体进 `src/error.rs`，与 `StoreVersionMismatch`（`src/error.rs:73-82`）同风格。
+5. **不使用 `unsafe`**：不 mmap、不自建 arena、不 transmute 偏移；`current_rss_bytes()` 现有的安全实现路径（Linux `/proc/self/status`、macOS `ps -o rss=`）保持不变。
+6. **不新增运行时 feature flag**（AGENTS.md Ask first）：加载剖面是运行时 `LoadProfile` 参数，不是 `Cargo.toml` feature；`jsp`/`search-sql-v2`/`analyze` 等现有 feature 集合不变，且 sidecar 相关字段一律无 `cfg`（§1.4-1、§3.8）。
+7. **不做 store 跨版本自动迁移**：v18/v19/v20 一律拒绝旧 store + 提示重跑 `codeweb analyze -p`（沿用 v15→v16、v16→v17 的既定策略）。
+8. **不改导出协议**：NDJSON 记录形状不变（本来就不含这两个 payload）；`export/json.rs` 的 `column_analysis` 字段名与结构不变；serve HTTP 的 `"body_sql"` 字段名不变。
