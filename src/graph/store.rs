@@ -1208,12 +1208,20 @@ impl GraphStore {
             return BodySource::ByNode;
         };
         let carriers = self.stored_carrier_count();
-        if carriers != usize::try_from(reader.record_count()).unwrap_or(usize::MAX) {
+        let records = usize::try_from(reader.record_count()).unwrap_or(usize::MAX);
+        if carriers != records {
+            // Zero Stored carriers means every body already lives inline in the graph, so
+            // there is no live pointer to zip against the region — per-node reads serve them
+            // for free. A long-lived session that fully hydrated (JSON export / merge) lands
+            // here while the records container still holds its original count; that is benign,
+            // not a signal to re-analyze, so stay quiet rather than alarm on every slow search.
+            if carriers == 0 {
+                return BodySource::ByNode;
+            }
             eprintln!(
                 "store: {} body carriers but the records container holds {} records; \
                  run codeweb analyze -p <root> (falling back to per-record reads)",
-                carriers,
-                reader.record_count()
+                carriers, records,
             );
             return BodySource::ByNode;
         }
@@ -9880,6 +9888,77 @@ mod tests {
             "第一个载体仍然命中"
         );
         assert_eq!(loaded.sidecar_reads(), 0, "对齐靠的是跳过，不是回退重读");
+    }
+
+    /// #209 注记 1：census 门（图中 `Stored` 载体数 == 容器 record_count）是唯一授权「节点序
+    /// zip 区序」的守卫。放宽它（复审里的 `census → 恒放行` 变异）会让某个 `Stored` 载体错配到
+    /// 邻居的记录——解码合法、却把别人的 body 当成自己的命中，静默返回错误存过。save→load 后
+    /// 就地把一个 `Stored` 载体改回 `Inline` 制造真实不符，断言搜索落到逐条读（`scans == 0`）
+    /// 且结果集仍等于按 `SidecarRef` 定位读的基准；再把最后一个也改回 `Inline` 覆盖「全内联」
+    /// 的良性态（0 != 2），钉住它同样不开扫描。
+    #[test]
+    fn should_not_take_the_sequential_pass_when_the_census_disagrees() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = mixed_store(
+            "census-desync",
+            &[
+                ("p_a", &["SELECT aa FROM t_a WHERE x = 1"]),
+                ("p_b", &["SELECT bb FROM t_b WHERE x = 1"]),
+            ],
+            &[],
+        );
+        store.save_bincode(&path).unwrap();
+
+        let names = |store: &GraphStore, hits: Vec<(NodeIndex, String, f64)>| -> Vec<String> {
+            let mut out: Vec<String> = hits
+                .iter()
+                .map(|(idx, _, _)| routine_name(store.graph(), *idx).unwrap_or_default())
+                .collect();
+            out.sort();
+            out
+        };
+
+        // 全新载入：载体数与容器记录数相等，才允许整区一趟、且零逐条水合。
+        let mut ok = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(
+            names(&ok, ok.search_by_sql("select bb from t_b")),
+            vec!["p_b".to_string()],
+            "census 相符时基准命中 p_b"
+        );
+        assert_eq!(ok.sidecar_scans(), 1, "census 相符才允许整区扫描");
+        assert_eq!(ok.sidecar_reads(), 0, "扫描不计入水合");
+
+        // 制造真实不符：把 p_a 的槽位从 Stored 改回 Inline（用按 ref 定位读拿到真身）。图中只剩
+        // p_b 一个 Stored 载体，容器却仍有 2 条记录 → census 1 != 2。
+        let mut desync = GraphStore::load_bincode(&path).unwrap();
+        let a = routine_index(&desync, "p_a");
+        let a_body = desync.node_body_sql(a).unwrap();
+        *desync.body_sql_slot_mut(a).expect("p_a has a slot") = BodySqlSlot::Inline(a_body);
+        // p_b 的 body 靠它 slot 里的 SidecarRef 定位读，不受扫描错位影响 → 结果不变；且 census
+        // 不符必须让它落到逐条读：一趟扫描都不许开。
+        assert_eq!(
+            names(&desync, desync.search_by_sql("select bb from t_b")),
+            vec!["p_b".to_string()],
+            "census 不符退到逐条读后结果集不得改变"
+        );
+        assert_eq!(
+            desync.sidecar_scans(),
+            0,
+            "census 不符时绝不 zip 节点序与区序——这正是复审 `恒放行` 变异要杀的"
+        );
+
+        // 良性全内联：把最后一个 Stored 载体也改回 Inline → census 0 != 2，逐条读直接吃图里的
+        // 内联 body，同样不得开扫描（并触发 body_source 的静默降级，不再吓唬用户重跑 analyze）。
+        let b = routine_index(&desync, "p_b");
+        let b_body = desync.node_body_sql(b).unwrap();
+        *desync.body_sql_slot_mut(b).expect("p_b has a slot") = BodySqlSlot::Inline(b_body);
+        assert_eq!(
+            names(&desync, desync.search_by_sql("select aa from t_a")),
+            vec!["p_a".to_string()],
+            "全内联仍须命中内联 body"
+        );
+        assert_eq!(desync.sidecar_scans(), 0, "0 载体时更不该开扫描");
     }
 
     /// `stats()` 汇总 body 的条数 / 片段数 / 字节数，全部从图里的 slot 头得到：一次
