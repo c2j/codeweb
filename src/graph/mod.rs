@@ -563,6 +563,101 @@ mod body_sql_slot_serde {
     }
 }
 
+/// Inline copy of the tables a `TableAccess`/`DependsOn` edge reads, kept beside the
+/// [`ColumnDataSlot`] so the columns/lineage consumers answer "which tables" without
+/// a sidecar hydrate.
+///
+/// A boxed slice, not a `Vec`: `Box<[Box<str>]>` is 16 B resident instead of 24 B and
+/// serializes to the identical sequence on the wire, so it changes neither the bincode
+/// layout nor the JSON shape versus the `Vec<String>` it replaces.
+pub type ReadTablesInline = Box<[Box<str>]>;
+
+/// Where a `TableAccess`/`DependsOn` edge's `column_analysis` payload lives: inline in
+/// the graph during build (edge merging needs it there) or as a pointer into the records
+/// sidecar at rest (issue #202 Tier 4, stage 4c).
+///
+/// `Inline` owns a `Box<ColumnAnalysis>` and `Stored` owns a boxed `read_tables`, so
+/// this type **cannot be `Copy`** — the same `Clone`-only reality as [`BodySqlSlot`],
+/// and the same design-doc §5.1 `Copy` claim that does not survive `Box`.
+///
+/// Serialized inside `Edge`, so the variant order is part of the store layout and must
+/// stay feature-independent; `guard_column_data_slot_variant_indices` pins the bincode
+/// discriminants. The `Empty`/`Inline` split mirrors the field this replaces:
+/// `Empty` == the old `None`, `Inline(ca)` == the old `Some(Box::new(ca))`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum ColumnDataSlot {
+    /// The edge carries no column analysis. Replaces `Option::None`.
+    #[default]
+    Empty,
+    /// The full analysis, resident in the graph. Build/merge-time state; every store
+    /// before 4c wrote the equivalent `Some(..)` here.
+    Inline(Box<ColumnAnalysis>),
+    /// The analysis lives in `.codeweb/store.bincode.records`. `mapping_count` and
+    /// `read_tables` are duplicated inline so the common "how many mappings / which
+    /// tables" consumers answer from the graph alone — no sidecar read (issue #202
+    /// §5.2). `edge_kind_tag` records which `Edge` variant the record decodes back
+    /// into, so the reader reconstructs `TableAccess` vs `DependsOn` correctly.
+    Stored {
+        sidecar: sidecar::SidecarRef,
+        /// `column_mappings.len()`, kept inline for lineage diagnostics
+        /// (`edges_without_column_data`).
+        mapping_count: u32,
+        /// The owning `Edge` variant's declaration index — see [`Edge::kind_tag`].
+        edge_kind_tag: u8,
+        read_tables: ReadTablesInline,
+    },
+}
+
+impl ColumnDataSlot {
+    /// Whether the edge has no column analysis at all (the old `Option::is_none`).
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// `column_mappings.len()` without touching the sidecar. Backs the
+    /// `edges_without_column_data` diagnostic: a `Stored` slot whose record holds an
+    /// empty `column_mappings` still reports `0` here.
+    pub fn mapping_count(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline(analysis) => analysis.column_mappings.len(),
+            Self::Stored { mapping_count, .. } => *mapping_count as usize,
+        }
+    }
+
+    /// Which `Edge` variant a `Stored` record decodes back into; `None` for the
+    /// in-graph forms, which are already the right variant.
+    pub fn edge_kind_tag(&self) -> Option<u8> {
+        match self {
+            Self::Stored { edge_kind_tag, .. } => Some(*edge_kind_tag),
+            _ => None,
+        }
+    }
+
+    /// The inline analysis, or `None` when it is in the sidecar. Callers that get
+    /// `None` must hydrate through the store rather than assume an empty analysis.
+    pub fn as_inline(&self) -> Option<&ColumnAnalysis> {
+        match self {
+            Self::Inline(analysis) => Some(analysis),
+            _ => None,
+        }
+    }
+
+    /// The inline `read_tables` a `Stored` slot carries, or `None`. `Inline` keeps its
+    /// `read_tables` inside the `ColumnAnalysis`, not in this slot.
+    pub fn read_tables_inline(&self) -> Option<&ReadTablesInline> {
+        match self {
+            Self::Stored { read_tables, .. } => Some(read_tables),
+            _ => None,
+        }
+    }
+
+    /// Whether the payload needs a sidecar read.
+    pub fn is_stored(&self) -> bool {
+        matches!(self, Self::Stored { .. })
+    }
+}
+
 /// A node in the call graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Node {
@@ -997,6 +1092,37 @@ impl Edge {
             Edge::CustomEdge { .. } => EdgeCategory::Reference,
         }
     }
+
+    /// The variant's declaration index, which is also its bincode variant discriminant.
+    ///
+    /// `ColumnDataSlot::Stored { edge_kind_tag }` records which variant a sidecar record
+    /// decodes back into; this is the single hand-authored mapping and
+    /// `should_keep_edge_kind_tag_in_sync_with_serde_discriminants` pins it to serde, so
+    /// inserting or reordering a variant cannot silently mis-tag stored records.
+    pub fn kind_tag(&self) -> u8 {
+        match self {
+            Edge::DirectCall { .. } => 0,
+            Edge::DynamicCall { .. } => 1,
+            Edge::CallsProcedure { .. } => 2,
+            Edge::InvokesMapper { .. } => 3,
+            Edge::CallsJava { .. } => 4,
+            Edge::UsesBuiltinFunction { .. } => 5,
+            Edge::ContainsMethod => 6,
+            Edge::ContainsSql => 7,
+            Edge::Extends { .. } => 8,
+            Edge::Implements { .. } => 9,
+            Edge::TableAccess { .. } => 10,
+            Edge::DependsOn { .. } => 11,
+            Edge::ContainsRoutine => 12,
+            Edge::TriggersRoutine { .. } => 13,
+            Edge::ReferencesType { .. } => 14,
+            Edge::UsesSequence { .. } => 15,
+            Edge::IndexesTable { .. } => 16,
+            Edge::AliasesObject { .. } => 17,
+            Edge::CustomEdge { .. } => 18,
+            Edge::AnchorsOn { .. } => 19,
+        }
+    }
 }
 
 pub fn determine_call_scope(caller: &RoutineId, callee: &RoutineId) -> CallScope {
@@ -1183,6 +1309,145 @@ mod tests {
             bincode::serialize(&stored).unwrap(),
             "两种形态必须可区分，否则 v18 的读写会串台"
         );
+    }
+
+    /// 持久化布局守卫（issue #202 Tier 4 4c-1）：`ColumnDataSlot` 会成为 `Edge` 的落盘
+    /// 字段，bincode 用变体索引编码 enum——索引一漂，旧记录就会把 `Empty` 当 `Inline` 读
+    /// （或反之），把某个边界的 column 分析串到别的边上，静默错配而非报错。这里钉死判别码
+    /// 与 `Stored` 的落盘宽度；宽度若变大，多半是 payload（完整 `ColumnAnalysis`）又被塞回
+    /// 了图里，正是要避免的常驻膨胀。
+    #[test]
+    fn guard_column_data_slot_variant_indices() {
+        let idx_of = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let empty = ColumnDataSlot::Empty;
+        let inline = ColumnDataSlot::Inline(Box::<ColumnAnalysis>::default());
+        let stored = ColumnDataSlot::Stored {
+            sidecar: sidecar::SidecarRef { offset: 0, len: 8 },
+            mapping_count: 3,
+            edge_kind_tag: 10,
+            read_tables: Box::new([]),
+        };
+        assert_eq!(
+            idx_of(&bincode::serialize(&empty).unwrap()),
+            0,
+            "ColumnDataSlot::Empty 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        assert_eq!(
+            idx_of(&bincode::serialize(&inline).unwrap()),
+            1,
+            "ColumnDataSlot::Inline 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        assert_eq!(
+            idx_of(&bincode::serialize(&stored).unwrap()),
+            2,
+            "ColumnDataSlot::Stored 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        // Stored 头部宽度：判别码 4 + SidecarRef 12 + mapping_count 4 + edge_kind_tag 1
+        // + 空 read_tables 序列长度前缀 8 = 29（read_tables 元素是变长，不计入固定预算）。
+        assert_eq!(
+            bincode::serialized_size(&stored).unwrap(),
+            29,
+            "ColumnDataSlot::Stored 落盘宽度变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        // 常驻侧必须仍是「小指针槽」——完整 CA 一旦回流内，本断言炸。
+        assert!(
+            std::mem::size_of::<ColumnDataSlot>() <= 64,
+            "ColumnDataSlot 常驻 {} B，过大说明 payload 又装回了图里",
+            std::mem::size_of::<ColumnDataSlot>()
+        );
+        // 三态互异，读写不能串台。
+        assert_ne!(
+            bincode::serialize(&empty).unwrap(),
+            bincode::serialize(&inline).unwrap()
+        );
+        assert_ne!(
+            bincode::serialize(&inline).unwrap(),
+            bincode::serialize(&stored).unwrap()
+        );
+    }
+
+    /// 守卫 `Edge::kind_tag` 手写的变体序号与 serde/bincode 判别码一致。
+    /// `ColumnDataSlot::Stored { edge_kind_tag }` 用它标记记录该还原成哪个边变体；一旦有人
+    /// 在 TableAccess(10)/DependsOn(11) 之前插入或重排变体，手写的 kind_tag 会与真实索引脱钩，
+    /// 落盘记录就被还原成错误的边类型——本测试逐一比对，逼出「改布局必改这里」。
+    #[test]
+    fn should_keep_edge_kind_tag_in_sync_with_serde_discriminants() {
+        let idx_of = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let file = Arc::new(PathBuf::from("t.sql"));
+        let loc = || SourceLocation {
+            file: file.clone(),
+            line: 1,
+        };
+        let samples = vec![
+            Edge::DirectCall {
+                scope: CallScope::External,
+                location: loc(),
+            },
+            Edge::DynamicCall {
+                raw_expr: "x".into(),
+                location: loc(),
+            },
+            Edge::CallsProcedure { location: loc() },
+            Edge::InvokesMapper { location: loc() },
+            Edge::CallsJava { location: loc() },
+            Edge::UsesBuiltinFunction { location: loc() },
+            Edge::ContainsMethod,
+            Edge::ContainsSql,
+            Edge::Extends { location: loc() },
+            Edge::Implements { location: loc() },
+            Edge::TableAccess {
+                flow_kind: DataFlowKind::DmlAccess,
+                modes: AccessMode::Read,
+                write_kinds: HashSet::new(),
+                location: loc(),
+                column_analysis: None,
+            },
+            Edge::DependsOn {
+                location: loc(),
+                column_analysis: None,
+            },
+            Edge::ContainsRoutine,
+            Edge::TriggersRoutine { location: loc() },
+            Edge::ReferencesType { location: loc() },
+            Edge::UsesSequence { location: loc() },
+            Edge::IndexesTable { location: loc() },
+            Edge::AliasesObject { location: loc() },
+            Edge::CustomEdge {
+                type_name: "x".into(),
+                properties: JsonMap::default(),
+                location: None,
+            },
+            Edge::AnchorsOn {
+                kind: AnchorKind::PercentType,
+                column: None,
+                site: AnchorSite::ReturnType,
+                location: loc(),
+            },
+        ];
+        assert_eq!(samples.len(), 20, "Edge 变体数变了，kind_tag 映射需同步");
+        for edge in &samples {
+            let tag = u32::from(edge.kind_tag());
+            let wire = idx_of(&bincode::serialize(edge).unwrap());
+            assert_eq!(
+                tag, wire,
+                "Edge::kind_tag={} 与 bincode 判别码={} 不符：变体被插入/重排，必须 bump STORE_VERSION 并同步 kind_tag",
+                tag, wire
+            );
+        }
+        // 两个携带 column 分析的变体，其序号是 edge_kind_tag 的关键锚点。
+        let table_access = Edge::TableAccess {
+            flow_kind: DataFlowKind::DmlAccess,
+            modes: AccessMode::Read,
+            write_kinds: HashSet::new(),
+            location: loc(),
+            column_analysis: None,
+        };
+        let depends_on = Edge::DependsOn {
+            location: loc(),
+            column_analysis: None,
+        };
+        assert_eq!(table_access.kind_tag(), 10);
+        assert_eq!(depends_on.kind_tag(), 11);
     }
 
     #[test]
