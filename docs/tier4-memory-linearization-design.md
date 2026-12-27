@@ -513,7 +513,7 @@ eager 索引因此**天然**位于 flush 之前（`from_graph` / `rebuild_graph_
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColumnDataSlot {
-    Inline(Box<ColumnAnalysis>),                 // 构建期（merge 需要）
+    Inline(Box<ColumnAnalysis>),                 // 未分批构建/merge 结果/read_tables=None 的边
     Stored { sidecar: SidecarRef,               // 12 B
              mapping_count: u32,                 // 4 B：lineage 诊断用，免 hydrate
              edge_kind_tag: u8,                  // 1 B：见下
@@ -557,6 +557,16 @@ pub enum ColumnDataSlot {
 **4c-2 是"条件阻塞"而非"可选优化"（评审措辞采纳）**：路径 B 的验收里 init 峰值那一行（§9.2）在 4c-2 之前**不会达标**。因此 4c-2 的条件不是"评审想不想要"，而是"§9.2 峰值那一行判不判"。PR-4c-1 的描述必须原样带上这句：
 
 > PR 4c-1 只兑现「加载后常驻」与「增量编辑」两行验收（`mcp` 冷启动 1,161 MB、单文件增量 719 MB、128k 增量 1,523 MB）；**init 峰值 1,854 MB 一步不动**，因为 `merge_table_access_edges` 需要完整 `ColumnAnalysis` 在内存。若按 §9.2 的峰值阈值判本 PR，结果是「未达标」，这是预期而非回归；峰值收益在条件项 4c-2（构建期 flush + sidecar-backed merge）兑现。
+
+#### 4c-2 落地说明（已实现）
+
+构建期 flush 与 sidecar-backed merge 按本节原设想落地，机制如下：
+
+- **`BuildColumnSpill`（`src/graph/sidecar.rs`）**：临时容器，记录 framing 与 canonical 容器逐字节相同（`u32 record_len | u32 kind | payload`，bincode Fixint），无 header/digest——文件只活过一次构建，`Drop` 删除；命名复用 `tmp_path_for`，崩溃残留由既有 stale-tmp 清扫回收。**SPILL_TAG = bit 63**：temp 与 canonical 的 offset 都从 0 起编号，slot 里带 tag 的 ref 即 temp 来源，保存时 `flush_records` 把每个 spill ref 重写为 canonical ref，tag 永不落盘。
+- **`GraphBuilder::enable_build_spill` + `spill_column_analysis`（`src/graph/builder.rs`）**：`Project::analyze` 在每个 chunk 的 build 之后调用，把该批新增的 `Inline` 边搬进 temp 容器并转 `Stored`。可转换谓词与 payload 形状与 `flush_records` 的 Inline 分支完全一致（`TableAccess` 仅 `read_tables.is_some()` 时转换、写入清空 `read_tables` 的完整 `ColumnAnalysis`；`DependsOn` 恒转换、只写 `Vec<ColumnMapping>`），所以同一语料分批与否产出的 records 字节相同。一次性 `build()` 路径不启用，行为不变。
+- **`slot_hydrator`（`finalize_graph`）**：merge 与 `drop_identical_duplicate_edges` 共用一个按 slot 取数的 provider——tagged ref 读仍在追加的 temp 容器，untagged ref 读增量构建携带的 base 容器（`ctx.carried_records`，即 PR #210 note #4 对增量场景的修复）；两者皆缺时退化为 `None` 并 `eprintln` 告警（等价于修复前的无条件跳过）。drop 通道原先对 `Stored` 边序列化成 JSON 失败后按「唯一键」保留，spilled 构建会比全内联构建少删重复边，现在 hydrate 克隆后再比较，两侧决策一致。
+- **`GraphStore::attach_build_spill` + `flush_records` tag 分支**：store 持有 temp 容器的 `Arc`（`#[serde(skip, default)]`，永不序列化），保存时 tagged ref 从 temp 容器读原始记录再 `append_raw` 重排，canonical ref 写回 slot；函数返回时 `Arc` 归零、临时文件即删。
+- **测试**：`should_round_trip_build_spill_records_while_still_appending`（边追加边读取、tag 域、kind 守卫、Drop 清理）；`should_merge_sidecar_backed_stored_operands`（merge 走 slot provider + graft，含 `Some(empty)` 三态不降级）；`should_keep_merge_results_with_chunked_column_analysis`（同一语料分批 spill / 不 spill 双生构建：records 字节相同、跨 chunk 合并组并集相同、`drop_identical` 决策相同）。§9.2c 记录了 init 峰值实测与等价性证据。
 
 ### 5.5 迁移与测试
 
@@ -685,7 +695,7 @@ impl LoadProfile {
 | 4b-2 | `Node::Procedure/Function.body_sql → BodySqlSlot`；~~builder 三处 flush~~ → **`save_bincode` 里的 `flush_body_sql` 一处**（理由见 §4.2 末）；eager 索引保持 flush 前；accessor；消费点 1–14；`to_json_document()`；**STORE_VERSION 17→18** | `should_keep_body_sql_accessor_equal_to_inline_across_sidecar` | 900 → **实测见 §4.5 末与 PR 描述** | 4b-1 |
 | 4b-3 | `search_by_sql` records 顺序扫 + `stats()` body_sql 计数 + `rebuild_secondary_indexes` 流式化。**含延迟预算（评审采纳）**：128k 语料上 `search_by_sql` 的 p95 ≤ **3 s**（records 顺序扫 ≈183 MB，冷页缓存下按 ~60 MB/s 计 ≈3 s）。测不到就退回"只为 Stored 记录建 fingerprint 摘要索引"，不得靠加内存换回 | `should_stream_scan_body_sql_for_search_by_sql` | 250 | 4b-2 |
 | 4c-1 | `Edge::TableAccess/DependsOn.column_analysis → ColumnDataSlot` + inline `read_tables`/`mapping_count`；**finalize_graph 之后**分割；lineage/columns/json export hydrate；30+ 构造点改名；**18→19** | `should_keep_lineage_columns_identical_after_column_analysis_sidecar` | 1,100 | 4b-1 |
-| 4c-2（条件） | 构建期 flush + sidecar-backed `merge_table_access_edges`（仅当 4c-1 后 init 峰值仍未达标） | `should_keep_merge_results_with_chunked_column_analysis` | 600 | 4c-1 |
+| 4c-2（已实现，机制见 §5.4 末） | 构建期 flush + sidecar-backed `merge_table_access_edges`/`drop_identical_duplicate_edges` | `should_keep_merge_results_with_chunked_column_analysis` | 600 | 4c-1 |
 | 4d-1 | 分节信封 + section table + `crc32` + `LoadProfile::full()`（默认行为不变）；`peek_version` 适配；**19→20** | `should_read_v20_section_table_and_skip_unused_sections` | 700 | 4b-2, 4c-1 |
 | 4d-2 | `GRAPH_NODES` / `EDGE_SKELETON` / `EDGE_WEIGHTS` 三分 + 升序 replay 重建 + index 一致性断言 | `should_reconstruct_identical_graph_indices_from_skeleton_and_weights` | 600 | 4d-1 |
 | 4d-3 | `IndexTiers` 分层物化 + `needs_index_rebuild`/`ensure_consistency` tier-aware + `mcp`/`serve` 用 `query_serving()`。**除 §6.7 的三条守门测试外，评审点名再加一条回归**：`should_still_rebuild_indexes_after_inline_write_back` —— `Inline` slot 被写回（编辑/mark 路径）后重新加载，`needs_index_rebuild()` 仍须为 true 且索引真的重建。tier-aware 最容易漏的就是"惰性判定把脏 store 也当成干净"，那会让查询静默用旧索引 | `should_not_flag_lazy_store_as_needing_index_rebuild` | 350 | 4d-2 |
@@ -767,6 +777,25 @@ touch /path/to/corpus/<one_file>.sql
 **records 头实测**（v18，init + 两轮增量之后）：magic `CWEBRECS`、container format v1、header 64 B、generation **3**（= 保存次数，印证 §3.3 rewrite-per-save）、`record_count` **17,568**、`kind_bits` **0x1**（仅 `BodySql` 一种 kind 在用）、`records_start` 64、`records_len` 86,365,100 → 64 + 86,365,100 = 86,365,164 = 文件实际大小。carrier 数 17,568 < 例程节点 20,596（18,441 procedure + 2,155 function），因为空 body 不建 carrier（§4.2）。
 
 **本节不声称完成的部分**：§9.2 的 init 峰值 / 每千文件 / 增量 ≤300 MB 三条线，§9.2「常驻 payload 占比 = 0%」中的 `column_analysis` 半边，以及 §9.2 末行 `search_by_sql` records 顺序扫 p95 ≤3 s——分别属 4c-1、4c、4b-3。
+
+### 9.2c 4c-1/4c-2 实测验收（2026-12-27，S2 交付语料副本）
+
+**口径**：脚本 `/tmp/cw-perf/measure4c1.sh`；语料为 S2 交付目录（≈14,616 文件）经 APFS 克隆（`cp -c -R`）出的**独立副本**，每轮删掉 `.codeweb/` 重新 init，绝不触碰交付目录本体；峰值用 `/usr/bin/time -l` 的 `maximum resident set size`；二进制全部为 `cargo build --release --features full` 产物。三个被测点：v18（`bin-base`，4c 之前）、4c-1（main@d89ec10 + commit 1，即 a87e50f，init 行为与 main 等价）、4c-2（本提交，构建期 temp-spill + 分块 merge）。init 单轮噪声大，另跑 3 次仅 init 的采样给出噪声带。
+
+| 指标（max RSS, MB） | v18 | 4c-1 | 4c-2 |
+|---|---|---|---|
+| init（全流程：init+inc+mcp 串联 harness） | 1,608 | 1,803 | **1,334** |
+| init-only 3 次采样 | — | 1,475 / 1,703 / 1,703 | 1,433 / 1,443 / 1,594 |
+| init-only 中位数 | — | ~1,703 | **~1,440** |
+| mcp 冷启动 | 493 | 265 | 265 |
+| 增量（改 1 文件） | 590 | 368 | 369 |
+| store.bincode (B) | 189,914,935 | 97,384,530 | 97,384,530 |
+| store.bincode.records (B) | 86,365,161 | 180,658,226 | 180,658,226 |
+| `.codeweb/` 磁盘合计 (B) | 276,280,096 | 278,042,756 | 278,042,756 |
+
+**等价性证据（4c-1 vs 4c-2，同语料）**：records 归一化（清零 header 中 pid/seq 字节段）后 sha256 逐字节相同（`4fa9e70b…4359238`）；`codeweb stats` 文本 diff 为空；4c-1 二进制可直接加载 4c-2 产出的 store（STORE_VERSION 仍为 19，交叉加载矩阵已证）；跑完 `.codeweb/` 无 `.tmp` 残留（spill 临时文件由 Drop 与既有 stale-tmp 清扫双重兜底）。集成测试 `should_keep_merge_results_with_chunked_column_analysis` 在合成语料上锁定了同一不变量（分块 spill 的合并结果与非分块内联 twin 逐字节等价），并以「provider 改回 `&|_| None` 即断言失败」验证了测试牙齿。
+
+**结论（诚实口径）**：4c-2 相对 4c-1 把 init 峰值中位数从 ~1,703 MB 压到 ~1,440 MB（−260 MB，−15%；全流程 harness 口径 1,803 → 1,334，−469 MB，−26%），mcp / 增量 / 磁盘占用不变。**§9.2 的 init ≤1,052 MB 一条仍未达标**（差 ~290–390 MB），剩余峰值主要在 AST 批次本身、stash 深拷贝、索引重建与分配器碎片，属后续 4c-3+/4b 范畴——路径 B 不宣布完成，issue #202 保持 OPEN。
 
 ### 9.3 加载路径亚线性（4d）
 

@@ -825,3 +825,185 @@ fn should_produce_identical_records_bytes_for_repeated_builds() {
         "records region (excluding header generation) must be byte-identical across repeated builds"
     );
 }
+
+/// §5.4 (4c-2) — the build-time spill must be a storage change only. The same corpus
+/// chunk-built with and without per-chunk flushing has to merge to the same graph and save
+/// the same records bytes: `merge_table_access_edges` reconstructs its operands from the
+/// still-appending temp container, `drop_identical_duplicate_edges` compares hydrated clones,
+/// and `flush_records` re-packs spill refs into canonical ones. Also locks the #147 tri-state
+/// across the spill: a `read_tables: None` analysis stays inline and must not degrade.
+#[test]
+fn should_keep_merge_results_with_chunked_column_analysis() {
+    use codeweb::graph::builder::{GraphBuildContext, GraphBuilder};
+    use codeweb::graph::sidecar::records_sidecar_path;
+    use codeweb::graph::store::GraphStore;
+    use codeweb::graph::{ColumnDataSlot, Edge, Node};
+    use codeweb::parser;
+    use std::path::{Path, PathBuf};
+
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Chunk 1 defines `p_etl` (write fed by a read — spills) and `p_bare` (write with no
+    // read source — stays inline by the carrier gate). Chunk 2 writes the same
+    // (proc, table, flow_kind) key again, so the final merge straddles the chunk boundary
+    // and, on the spilling twin, reads both operands back from the build spill.
+    let chunks: Vec<Vec<&str>> = vec![
+        vec![
+            r#"
+CREATE TABLE app.src_a (id INT, x TEXT);
+CREATE TABLE app.dst_tbl (c1 TEXT);
+CREATE OR REPLACE PROCEDURE app.p_etl() AS $$
+BEGIN
+    INSERT INTO app.dst_tbl (c1) SELECT a.x FROM app.src_a a WHERE a.id = 1;
+END;
+$$ LANGUAGE plpgsql;
+CREATE OR REPLACE PROCEDURE app.p_bare() AS $$
+BEGIN
+    INSERT INTO app.dst_tbl (c1) VALUES ('k');
+END;
+$$ LANGUAGE plpgsql;
+"#,
+        ],
+        vec![
+            r#"
+CREATE TABLE app.src_b (id INT, y TEXT);
+CREATE OR REPLACE PROCEDURE app.p_etl() AS $$
+BEGIN
+    INSERT INTO app.dst_tbl (c1) SELECT b.y FROM app.src_b b WHERE b.id = 2;
+END;
+$$ LANGUAGE plpgsql;
+"#,
+        ],
+    ];
+
+    fn build(spill: bool, chunks: &[Vec<&str>]) -> (TempDir, PathBuf, usize) {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("sql");
+        fs::create_dir_all(&src).unwrap();
+        let store_path = tmp.path().join("store.bincode");
+        let mut ctx = GraphBuildContext::new();
+        if spill {
+            GraphBuilder::enable_build_spill(&mut ctx, &store_path).unwrap();
+        }
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut paths = Vec::new();
+            for (j, sql) in chunk.iter().enumerate() {
+                let p = src.join(format!("f{i}_{j}.sql"));
+                fs::write(&p, sql).unwrap();
+                paths.push(p);
+            }
+            let parsed = parser::parse_sql_files(&paths);
+            GraphBuilder::build_sql_chunk(&mut ctx, &parsed);
+            GraphBuilder::spill_column_analysis(&mut ctx).unwrap();
+        }
+        GraphBuilder::finalize_graph(&mut ctx);
+        let spill_records = ctx
+            .build_spill
+            .as_ref()
+            .map(|s| s.record_count() as usize)
+            .unwrap_or(0);
+        let mut store = GraphStore::from_graph("chunked", ctx.graph);
+        store.attach_build_spill(ctx.build_spill.take());
+        store.save_bincode(&store_path).unwrap();
+        (tmp, store_path, spill_records)
+    }
+
+    let (_tmp_a, path_a, spill_a) = build(false, &chunks);
+    assert_eq!(
+        spill_a, 0,
+        "the control twin never enables the spill container"
+    );
+    let (_tmp_b, path_b, spill_b) = build(true, &chunks);
+    assert!(
+        spill_b > 0,
+        "the spilling twin must actually have written build records"
+    );
+
+    let records_of = |store_path: &Path| -> Vec<u8> {
+        let mut bytes = fs::read(records_sidecar_path(store_path)).expect("records sidecar");
+        // The only intended variance between two saves is the header generation field.
+        for b in bytes[16..24].iter_mut() {
+            *b = 0;
+        }
+        bytes
+    };
+    assert_eq!(
+        records_of(&path_a),
+        records_of(&path_b),
+        "spilled build must re-pack byte-identical records into the canonical container"
+    );
+
+    fn merged_view(store_path: &Path) -> Vec<(String, String, usize, Option<Vec<String>>, usize)> {
+        let store = GraphStore::load_bincode(store_path).unwrap();
+        let graph = store.exportable_graph().unwrap();
+        let name = |idx: petgraph::graph::NodeIndex| match &graph[idx] {
+            Node::Procedure { id, .. } => format!("proc:{}", id.name),
+            Node::Table { name, .. } => format!("tbl:{name}"),
+            other => format!("other:{:?}", std::mem::discriminant(other)),
+        };
+        let mut out = Vec::new();
+        for e in graph.edge_indices() {
+            if let Edge::TableAccess {
+                column_analysis, ..
+            } = &graph[e]
+            {
+                let (src, dst) = graph.edge_endpoints(e).unwrap();
+                let ColumnDataSlot::Inline(a) = column_analysis else {
+                    panic!("exportable graph must be fully materialised");
+                };
+                out.push((
+                    name(src),
+                    name(dst),
+                    a.hard_filters.len(),
+                    a.read_tables.clone(),
+                    a.column_mappings.len(),
+                ));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    let view_a = merged_view(&path_a);
+    let view_b = merged_view(&path_b);
+    assert_eq!(
+        view_a, view_b,
+        "merge/dedup results must not depend on when the analyses were spilled"
+    );
+
+    let etl: Vec<_> = view_a
+        .iter()
+        .filter(|(s, d, ..)| s == "proc:p_etl" && d == "tbl:dst_tbl")
+        .collect();
+    assert_eq!(
+        etl.len(),
+        1,
+        "the two chunks' writes to the same key must collapse into one edge, got {etl:?}"
+    );
+    let (_, _, filters, read_tables, _) = &etl[0];
+    assert_eq!(
+        *filters, 2,
+        "hard filters from both chunks must survive the union"
+    );
+    let mut tables = read_tables
+        .as_ref()
+        .expect("hydrated union keeps read_tables Some")
+        .clone();
+    tables.sort();
+    assert!(
+        tables.iter().any(|t| t.ends_with("src_a")) && tables.iter().any(|t| t.ends_with("src_b")),
+        "read_tables union must carry both chunks' sources, got {tables:?}"
+    );
+
+    let bare = view_a
+        .iter()
+        .find(|(s, d, ..)| s == "proc:p_bare" && d == "tbl:dst_tbl")
+        .expect("p_bare write edge");
+    assert_eq!(
+        bare.3,
+        Some(vec![]),
+        "a VALUES-only write computes an empty read set; that `Some(empty)` shape — the \
+         pre-#147-None sentinel it must never collapse into — must survive the spill round-trip \
+         identically on both twins (the twin equality above already pins view_a == view_b)"
+    );
+}

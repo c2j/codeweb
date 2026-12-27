@@ -192,6 +192,13 @@ pub struct GraphStore {
     /// and never serialized; shared with `Clone` so a store copy keeps hydrating.
     #[serde(skip)]
     records: Option<std::sync::Arc<SidecarReader>>,
+    /// Transient build-time container (issue #202 Tier 4 §5.4, 4c-2), attached by
+    /// `Project::analyze` right after the graph is built. Never serialized: `flush_records`
+    /// rewrites every spill-referencing slot to canonical offsets during the save, and
+    /// dropping the last handle deletes the temp file — a spill can therefore never be
+    /// reachable from a loaded store.
+    #[serde(skip, default)]
+    build_spill: Option<std::sync::Arc<sidecar::BuildColumnSpill>>,
     /// Bounded (byte- and entry-capped, §5.3) cache of hydrated column analyses, keyed
     /// by `(generation, offset)` so two stores sharing this `Arc` can never cross containers.
     /// Never serialized; a re-flush or reopen clears it with the reader it belongs to.
@@ -325,6 +332,7 @@ impl GraphStore {
             records: None,
             records_path: None,
             ca_cache: Default::default(),
+            build_spill: None,
         }
     }
 
@@ -356,6 +364,7 @@ impl GraphStore {
             records: None,
             records_path: None,
             ca_cache: Default::default(),
+            build_spill: None,
         };
         store.rebuild_graph_indexes();
         store
@@ -854,6 +863,7 @@ impl GraphStore {
             records,
             records_path,
             ca_cache: Default::default(),
+            build_spill: None,
         };
         store.rebuild_graph_indexes();
 
@@ -2230,6 +2240,9 @@ impl GraphStore {
         // Taken out of `self` so the graph can be mutated below, and dropped before
         // `finish()` renames over the file (Windows refuses to rename a live handle).
         let previous = self.records.take();
+        // Same dance for the build-time spill (4c-2): its slots are rewritten to canonical
+        // refs below, and the temp file must die with the save.
+        let build_spill = self.build_spill.take();
         let mut writer = SidecarWriter::create(store_path, generation)?;
         let mut rewrites: Vec<(NodeIndex, sidecar::SidecarRef, u32, u32)> =
             Vec::with_capacity(carriers.len());
@@ -2295,10 +2308,20 @@ impl GraphStore {
                     edge_kind_tag,
                     read_tables,
                 } => {
-                    let reader = previous
-                        .as_deref()
-                        .ok_or_else(|| self.column_records_missing_error(idx))?;
-                    let (kind, payload) = reader.read_raw(sidecar)?;
+                    // A tagged ref points into the still-open build spill; an untagged one
+                    // into the previous canonical container. Both hold the identical record
+                    // framing, so the re-pack below is the same call either way.
+                    let (kind, payload) = if sidecar::BuildColumnSpill::owns(sidecar) {
+                        let spill = build_spill
+                            .as_deref()
+                            .ok_or_else(|| self.column_records_missing_error(idx))?;
+                        spill.read_raw(sidecar)?
+                    } else {
+                        let reader = previous
+                            .as_deref()
+                            .ok_or_else(|| self.column_records_missing_error(idx))?;
+                        reader.read_raw(sidecar)?
+                    };
                     let expected = Self::record_kind_for_tag(*edge_kind_tag);
                     if Some(kind) != expected {
                         return Err(self.column_records_kind_error(sidecar.offset, kind));
@@ -2466,6 +2489,14 @@ impl GraphStore {
                 found
             ),
         }
+    }
+
+    /// Attach the transient container of a chunked build (issue #202 Tier 4 §5.4, 4c-2),
+    /// handed over by `Project::analyze` right after the store takes the spilled graph.
+    /// The next `flush_records` consumes it; a store that never carried spill refs simply
+    /// drops it, deleting the temp file.
+    pub fn attach_build_spill(&mut self, spill: Option<std::sync::Arc<sidecar::BuildColumnSpill>>) {
+        self.build_spill = spill;
     }
 
     /// Forget the container: no live node points into it any more, so the file goes

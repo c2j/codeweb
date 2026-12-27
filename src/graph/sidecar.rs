@@ -1015,12 +1015,225 @@ fn read_exact(
     Ok(())
 }
 
+/// Transient build-time container for `column_analysis` payloads (issue #202 Tier 4 §5.4, 4c-2).
+///
+/// During a chunked init/incremental build the payloads spill here as soon as each chunk's
+/// edges exist, so the heap frees before the next AST batch lands; `merge_table_access_edges`
+/// then reconstructs its operands **while the container is still being appended to** — the one
+/// capability [`SidecarWriter`] lacks, since it only publishes at `finish()`.
+///
+/// The record framing is identical to the canonical container
+/// (`u32 record_len | u32 kind | payload`, bincode `FixintEncoding`) so `flush_records` can
+/// re-pack a surviving record byte-for-byte; there is deliberately no header or digest — this
+/// file never outlives the build ([`Drop`] removes it).
+///
+/// [`Self::append`] returns refs whose `offset` carries bit 63 ([`Self::SPILL_TAG`]): temp and
+/// canonical offsets share the same numbering space (both regions start at 0), and a `Stored`
+/// slot holding a temp ref is a transitional state that `flush_records` must rewrite — the tag
+/// lets the save pass tell them apart without a side table.
+pub struct BuildColumnSpill {
+    path: PathBuf,
+    /// Appends go through one buffered handle; reads flush it, then go through a *separate*
+    /// positional handle, so a read mid-write can never disturb the append tail (Windows
+    /// `seek_read` moves the file pointer, which the shared-handle shape would corrupt).
+    inner: std::sync::Mutex<SpillInner>,
+    read: PositionalFile,
+}
+
+struct SpillInner {
+    file: BufWriter<PositionalFile>,
+    /// Untagged region length so far, i.e. the offset of the next record.
+    offset: u64,
+    record_count: u32,
+}
+
+fn lock_spill<T>(cell: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl BuildColumnSpill {
+    /// Offset bit marking a ref as belonging to a temp container rather than any canonical one.
+    pub const SPILL_TAG: u64 = 1 << 63;
+
+    /// Create the temp container next to `store_path`, reusing the save-tmp naming so the
+    /// existing [`stale_tmp_paths`] sweep also reaps spills abandoned by a killed build.
+    pub fn create(store_path: &Path) -> crate::error::Result<Self> {
+        let records_path = records_sidecar_path(store_path);
+        if let Some(parent) = records_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+            }
+        }
+        let path = tmp_path_for(&records_path);
+        let write = File::create(&path).map_err(|e| io_err(&path, e))?;
+        let read = File::open(&path).map_err(|e| io_err(&path, e))?;
+        Ok(Self {
+            path,
+            inner: std::sync::Mutex::new(SpillInner {
+                file: BufWriter::with_capacity(WRITE_BUF_BYTES, wrap_file(write)),
+                offset: 0,
+                record_count: 0,
+            }),
+            read: wrap_file(read),
+        })
+    }
+
+    /// Whether `reference` points into a temp container instead of the canonical one.
+    pub fn owns(reference: &SidecarRef) -> bool {
+        reference.offset & Self::SPILL_TAG != 0
+    }
+
+    /// Append one record and return the tagged pointer to keep inline in the graph.
+    pub fn append<T: SidecarRecord>(&self, value: &T) -> crate::error::Result<SidecarRef> {
+        use bincode::Options;
+        let payload = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(value)
+            .map_err(|e| oversize(format!("build spill serialize: {}", e)))?;
+        let payload_len = u32::try_from(payload.len()).map_err(|_| {
+            oversize(format!(
+                "build spill record of {} bytes exceeds the 4 GiB per-record limit",
+                payload.len()
+            ))
+        })?;
+        let record_len = RECORD_HEADER_SIZE + payload_len;
+
+        let mut inner = lock_spill(&self.inner);
+        let mut frame = [0u8; RECORD_HEADER_SIZE as usize];
+        frame[..4].copy_from_slice(&record_len.to_le_bytes());
+        frame[4..].copy_from_slice(&T::KIND.as_u32().to_le_bytes());
+        inner
+            .file
+            .write_all(&frame)
+            .and_then(|()| inner.file.write_all(&payload))
+            .map_err(|e| io_err(&self.path, e))?;
+        let reference = SidecarRef {
+            offset: Self::SPILL_TAG + inner.offset,
+            len: record_len,
+        };
+        inner.offset += u64::from(record_len);
+        inner.record_count = u32::checked_add(inner.record_count, 1)
+            .ok_or_else(|| oversize("build spill exceeds the 4-billion-record limit".into()))?;
+        Ok(reference)
+    }
+
+    pub fn record_count(&self) -> u32 {
+        lock_spill(&self.inner).record_count
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A record's kind plus its still-encoded payload bytes. Flushes pending appends first:
+    /// an empty `BufWriter` flush is a no-op, so only the first read after a write round pays
+    /// the syscall.
+    pub fn read_raw(&self, reference: &SidecarRef) -> crate::error::Result<(RecordKind, Vec<u8>)> {
+        let offset = reference
+            .offset
+            .checked_sub(Self::SPILL_TAG)
+            .ok_or_else(|| {
+                corrupt(
+                    &self.path,
+                    reference.offset,
+                    "reference does not carry the build-spill tag".to_string(),
+                )
+            })?;
+        if reference.len < RECORD_HEADER_SIZE {
+            return Err(corrupt(
+                &self.path,
+                reference.offset,
+                format!(
+                    "record length {} is shorter than the {}-byte record header",
+                    reference.len, RECORD_HEADER_SIZE
+                ),
+            ));
+        }
+        {
+            let mut inner = lock_spill(&self.inner);
+            inner.file.flush().map_err(|e| io_err(&self.path, e))?;
+        }
+        let mut frame = [0u8; RECORD_HEADER_SIZE as usize];
+        read_exact(&self.read, &mut frame, offset, &self.path)?;
+        let stored_len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        let kind =
+            RecordKind::from_u32(u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]))
+                .ok_or_else(|| {
+                    corrupt(
+                        &self.path,
+                        reference.offset,
+                        "unknown record kind in build spill".to_string(),
+                    )
+                })?;
+        if stored_len != reference.len {
+            return Err(corrupt(
+                &self.path,
+                reference.offset,
+                format!(
+                    "record header declares {} bytes but the inline reference says {}",
+                    stored_len, reference.len
+                ),
+            ));
+        }
+        let mut payload = vec![0u8; (stored_len - RECORD_HEADER_SIZE) as usize];
+        read_exact(
+            &self.read,
+            &mut payload,
+            offset + u64::from(RECORD_HEADER_SIZE),
+            &self.path,
+        )?;
+        Ok((kind, payload))
+    }
+
+    /// Decode the record `reference` points at, with the same kind guard as
+    /// [`SidecarReader::read`].
+    pub fn read<T: SidecarRecord>(&self, reference: &SidecarRef) -> crate::error::Result<T> {
+        let (stored_kind, payload) = self.read_raw(reference)?;
+        if stored_kind != T::KIND {
+            return Err(corrupt(
+                &self.path,
+                reference.offset,
+                format!(
+                    "record is a {:?} but the caller asked for {:?}",
+                    stored_kind,
+                    T::KIND
+                ),
+            ));
+        }
+        use bincode::Options;
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(payload.len() as u64)
+            .deserialize(&payload)
+            .map_err(|e| corrupt(&self.path, reference.offset, format!("bincode: {}", e)))
+    }
+}
+
+impl std::fmt::Debug for BuildColumnSpill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = lock_spill(&self.inner);
+        f.debug_struct("BuildColumnSpill")
+            .field("path", &self.path)
+            .field("offset", &inner.offset)
+            .field("record_count", &inner.record_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for BuildColumnSpill {
+    fn drop(&mut self) {
+        // Best effort: the store never references this file once `flush_records` has
+        // rewritten the slots, and a failed unlink is reaped by the stale-tmp sweep.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::error::CodeWebError;
     use crate::graph::sidecar::{
-        records_sidecar_path, stale_tmp_paths, RecordKind, SidecarMeta, SidecarReader,
-        SidecarRecord, SidecarRef, SidecarWriter, ALL_RECORD_KINDS, HEADER_SIZE,
+        records_sidecar_path, stale_tmp_paths, BuildColumnSpill, RecordKind, SidecarMeta,
+        SidecarReader, SidecarRecord, SidecarRef, SidecarWriter, ALL_RECORD_KINDS, HEADER_SIZE,
     };
     use crate::graph::ProcedureBodySql;
     use serde::{Deserialize, Serialize};
@@ -1599,5 +1812,69 @@ mod tests {
             items.next().is_none(),
             "报错之后扫描必须停下，不能继续按损坏的长度往下跳"
         );
+    }
+
+    /// 4c-2 构建期 spill 容器：记录必须**边追加边可读**（merge 发生在最后一个 chunk 之前），
+    /// 引用必须落在与 canonical 容器不相交的 offset tag 域（builder 侧的 `Stored` 槽位只是
+    /// 过渡态，flush_records 会改写每一个），文件必须随容器消失。
+    #[test]
+    fn should_round_trip_build_spill_records_while_still_appending() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store.bincode");
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct FullPayload(Option<Vec<String>>);
+        impl SidecarRecord for FullPayload {
+            const KIND: RecordKind = RecordKind::ColumnAnalysis;
+        }
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct MapsPayload(Vec<u32>);
+        impl SidecarRecord for MapsPayload {
+            const KIND: RecordKind = RecordKind::ColumnMappings;
+        }
+
+        let spill = BuildColumnSpill::create(&store_path).unwrap();
+        let r_full = spill
+            .append(&FullPayload(Some(vec!["s".to_string()])))
+            .unwrap();
+        // tagged 域：首条即从 tag 起，canonical 的 offset 0 永不与构建期引用混淆。
+        assert_eq!(r_full.offset, BuildColumnSpill::SPILL_TAG);
+        assert!(BuildColumnSpill::owns(&r_full));
+        assert!(!BuildColumnSpill::owns(&SidecarRef { offset: 0, len: 8 }));
+
+        let r_maps = spill.append(&MapsPayload(vec![1, 2, 3])).unwrap();
+        assert_eq!(spill.record_count(), 2);
+        // 稠密追加与 canonical 容器同构：去掉 tag 后 offset 逐条相接。
+        assert_eq!(
+            r_maps.offset - BuildColumnSpill::SPILL_TAG,
+            u64::from(r_full.len)
+        );
+
+        // 未 finish 即可读 —— 这正是它与 `SidecarWriter` 的区别。
+        assert_eq!(
+            spill.read::<FullPayload>(&r_full).unwrap(),
+            FullPayload(Some(vec!["s".to_string()]))
+        );
+        let (kind, payload) = spill.read_raw(&r_maps).unwrap();
+        assert_eq!(kind, RecordKind::ColumnMappings);
+        assert!(!payload.is_empty());
+        assert_eq!(
+            spill.read::<MapsPayload>(&r_maps).unwrap(),
+            MapsPayload(vec![1, 2, 3])
+        );
+        // kind 守卫与 canonical 一致：按错误类型解码必须报错而非读到邻条。
+        assert!(spill.read::<MapsPayload>(&r_full).is_err());
+        // 越区引用同样报错。
+        assert!(spill
+            .read_raw(&SidecarRef {
+                offset: BuildColumnSpill::SPILL_TAG + 999_999,
+                len: 8,
+            })
+            .is_err());
+
+        let path = spill.path().to_path_buf();
+        assert!(path.exists());
+        drop(spill);
+        assert!(!path.exists(), "temp spill 文件不得比容器活得更久");
     }
 }

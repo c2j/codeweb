@@ -155,6 +155,18 @@ pub struct GraphBuildContext {
     /// Collected during `create_sql_nodes` and applied in `finalize_graph`
     /// after all table columns are populated.
     pub deferred_column_comments: Vec<DeferredColumnComment>,
+    /// Transient build-time column-analysis container (issue #202 Tier 4 §5.4, 4c-2).
+    /// `Project::analyze` enables it so each chunk's `Inline` analyses spill to disk before
+    /// the next AST batch lands; one-shot `build()` callers leave it `None`.
+    pub build_spill: Option<std::sync::Arc<crate::graph::sidecar::BuildColumnSpill>>,
+    /// Reader over the previous (base) records container on an incremental build: surviving
+    /// `Stored` slots reference it with canonical (untagged) offsets, and `finalize_graph`
+    /// must be able to hydrate them (PR #210 review note #4).
+    pub carried_records: Option<std::sync::Arc<crate::graph::sidecar::SidecarReader>>,
+    /// Next edge index to examine for spilling. The chunk loop is append-only — edges are
+    /// removed only inside `finalize_graph`, after the last spill pass — so every edge below
+    /// the cursor has already been visited.
+    pub spill_cursor: usize,
 }
 
 impl Default for GraphBuildContext {
@@ -177,6 +189,9 @@ impl GraphBuildContext {
             procedure_predicates: HashMap::new(),
             routine_parameters: HashMap::new(),
             deferred_column_comments: Vec::new(),
+            build_spill: None,
+            carried_records: None,
+            spill_cursor: 0,
         }
     }
 
@@ -200,6 +215,9 @@ impl GraphBuildContext {
             procedure_predicates,
             routine_parameters,
             deferred_column_comments: Vec::new(),
+            build_spill: None,
+            carried_records: None,
+            spill_cursor: 0,
         };
 
         for idx in ctx.graph.node_indices() {
@@ -764,11 +782,171 @@ impl GraphBuilder {
     pub fn finalize_graph(ctx: &mut GraphBuildContext) {
         Self::dedup_table_view_nodes(&mut ctx.graph);
         apply_deferred_column_comments(ctx);
-        Self::merge_table_access_edges(&mut ctx.graph, &|_| None);
+        let hydrate = Self::slot_hydrator(ctx.build_spill.clone(), ctx.carried_records.clone());
+        Self::merge_table_access_edges(&mut ctx.graph, &hydrate);
         Self::resolve_unresolved_nodes(&mut ctx.graph);
         // Must run last: rewiring in the earlier passes can append a second copy
         // of an edge that already existed.
-        Self::drop_identical_duplicate_edges(&mut ctx.graph);
+        Self::drop_identical_duplicate_edges(&mut ctx.graph, &hydrate);
+    }
+
+    /// Enable the transient build-time spill container for a chunked build (4c-2). Only
+    /// `Project::analyze` calls this; one-shot `build()` paths keep every analysis
+    /// resident exactly as before. See [`Self::spill_column_analysis`].
+    pub fn enable_build_spill(
+        ctx: &mut GraphBuildContext,
+        store_path: &std::path::Path,
+    ) -> crate::error::Result<()> {
+        ctx.build_spill = Some(std::sync::Arc::new(
+            crate::graph::sidecar::BuildColumnSpill::create(store_path)?,
+        ));
+        Ok(())
+    }
+
+    /// Move the `Inline` column analyses added since the previous pass into the build-time
+    /// spill container, converting their slots to `Stored` (issue #202 Tier 4 §5.4, 4c-2).
+    ///
+    /// The convertibility predicate and the record payloads mirror the `Inline` branch of
+    /// `GraphStore::flush_records` exactly, so a saved store reads the same bytes either way:
+    /// a `TableAccess` converts only once `read_tables` is populated (the #147 tri-state stays
+    /// inline) and stores a full `ColumnAnalysis` with `read_tables` cleared; a `DependsOn`
+    /// always converts and stores just its `Vec<ColumnMapping>`.
+    ///
+    /// Without [`Self::enable_build_spill`] this is a no-op. An I/O error aborts the build
+    /// mid-edge; the caller (the chunk loop in `Project::analyze`) propagates it and discards
+    /// the graph, so the transiently `Empty` slot never reaches a save.
+    pub fn spill_column_analysis(ctx: &mut GraphBuildContext) -> crate::error::Result<()> {
+        let Some(spill) = ctx.build_spill.clone() else {
+            return Ok(());
+        };
+        // The chunk loop is append-only between passes, so edge indices below the next
+        // snapshot are exactly the ones this call has not examined yet.
+        let next_index = ctx.graph.edge_count();
+        while ctx.spill_cursor < next_index {
+            let idx = petgraph::graph::EdgeIndex::new(ctx.spill_cursor);
+            ctx.spill_cursor += 1;
+            let tag = ctx.graph[idx].kind_tag();
+            if tag != 10 && tag != 11 {
+                continue;
+            }
+            let slot = match Self::edge_column_slot_mut(&mut ctx.graph[idx]) {
+                Some(column_analysis) if matches!(*column_analysis, ColumnDataSlot::Inline(_)) => {
+                    std::mem::replace(column_analysis, ColumnDataSlot::Empty)
+                }
+                _ => continue,
+            };
+            let analysis = match slot {
+                ColumnDataSlot::Inline(analysis) => analysis,
+                other => {
+                    if let Some(column_analysis) = Self::edge_column_slot_mut(&mut ctx.graph[idx]) {
+                        *column_analysis = other;
+                    }
+                    continue;
+                }
+            };
+            let reference = match tag {
+                11 => Some(spill.append(&analysis.column_mappings)?),
+                _ if analysis.read_tables.is_some() => {
+                    let mut stored = (*analysis).clone();
+                    stored.read_tables = None;
+                    Some(spill.append(&stored)?)
+                }
+                _ => None,
+            };
+            let final_slot = match reference {
+                Some(reference) => ColumnDataSlot::stored_from_inline(reference, &analysis, tag),
+                None => ColumnDataSlot::Inline(analysis),
+            };
+            if let Some(column_analysis) = Self::edge_column_slot_mut(&mut ctx.graph[idx]) {
+                *column_analysis = final_slot;
+            }
+        }
+        Ok(())
+    }
+
+    /// The `ColumnDataSlot` of any edge-shaped payload that carries one (the two slots the
+    /// records container stores; every other edge kind is `None`).
+    fn edge_column_slot_mut(edge: &mut Edge) -> Option<&mut ColumnDataSlot> {
+        match edge {
+            Edge::TableAccess {
+                column_analysis, ..
+            }
+            | Edge::DependsOn {
+                column_analysis, ..
+            } => Some(column_analysis),
+            _ => None,
+        }
+    }
+
+    /// Build the provider `merge_table_access_edges` and `drop_identical_duplicate_edges` use
+    /// to reconstruct a `Stored` slot's analysis (4c-2).
+    ///
+    /// Tagged refs live in the still-open build spill; untagged refs belong to the base
+    /// container an incremental build preserved. A slot whose container is neither (e.g. a
+    /// one-shot `build()` over a loaded store graph) hydrates to `None` — the same degraded
+    /// union the pre-4c-2 `as_inline()` skip produced, now reached only when reading is truly
+    /// impossible rather than unconditionally.
+    fn slot_hydrator(
+        spill: Option<std::sync::Arc<crate::graph::sidecar::BuildColumnSpill>>,
+        carried: Option<std::sync::Arc<crate::graph::sidecar::SidecarReader>>,
+    ) -> impl Fn(&ColumnDataSlot) -> Option<crate::parser::ColumnAnalysis> {
+        move |slot| {
+            use crate::graph::sidecar::{BuildColumnSpill, RecordKind};
+            use crate::parser::{ColumnAnalysis, ColumnMapping};
+            let ColumnDataSlot::Stored {
+                sidecar,
+                read_tables,
+                ..
+            } = slot
+            else {
+                return None;
+            };
+            let read_raw = if BuildColumnSpill::owns(sidecar) {
+                match spill.as_deref() {
+                    Some(source) => source.read_raw(sidecar),
+                    None => return None,
+                }
+            } else {
+                match carried.as_deref() {
+                    Some(reader) => reader.read_raw(sidecar),
+                    None => return None,
+                }
+            };
+            let (kind, payload) = match read_raw {
+                Ok(record) => record,
+                Err(e) => {
+                    eprintln!("codeweb: column-analysis hydrate failed: {e}");
+                    return None;
+                }
+            };
+            use bincode::Options;
+            let options = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .with_limit(payload.len() as u64);
+            let mut analysis = match kind {
+                RecordKind::ColumnMappings => {
+                    match options.deserialize::<Vec<ColumnMapping>>(&payload) {
+                        Ok(column_mappings) => ColumnAnalysis {
+                            column_mappings,
+                            ..Default::default()
+                        },
+                        Err(e) => {
+                            eprintln!("codeweb: column-mappings hydrate failed: {e}");
+                            return None;
+                        }
+                    }
+                }
+                _ => match options.deserialize::<ColumnAnalysis>(&payload) {
+                    Ok(analysis) => analysis,
+                    Err(e) => {
+                        eprintln!("codeweb: column-analysis decode failed: {e}");
+                        return None;
+                    }
+                },
+            };
+            analysis.read_tables = Some(read_tables.iter().map(|t| t.to_string()).collect());
+            Some(analysis)
+        }
     }
 
     /// Re-attach incoming boundary edges stashed before incremental eviction.
@@ -950,7 +1128,10 @@ impl GraphBuilder {
     /// Drop edges that are indistinguishable from an earlier one: same endpoints,
     /// same type and same serialized payload. Edges that differ in any payload
     /// field survive, since the payload is part of the key.
-    fn drop_identical_duplicate_edges(graph: &mut CodeGraph) {
+    fn drop_identical_duplicate_edges(
+        graph: &mut CodeGraph,
+        hydrate: &dyn Fn(&ColumnDataSlot) -> Option<crate::parser::ColumnAnalysis>,
+    ) {
         // Group by endpoints *and edge variant* first: only a group with more
         // than one member can hold a duplicate, so payloads are serialized only
         // for those instead of once per edge.
@@ -1002,8 +1183,22 @@ impl GraphBuilder {
             for &edge_idx in members {
                 // A failed serialization must not make unrelated edges compare
                 // equal, so the fallback key is unique per edge.
-                let payload = serde_json::to_string(&graph[edge_idx])
-                    .unwrap_or_else(|_| format!("\u{0}unserializable-{}", edge_idx.index()));
+                let payload = serde_json::to_string(&graph[edge_idx]).unwrap_or_else(|_| {
+                    // The refusal is expected for a spilled edge (the JSON bridge
+                    // rejects `Stored` slots, §5.3 row 9): hydrating a clone keeps the
+                    // key byte-equal to what the same edge produces on an all-Inline
+                    // build, so a spilled build's dedup decisions match its twin.
+                    let mut probe = graph[edge_idx].clone();
+                    if let Some(slot) = Self::edge_column_slot_mut(&mut probe) {
+                        if matches!(*slot, ColumnDataSlot::Stored { .. }) {
+                            if let Some(analysis) = hydrate(slot) {
+                                *slot = ColumnDataSlot::Inline(Box::new(analysis));
+                            }
+                        }
+                    }
+                    serde_json::to_string(&probe)
+                        .unwrap_or_else(|_| format!("\u{0}unserializable-{}", edge_idx.index()))
+                });
                 if !seen_payloads.insert(payload) {
                     to_remove.push(edge_idx);
                 }
@@ -4446,13 +4641,15 @@ impl GraphBuilder {
     /// Union the per-statement `ColumnAnalysis` of duplicate `TableAccess` edges sharing a
     /// `(src, dst, flow_kind)` key.
     ///
-    /// `hydrate` reconstructs a `Stored` operand's full analysis from a sidecar (4c-2 build-time
-    /// spill), grafting `read_tables` back so the #147 tri-state survives. `Inline` operands are
-    /// borrowed, not cloned, so the all-resident build path keeps its old shape; a build that has
-    /// not spilled yet passes a provider returning `None` and the union reads the inline slots.
+    /// `hydrate` reconstructs a `Stored` operand's full analysis from its slot (4c-2 build-time
+    /// spill), grafting `read_tables` back so the #147 tri-state survives. It takes the slot —
+    /// not an edge index — because the production provider reads the spill file and the carried
+    /// base container, both reachable from the slot's `SidecarRef`, while the caller holds
+    /// `&mut graph`. `Inline` operands never invoke it; a build that has not spilled yet passes
+    /// a provider returning `None` and the union reads the inline slots.
     fn merge_table_access_edges(
         graph: &mut CodeGraph,
-        hydrate: &dyn Fn(petgraph::graph::EdgeIndex) -> Option<crate::parser::ColumnAnalysis>,
+        hydrate: &dyn Fn(&ColumnDataSlot) -> Option<crate::parser::ColumnAnalysis>,
     ) {
         use crate::parser::{
             ColumnAnalysis, ColumnMapping, ColumnRef, CrossTableEquality, EnumMapping, HardFilter,
@@ -4528,7 +4725,7 @@ impl GraphBuilder {
                     write_kinds.clone(),
                     match column_analysis {
                         ColumnDataSlot::Inline(a) => Some(Box::new((**a).clone())),
-                        ColumnDataSlot::Stored { .. } => hydrate(keep).map(Box::new),
+                        ColumnDataSlot::Stored { .. } => hydrate(column_analysis).map(Box::new),
                         ColumnDataSlot::Empty => None,
                     },
                 )
@@ -4560,7 +4757,7 @@ impl GraphBuilder {
                     // the first statement's diagnostics.
                     let ca = match column_analysis {
                         ColumnDataSlot::Inline(a) => Some(Cow::Borrowed(&**a)),
-                        ColumnDataSlot::Stored { .. } => hydrate(remove_idx).map(Cow::Owned),
+                        ColumnDataSlot::Stored { .. } => hydrate(column_analysis).map(Cow::Owned),
                         ColumnDataSlot::Empty => None,
                     };
                     if let Some(ca) = ca {
@@ -6284,7 +6481,7 @@ mod tests {
         ) -> (
             CodeGraph,
             Vec<petgraph::graph::NodeIndex>,
-            HashMap<petgraph::graph::EdgeIndex, ColumnAnalysis>,
+            HashMap<u64, ColumnAnalysis>,
         ) {
             let file = Arc::new(PathBuf::from("t.sql"));
             let mut graph = CodeGraph::new();
@@ -6317,7 +6514,7 @@ mod tests {
                     } else {
                         ColumnDataSlot::Inline(Box::new(ca.clone()))
                     };
-                    let edge = graph.add_edge(
+                    graph.add_edge(
                         proc,
                         dst,
                         Edge::TableAccess {
@@ -6332,7 +6529,11 @@ mod tests {
                         },
                     );
                     if spill {
-                        provider_map.insert(edge, ca.clone());
+                        // Canonical record shape (store.rs `append_column_record`): the
+                        // sidecar payload carries `read_tables: None`; the slot keeps it.
+                        let mut canonical = ca.clone();
+                        canonical.read_tables = None;
+                        provider_map.insert(line as u64, canonical);
                     }
                 }
             }
@@ -6353,8 +6554,20 @@ mod tests {
         );
 
         GraphBuilder::merge_table_access_edges(&mut graph_inline, &|_| None);
-        GraphBuilder::merge_table_access_edges(&mut graph_stored, &|e| {
-            provider_map.get(&e).cloned()
+        // Mirrors the production provider shape: keyed by the slot's `SidecarRef`, returns the
+        // canonical (read_tables-cleared) payload, then grafts the slot's inline read_tables back.
+        GraphBuilder::merge_table_access_edges(&mut graph_stored, &|slot| {
+            let ColumnDataSlot::Stored {
+                sidecar,
+                read_tables,
+                ..
+            } = slot
+            else {
+                return None;
+            };
+            let mut ca = provider_map.get(&sidecar.offset)?.clone();
+            ca.read_tables = Some(read_tables.iter().map(|t| t.to_string()).collect());
+            Some(ca)
         });
 
         fn merged(graph: &CodeGraph, dst: petgraph::graph::NodeIndex) -> &ColumnAnalysis {
