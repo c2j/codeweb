@@ -572,6 +572,26 @@ mod body_sql_slot_serde {
 /// layout nor the JSON shape versus the `Vec<String>` it replaces.
 pub type ReadTablesInline = Box<[Box<str>]>;
 
+/// Zero-allocation view over a [`ColumnDataSlot`]'s inline `read_tables`, hiding the
+/// `Vec<String>` (from an `Inline` analysis) versus `Box<[Box<str>]>` (from a `Stored`
+/// slot) split so the lineage hop filter iterates `&str` without a sidecar read.
+pub enum ReadTablesRefs<'a> {
+    None,
+    Inline(std::slice::Iter<'a, String>),
+    Stored(std::slice::Iter<'a, Box<str>>),
+}
+
+impl<'a> Iterator for ReadTablesRefs<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ReadTablesRefs::None => None,
+            ReadTablesRefs::Inline(it) => it.next().map(String::as_str),
+            ReadTablesRefs::Stored(it) => it.next().map(Box::<str>::as_ref),
+        }
+    }
+}
+
 /// Where a `TableAccess`/`DependsOn` edge's `column_analysis` payload lives: inline in
 /// the graph during build (edge merging needs it there) or as a pointer into the records
 /// sidecar at rest (issue #202 Tier 4, stage 4c).
@@ -643,6 +663,39 @@ impl ColumnDataSlot {
         }
     }
 
+    /// Whether the edge's `read_tables` set is answerable **without** a sidecar read.
+    ///
+    /// `Inline` mirrors the `ColumnAnalysis.read_tables` option: `true` only once the
+    /// builder populated it (issue #147 statement scoping), `false` for a pre-#147 edge
+    /// so lineage falls back to connecting all of a routine's reads/writes. `Stored` is
+    /// always `true` because [`Self::from_inline`] only converts a slot whose
+    /// `read_tables` is already `Some` — an un-populated edge stays `Inline` and keeps
+    /// the `false` branch, so the tri-state survives the flush. `Empty` is `false`.
+    pub fn has_inline_read_tables(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Inline(analysis) => analysis.read_tables.is_some(),
+            Self::Stored { .. } => true,
+        }
+    }
+
+    /// Iterate the edge's `read_tables` with no allocation and no sidecar read, for the
+    /// lineage hop filter that runs per candidate edge (§5.2: hydrating a 51 B payload to
+    /// avoid a 51 B inline copy would re-buy the amplification the slot removed). Reads
+    /// from the `ColumnAnalysis` when `Inline`, from the boxed slice when `Stored`.
+    /// Yields nothing when [`Self::has_inline_read_tables`] is `false`; a present-but-empty
+    /// set (a bare `UPDATE t SET ...`) is a legitimate empty iteration, not a fallback.
+    pub fn read_tables_refs(&self) -> ReadTablesRefs<'_> {
+        match self {
+            Self::Empty => ReadTablesRefs::None,
+            Self::Inline(analysis) => match analysis.read_tables.as_ref() {
+                Some(tables) => ReadTablesRefs::Inline(tables.iter()),
+                None => ReadTablesRefs::None,
+            },
+            Self::Stored { read_tables, .. } => ReadTablesRefs::Stored(read_tables.iter()),
+        }
+    }
+
     /// The inline `read_tables` a `Stored` slot carries, or `None`. `Inline` keeps its
     /// `read_tables` inside the `ColumnAnalysis`, not in this slot.
     pub fn read_tables_inline(&self) -> Option<&ReadTablesInline> {
@@ -663,6 +716,35 @@ impl ColumnDataSlot {
     /// store hydrate through `GraphStore` first (4c-1 keeps every slot `Inline`).
     pub fn to_owned_option(&self) -> Option<Box<ColumnAnalysis>> {
         self.as_inline().map(|analysis| Box::new(analysis.clone()))
+    }
+
+    /// Build the `Stored` form of a slot from a live `Inline` analysis that `flush_records`
+    /// has just written to the sidecar at `reference`. `mapping_count` and `read_tables`
+    /// are lifted out of the analysis so the common consumers answer them without a hydrate
+    /// (§5.2); `tag` is the owning `Edge` variant's [`Edge::kind_tag`], which tells the
+    /// reader whether the record is a full `ColumnAnalysis` (`TableAccess`) or a bare
+    /// `Vec<ColumnMapping>` (`DependsOn`, §5.3 row 7).
+    pub fn stored_from_inline(
+        reference: sidecar::SidecarRef,
+        analysis: &ColumnAnalysis,
+        tag: u8,
+    ) -> Self {
+        let read_tables: ReadTablesInline = analysis
+            .read_tables
+            .as_ref()
+            .map(|tables| {
+                tables
+                    .iter()
+                    .map(|t| -> Box<str> { t.as_str().into() })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self::Stored {
+            sidecar: reference,
+            mapping_count: analysis.column_mappings.len() as u32,
+            edge_kind_tag: tag,
+            read_tables,
+        }
     }
 }
 

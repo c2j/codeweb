@@ -250,10 +250,11 @@ pub struct DiscriminatorValue {
 /// the join/filter context the caller is asking for; statement-level isolation for a
 /// single table is what `read_tables` is for.
 fn collect_diagnostics(
-    graph: &CodeGraph,
+    store: &GraphStore,
     routines: &[NodeIndex],
     table_filter: Option<&str>,
 ) -> Diagnostics {
+    let graph = store.graph();
     let filter_lower = table_filter.map(|t| t.to_lowercase());
 
     let mut tables: HashSet<String> = HashSet::new();
@@ -284,12 +285,10 @@ fn collect_diagnostics(
     for &routine in routines {
         for dir in [Direction::Outgoing, Direction::Incoming] {
             for edge_ref in graph.edges_directed(routine, dir) {
-                let Edge::TableAccess {
-                    column_analysis: crate::graph::ColumnDataSlot::Inline(analysis),
-                    location,
-                    ..
-                } = edge_ref.weight()
-                else {
+                let Edge::TableAccess { location, .. } = edge_ref.weight() else {
+                    continue;
+                };
+                let Some(analysis) = store.edge_column_analysis_or_empty(edge_ref.id()) else {
                     continue;
                 };
 
@@ -397,10 +396,11 @@ fn collect_diagnostics(
 /// (as `codeweb columns`'s CLI handler does) so this is a defensive fallback, not the
 /// primary error path.
 pub fn column_analysis_of_routine(
-    graph: &CodeGraph,
+    store: &GraphStore,
     routine: NodeIndex,
     table_filter: Option<&str>,
 ) -> Option<AggregatedColumnAnalysis> {
+    let graph = store.graph();
     let (name, package) = match &graph[routine] {
         Node::Procedure { id, .. } | Node::Function { id, .. } => {
             (id.name.clone(), id.package.clone())
@@ -408,7 +408,7 @@ pub fn column_analysis_of_routine(
         _ => return None,
     };
 
-    let diag = collect_diagnostics(graph, &[routine], table_filter);
+    let diag = collect_diagnostics(store, &[routine], table_filter);
 
     Some(AggregatedColumnAnalysis {
         schema_version: 1,
@@ -437,10 +437,11 @@ pub fn column_analysis_of_routine(
 /// the package itself was found, so this is not the "unknown name" error case the CLI
 /// guards against.
 pub fn column_analysis_of_package(
-    graph: &CodeGraph,
+    store: &GraphStore,
     package: NodeIndex,
     table_filter: Option<&str>,
 ) -> Option<AggregatedColumnAnalysis> {
+    let graph = store.graph();
     let pkg_name = match &graph[package] {
         Node::Package { name, .. } => name.clone(),
         _ => return None,
@@ -448,7 +449,7 @@ pub fn column_analysis_of_package(
 
     let children = package_children(graph, package);
 
-    let diag = collect_diagnostics(graph, &children, table_filter);
+    let diag = collect_diagnostics(store, &children, table_filter);
 
     Some(AggregatedColumnAnalysis {
         schema_version: 1,
@@ -832,7 +833,7 @@ pub fn seed_hints_of_routine(
         _ => return None,
     };
 
-    let diag = collect_diagnostics(graph, &[routine], table_filter);
+    let diag = collect_diagnostics(store, &[routine], table_filter);
     let (hard_filters, cross_table_equalities, disc_values) =
         hints_from_diagnostics(diag, store, &[routine], discriminators, base);
 
@@ -866,7 +867,7 @@ pub fn seed_hints_of_package(
     };
 
     let children = package_children(graph, package);
-    let diag = collect_diagnostics(graph, &children, table_filter);
+    let diag = collect_diagnostics(store, &children, table_filter);
     let (hard_filters, cross_table_equalities, disc_values) =
         hints_from_diagnostics(diag, store, &children, discriminators, base);
 
@@ -895,6 +896,12 @@ pub fn seed_hints_of_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wrap a freshly-built inline graph into a store for the CA-consuming entry points
+    /// that now take `&GraphStore`.
+    fn store_of(graph: &CodeGraph) -> GraphStore {
+        GraphStore::from_graph("test", graph.clone())
+    }
     use crate::graph::{AccessMode, DataFlowKind, RoutineId, RoutineKind, SourceLocation};
     use crate::parser::{ColumnAnalysis, FilterOperator, FilterValue};
     use std::collections::BTreeMap;
@@ -980,7 +987,8 @@ mod tests {
             );
         }
 
-        let result = column_analysis_of_routine(&graph, routine, None).expect("aggregation");
+        let result =
+            column_analysis_of_routine(&store_of(&graph), routine, None).expect("aggregation");
         assert_eq!(
             result.hard_filters.len(),
             1,
@@ -1008,6 +1016,6 @@ mod tests {
             unlogged: false,
             ddl_source: None,
         });
-        assert!(column_analysis_of_routine(&graph, table, None).is_none());
+        assert!(column_analysis_of_routine(&store_of(&graph), table, None).is_none());
     }
 }

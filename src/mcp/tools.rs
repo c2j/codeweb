@@ -907,7 +907,7 @@ impl McpState {
                 });
                 return serde_json::to_string(&err).unwrap_or_default();
             }
-            codeweb::graph::columns::column_analysis_of_routine(graph, idx, table_filter)
+            codeweb::graph::columns::column_analysis_of_routine(store.as_ref(), idx, table_filter)
         } else {
             let name = params.package.as_ref().expect("checked exactly-one above");
             let idx = match resolve_node(store.as_ref(), name, true) {
@@ -918,7 +918,7 @@ impl McpState {
                 let err = serde_json::json!({"error": format!("'{}' is not a package", name)});
                 return serde_json::to_string(&err).unwrap_or_default();
             }
-            codeweb::graph::columns::column_analysis_of_package(graph, idx, table_filter)
+            codeweb::graph::columns::column_analysis_of_package(store.as_ref(), idx, table_filter)
         };
 
         match result {
@@ -969,8 +969,13 @@ impl McpState {
         match parsed {
             codeweb::graph::lineage::ParsedLineageTarget::Column(table, column) => {
                 let render = |dir: codeweb::graph::lineage::LineageDirection| {
-                    let node =
-                        codeweb::graph::lineage::lineage_column(graph, &table, &column, dir, depth);
+                    let node = codeweb::graph::lineage::lineage_column(
+                        store.as_ref(),
+                        &table,
+                        &column,
+                        dir,
+                        depth,
+                    );
                     codeweb::graph::lineage::format_column_lineage_json(&node, graph)
                 };
                 let json = match dir_spec {
@@ -1002,20 +1007,24 @@ impl McpState {
                 let json = match dir_spec {
                     Some(dir) => {
                         let node = codeweb::graph::lineage::lineage_table(
-                            graph, table_idx, dir, depth, &cfg,
+                            store.as_ref(),
+                            table_idx,
+                            dir,
+                            depth,
+                            &cfg,
                         );
                         codeweb::graph::lineage::format_lineage_json(&node, graph, &opts)
                     }
                     None => {
                         let up = codeweb::graph::lineage::lineage_table(
-                            graph,
+                            store.as_ref(),
                             table_idx,
                             codeweb::graph::lineage::LineageDirection::Upstream,
                             depth,
                             &cfg,
                         );
                         let down = codeweb::graph::lineage::lineage_table(
-                            graph,
+                            store.as_ref(),
                             table_idx,
                             codeweb::graph::lineage::LineageDirection::Downstream,
                             depth,

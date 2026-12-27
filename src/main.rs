@@ -1440,7 +1440,16 @@ fn cmd_export(
     let mut proj = project::Project::find(project)?;
     let store = proj.load_store()?;
 
-    let full_graph = store.graph();
+    // JSON export materialises every column analysis (§5.3 row 9); a store loaded from disk
+    // keeps `Stored` slots and the serde bridge would drop them, so take a hydrated clone.
+    // The other formats never read column analysis and use the graph in place.
+    let hydrated;
+    let full_graph: &codeweb::graph::CodeGraph = if format == "json" {
+        hydrated = store.exportable_graph()?;
+        &hydrated
+    } else {
+        store.graph()
+    };
     let filtered_graph;
     let graph_to_export = if let Some(filter_query) = filter {
         filtered_graph = build_filtered_subgraph(full_graph, store, filter_query);
@@ -1761,7 +1770,7 @@ fn cmd_lineage(p: LineageParams<'_>) -> Result<()> {
     if let Some(column) = column_name {
         let mut found_any = false;
         let mut render = |dir: graph::lineage::LineageDirection| {
-            let node = graph::lineage::lineage_column(graph, table_name, column, dir, depth);
+            let node = graph::lineage::lineage_column(store, table_name, column, dir, depth);
             found_any |= !node.steps.is_empty();
             if node.steps.is_empty() {
                 let matched = graph::lineage::resolved_table_label(graph, table_name)
@@ -1852,19 +1861,19 @@ fn cmd_lineage(p: LineageParams<'_>) -> Result<()> {
     )> = Vec::new();
     match dir_spec {
         Some(dir) => {
-            up_node = graph::lineage::lineage_table(graph, table_idx, dir, depth, &cfg);
+            up_node = graph::lineage::lineage_table(store, table_idx, dir, depth, &cfg);
             roots.push((&up_node, dir));
         }
         None => {
             up_node = graph::lineage::lineage_table(
-                graph,
+                store,
                 table_idx,
                 graph::lineage::LineageDirection::Upstream,
                 depth,
                 &cfg,
             );
             down_node = graph::lineage::lineage_table(
-                graph,
+                store,
                 table_idx,
                 graph::lineage::LineageDirection::Downstream,
                 depth,
@@ -1915,7 +1924,7 @@ fn cmd_lineage(p: LineageParams<'_>) -> Result<()> {
                     out.push_str(&format!("── {} ──\n", label));
                 }
                 out.push_str(&graph::lineage::format_lineage_tree(
-                    node, graph, *dir, 0, &opts,
+                    node, store, *dir, 0, &opts,
                 ));
             }
             println_stdout!("{}", out);
@@ -2057,9 +2066,9 @@ fn cmd_columns(
     match format {
         "json" => {
             let result = if is_routine {
-                graph::columns::column_analysis_of_routine(graph, idx, table_filter)
+                graph::columns::column_analysis_of_routine(store, idx, table_filter)
             } else {
-                graph::columns::column_analysis_of_package(graph, idx, table_filter)
+                graph::columns::column_analysis_of_package(store, idx, table_filter)
             }
             .ok_or_else(|| error::CodeWebError::ExportError {
                 message: format!("failed to aggregate column analysis for '{}'", name),

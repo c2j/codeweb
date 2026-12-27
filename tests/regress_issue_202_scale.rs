@@ -173,11 +173,13 @@ SELECT c1, c2 FROM app.dst_tbl WHERE c1 = 'OK';
 
     for edge_idx in store.graph().edge_indices() {
         match &store.graph()[edge_idx] {
-            Edge::TableAccess {
-                modes,
-                column_analysis: codeweb::graph::ColumnDataSlot::Inline(ca),
-                ..
-            } => {
+            Edge::TableAccess { modes, .. } => {
+                // #202 4c-1: after a disk roundtrip a carrier edge's column analysis lives in
+                // the sidecar (`Stored`), so read it through the store accessor. The slim-CA
+                // assertions below hold identically whether the slot is Inline or Stored.
+                let Some(ca) = store.edge_column_analysis_or_empty(edge_idx) else {
+                    continue;
+                };
                 assert!(ca.column_refs.is_empty());
                 assert!(ca.alias_map.is_empty());
                 let (_, dst) = store.graph().edge_endpoints(edge_idx).unwrap();
@@ -198,10 +200,10 @@ SELECT c1, c2 FROM app.dst_tbl WHERE c1 = 'OK';
                     }
                 }
             }
-            Edge::DependsOn {
-                column_analysis: codeweb::graph::ColumnDataSlot::Inline(ca),
-                ..
-            } => {
+            Edge::DependsOn { .. } => {
+                let Some(ca) = store.edge_column_analysis_or_empty(edge_idx) else {
+                    continue;
+                };
                 saw_view_dep = true;
                 assert!(!ca.column_mappings.is_empty());
                 assert!(ca.column_refs.is_empty());
@@ -215,13 +217,13 @@ SELECT c1, c2 FROM app.dst_tbl WHERE c1 = 'OK';
     assert!(saw_dst && saw_src_a && saw_view_dep);
 
     // Downstream queries (columns --table and upstream lineage) work on reloaded v18 store.
-    let diag = column_analysis_of_routine(store.graph(), proc_idx.unwrap(), Some("src_a"))
+    let diag = column_analysis_of_routine(store, proc_idx.unwrap(), Some("src_a"))
         .expect("routine column diagnostics");
     assert!(!diag.hard_filters.is_empty());
     assert!(!diag.join_conditions.is_empty());
 
     let lineage = lineage_table(
-        store.graph(),
+        store,
         dst_idx.unwrap(),
         LineageDirection::Upstream,
         2,
@@ -492,4 +494,334 @@ fn count_unresolved(graph: &codeweb::graph::CodeGraph) -> usize {
         .node_indices()
         .filter(|&i| matches!(&graph[i], Node::Unresolved { .. }))
         .count()
+}
+
+// ---------------------------------------------------------------------------
+// #202 Tier 4, stage 4c-1 — ColumnAnalysis sidecar (§5.5 migration tests).
+//
+// The store is analysed and reloaded from disk so carrier edges are genuinely
+// `Stored` (their column analysis lives in `.store.bincode.records`), which is
+// the state the pre-4c unit tests never reach. These cover: representation
+// equivalence, the hydrate-free hop filter, the view `DependsOn` → ColumnMappings
+// split, and build determinism of the records region.
+// ---------------------------------------------------------------------------
+
+/// A three-table ETL plus a view, small enough to reason about but rich enough to
+/// exercise every 4c-1 record kind: a write `TableAccess` (full ColumnAnalysis), a
+/// read `TableAccess` (statement scoping), and a view `DependsOn` (bare ColumnMappings).
+fn write_etl_corpus(src_dir: &std::path::Path) {
+    fs::write(
+        src_dir.join("etl.sql"),
+        r#"
+CREATE TABLE app.src_a (id INT, x TEXT, flag TEXT);
+CREATE TABLE app.src_b (id INT, y TEXT);
+CREATE TABLE app.dst_tbl (c1 TEXT, c2 TEXT);
+
+CREATE OR REPLACE PROCEDURE app.p_etl() AS $$
+BEGIN
+    INSERT INTO app.dst_tbl (c1, c2)
+    SELECT a.x, b.y
+    FROM app.src_a a
+    JOIN app.src_b b ON a.id = b.id
+    WHERE a.flag = '1';
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE VIEW app.v_dst AS
+SELECT c1, c2 FROM app.dst_tbl WHERE c1 = 'OK';
+"#,
+    )
+    .unwrap();
+}
+
+fn etl_project(tag: &str) -> (TempDir, Project) {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("sql");
+    fs::create_dir_all(&src_dir).unwrap();
+    write_etl_corpus(&src_dir);
+    let mut project = Project::init_at(tmp.path(), &[src_dir], tag).unwrap();
+    project.analyze().unwrap();
+    (tmp, project)
+}
+
+/// §5.5 — column analysis rendered through a sidecar-backed store must be byte-identical
+/// to the same graph with every slot materialised inline. Guards the whole 4c-1 premise:
+/// moving `ColumnAnalysis` off the edge changes storage, never query output.
+#[test]
+fn should_keep_lineage_columns_identical_after_column_analysis_sidecar() {
+    use codeweb::graph::columns::column_analysis_of_routine;
+    use codeweb::graph::lineage::{
+        format_lineage_tree, lineage_table, DisplayOptions, LineageConfig, LineageDirection,
+        LineageView,
+    };
+    use codeweb::graph::Node;
+
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, mut project) = etl_project("sidecar-equiv");
+    // Reload from disk (Stored slots + a bound container), then take ownership so we can
+    // flip only the column-analysis representation and compare the two query results.
+    assert!(project.load_store().is_ok());
+    let mut store = project.take_store().expect("store after reload");
+
+    let (mut proc_idx, mut dst_idx) = (None, None);
+    for idx in store.graph().node_indices() {
+        match &store.graph()[idx] {
+            Node::Procedure { id, .. } if id.name == "p_etl" => proc_idx = Some(idx),
+            Node::Table { name, .. } if name == "dst_tbl" => dst_idx = Some(idx),
+            _ => {}
+        }
+    }
+    let (proc_idx, dst_idx) = (proc_idx.unwrap(), dst_idx.unwrap());
+    let opts = DisplayOptions::new(LineageView::Tree, false);
+
+    // Sidecar-backed query.
+    let diag_stored = column_analysis_of_routine(&store, proc_idx, None).expect("stored diag");
+    let node_stored = lineage_table(
+        &store,
+        dst_idx,
+        LineageDirection::Upstream,
+        3,
+        &LineageConfig::default(),
+    );
+    let tree_stored =
+        format_lineage_tree(&node_stored, &store, LineageDirection::Upstream, 0, &opts);
+
+    // Make the equivalence non-vacuous: the stored store really did hydrate from the container.
+    assert!(
+        store.sidecar_reads() > 0,
+        "reloaded v19 store must read CA back from the sidecar for the query to see it"
+    );
+
+    // Inline query: materialise every column-analysis slot back into the graph (bodies stay
+    // in the container, so this isolates the CA representation) and re-run the same calls.
+    let flipped = store.hydrate_column_analysis_all().unwrap();
+    assert!(flipped > 0, "expected to flip Stored CA slots to inline");
+    let diag_inline = column_analysis_of_routine(&store, proc_idx, None).expect("inline diag");
+    let node_inline = lineage_table(
+        &store,
+        dst_idx,
+        LineageDirection::Upstream,
+        3,
+        &LineageConfig::default(),
+    );
+    let tree_inline =
+        format_lineage_tree(&node_inline, &store, LineageDirection::Upstream, 0, &opts);
+
+    assert_eq!(
+        serde_json::to_string(&diag_stored).unwrap(),
+        serde_json::to_string(&diag_inline).unwrap(),
+        "column diagnostics differ between sidecar-backed and inline representations"
+    );
+    assert_eq!(
+        tree_stored, tree_inline,
+        "lineage tree differs between sidecar-backed and inline representations"
+    );
+}
+
+/// §5.5 — the lineage hop filter decides connectivity from `read_tables` / `mapping_count`
+/// alone. Those are duplicated inline in the `Stored` slot precisely so this pass never
+/// touches the container (§5.2). Assert the inline accessors add zero sidecar reads, while
+/// still agreeing with the fully-hydrated payload.
+#[test]
+fn should_not_hydrate_for_lineage_hop_filter() {
+    use codeweb::graph::{AccessMode, Edge, Node};
+
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, mut project) = etl_project("hop-filter");
+    let store = project.load_store().unwrap();
+
+    let stored_edge = store
+        .graph()
+        .edge_indices()
+        .find(|&e| {
+            matches!(&store.graph()[e],
+                Edge::TableAccess { modes, column_analysis, .. }
+                    if modes.contains(AccessMode::Write) && column_analysis.is_stored())
+        })
+        .expect("etl corpus must flush at least one Stored write TableAccess slot");
+
+    let (slot_read_tables, slot_mapping_count) = match &store.graph()[stored_edge] {
+        Edge::TableAccess {
+            column_analysis, ..
+        } => {
+            assert!(
+                column_analysis.has_inline_read_tables(),
+                "Stored slot must carry inline read_tables for the filter"
+            );
+            let before = store.sidecar_reads();
+            let tables: Vec<String> = column_analysis
+                .read_tables_refs()
+                .map(|t| t.to_lowercase())
+                .collect();
+            let maps = column_analysis.mapping_count();
+            assert_eq!(
+                store.sidecar_reads(),
+                before,
+                "hop-filter inline accessors (read_tables_refs / mapping_count) must not hydrate (§5.2)"
+            );
+            assert!(
+                !tables.is_empty(),
+                "write edge read_tables must be populated inline"
+            );
+            (tables, maps)
+        }
+        _ => unreachable!(),
+    };
+
+    // The counter is real: hydrating the same edge does read the container.
+    let hydrated = store
+        .edge_column_analysis_or_empty(stored_edge)
+        .expect("hydrate stored CA");
+    assert!(
+        store.sidecar_reads() >= 1,
+        "edge_column_analysis must count a sidecar read"
+    );
+    assert_eq!(
+        hydrated.column_mappings.len(),
+        slot_mapping_count,
+        "inline mapping_count must match the sidecar payload length"
+    );
+    let (_, dst) = store.graph().edge_endpoints(stored_edge).unwrap();
+    assert!(
+        matches!(&store.graph()[dst], Node::Table { name, .. } if name == "dst_tbl"),
+        "sanity: write edge targets dst_tbl"
+    );
+    let hydrated_reads: Vec<String> = hydrated
+        .read_tables
+        .unwrap()
+        .into_iter()
+        .map(|t| t.to_lowercase())
+        .collect();
+    for t in &slot_read_tables {
+        assert!(
+            hydrated_reads.iter().any(|h| h == t),
+            "inline read_tables {t:?} missing from the hydrated payload"
+        );
+    }
+}
+
+/// §5.5 — a view `DependsOn` is stored as a bare `ColumnMappings` record (kind=3), not a
+/// full `ColumnAnalysis`: hydrating it yields only `column_mappings`, while the write
+/// `TableAccess` keeps the full analysis (insert/join/filters). The two record kinds must
+/// not be collapsed.
+#[test]
+fn should_split_view_dependency_as_column_mappings_record() {
+    use codeweb::graph::{AccessMode, Edge, Node};
+
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, mut project) = etl_project("view-split");
+    let store = project.load_store().unwrap();
+
+    let mut saw_view_dep = false;
+    let mut saw_full_write = false;
+
+    for e in store.graph().edge_indices() {
+        match &store.graph()[e] {
+            Edge::DependsOn {
+                column_analysis, ..
+            } if column_analysis.is_stored() => {
+                saw_view_dep = true;
+                assert_eq!(
+                    column_analysis.edge_kind_tag(),
+                    Some(11),
+                    "view slot must tag DependsOn (kind_tag 11 → RecordKind::ColumnMappings)"
+                );
+                let inline_maps = column_analysis.mapping_count();
+                let ca = store
+                    .edge_column_analysis_or_empty(e)
+                    .expect("hydrate view DependsOn");
+                assert!(
+                    !ca.column_mappings.is_empty(),
+                    "view DependsOn must carry column_mappings"
+                );
+                assert_eq!(
+                    ca.column_mappings.len(),
+                    inline_maps,
+                    "inline mapping_count must match the ColumnMappings record"
+                );
+                assert!(
+                    ca.join_conditions.is_empty()
+                        && ca.hard_filters.is_empty()
+                        && ca.insert_columns.is_empty()
+                        && ca.update_columns.is_empty(),
+                    "a ColumnMappings-only record must reconstruct empty for every other field, got {:?}",
+                    ca
+                );
+            }
+            Edge::TableAccess {
+                modes,
+                column_analysis,
+                ..
+            } if modes.contains(AccessMode::Write) && column_analysis.is_stored() => {
+                let (_, dst) = store.graph().edge_endpoints(e).unwrap();
+                if matches!(&store.graph()[dst], Node::Table { name, .. } if name == "dst_tbl") {
+                    saw_full_write = true;
+                    let ca = store
+                        .edge_column_analysis_or_empty(e)
+                        .expect("hydrate write TableAccess");
+                    assert!(
+                        !ca.insert_columns.is_empty(),
+                        "write edge must store the full ColumnAnalysis (insert_columns present)"
+                    );
+                    assert!(
+                        !ca.hard_filters.is_empty(),
+                        "write edge must store the full ColumnAnalysis (hard_filters present)"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_view_dep, "expected a Stored view DependsOn edge");
+    assert!(saw_full_write, "expected a Stored write TableAccess edge");
+}
+
+/// §5.5 — flushing column analysis into the records region must be deterministic: the same
+/// corpus analysed twice yields a byte-identical sidecar apart from the header generation
+/// field (mirrors the #175 builder-determinism guarantee, now extended to CA records).
+#[test]
+fn should_produce_identical_records_bytes_for_repeated_builds() {
+    use codeweb::graph::sidecar::records_sidecar_path;
+
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let records_of = |tag: &str| -> (Vec<u8>, u32) {
+        let (_tmp, mut project) = etl_project(tag);
+        let store_path = project.store_path();
+        let record_count = project
+            .load_store()
+            .unwrap()
+            .sidecar_meta()
+            .map(|m| m.record_count)
+            .unwrap_or(0);
+        let mut bytes =
+            fs::read(records_sidecar_path(&store_path)).expect("records sidecar exists");
+        // Zero out the generation field (header bytes 16..24) — the only intended variance.
+        for b in bytes[16..24].iter_mut() {
+            *b = 0;
+        }
+        assert!(
+            bytes.len() > 64,
+            "records file must carry a header + region"
+        );
+        (bytes, record_count)
+    };
+
+    // Same project name so no identity can leak into the comparison.
+    let (a, rc_a) = records_of("rebuild");
+    let (b, rc_b) = records_of("rebuild");
+
+    assert_eq!(
+        rc_a, rc_b,
+        "record count must be stable across identical builds"
+    );
+    assert!(
+        rc_a > 0,
+        "4c-1 must have written CA records into the container"
+    );
+    assert_eq!(
+        a, b,
+        "records region (excluding header generation) must be byte-identical across repeated builds"
+    );
 }
