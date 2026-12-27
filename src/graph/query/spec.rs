@@ -353,7 +353,7 @@ mod tests {
                     file: make_file(),
                     line: 5,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 

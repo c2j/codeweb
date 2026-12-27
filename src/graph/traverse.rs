@@ -1363,7 +1363,7 @@ mod tests {
             modes: crate::graph::AccessMode::Read,
             write_kinds: std::collections::HashSet::new(),
             location: loc_in(file),
-            column_analysis: None,
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
         }
     }
 
@@ -1470,7 +1470,7 @@ mod tests {
                 flow_kind: crate::graph::DataFlowKind::DmlAccess,
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
                 location: make_loc(),
             },
         );
@@ -1578,7 +1578,7 @@ mod tests {
             table,
             crate::graph::Edge::DependsOn {
                 location: loc_in("view.sql"),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -1607,7 +1607,7 @@ mod tests {
                 flow_kind: crate::graph::DataFlowKind::DmlAccess,
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
                 location: make_loc(),
             },
         );
@@ -1658,7 +1658,7 @@ mod tests {
                 flow_kind: crate::graph::DataFlowKind::DmlAccess,
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
                 location: make_loc(),
             },
         );
@@ -1669,7 +1669,7 @@ mod tests {
                 flow_kind: crate::graph::DataFlowKind::DmlAccess,
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
                 location: make_loc(),
             },
         );
@@ -1711,7 +1711,7 @@ mod tests {
                 flow_kind: crate::graph::DataFlowKind::DmlAccess,
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
                 location: make_loc(),
             },
         );
@@ -1730,7 +1730,7 @@ mod tests {
             table,
             crate::graph::Edge::DependsOn {
                 location: make_loc(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -1774,7 +1774,7 @@ mod tests {
                 flow_kind: crate::graph::DataFlowKind::DmlAccess,
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
                 location: make_loc(),
             },
         );
@@ -1876,7 +1876,7 @@ mod tests {
             table,
             crate::graph::Edge::DependsOn {
                 location: make_loc(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         assert_eq!(

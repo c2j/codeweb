@@ -57,7 +57,12 @@ const STORE_MAGIC: [u8; 9] = *b"CWEBSTORE";
 /// `GraphStore` gains the `sidecar` binding, so procedure bodies live in the
 /// `.codeweb/store.bincode.records` container instead of in the graph segment
 /// (issue #202 Tier 4 4b-2). v17 stores are rejected (re-analyze to rebuild).
-pub const STORE_VERSION: u32 = 18;
+/// v19: `Edge::TableAccess`/`Edge::DependsOn` carry `column_analysis` as a
+/// `ColumnDataSlot` instead of `Option<Box<ColumnAnalysis>>` (issue #202 Tier 4 4c-1).
+/// The bincode variant encoding changes the graph segment's byte layout, so v18 stores
+/// are rejected (re-analyze to rebuild). In 4c-1 the slot is still always `Inline`, so
+/// the payload moves to the records container only in a later stage.
+pub const STORE_VERSION: u32 = 19;
 /// Age a `.codeweb/*.tmp` must exceed before `save_bincode` sweeps it. Generous on
 /// purpose: a save of the 14.6k-file corpus takes seconds, and deleting a tmp that is
 /// still being renamed would turn another process's healthy save into a failure.
@@ -3145,7 +3150,7 @@ mod tests {
                     file: std::sync::Arc::new(std::path::PathBuf::from("a.sql")),
                     line: 5,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -3202,7 +3207,7 @@ mod tests {
                     file: std::sync::Arc::new(std::path::PathBuf::from("a.sql")),
                     line: 5,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -4402,7 +4407,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -4730,7 +4735,7 @@ mod tests {
                     file: std::sync::Arc::new(std::path::PathBuf::from("lineage/excel")),
                     line: 0,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         let store_b = GraphStore::from_graph("cgef-import", graph_b);
@@ -5070,7 +5075,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         let store_a = GraphStore::from_graph("a", graph_a);
@@ -5099,7 +5104,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         let store_b = GraphStore::from_graph("b", graph_b);
@@ -5284,7 +5289,7 @@ mod tests {
                         modes,
                         write_kinds: std::collections::HashSet::new(),
                         location: loc.clone(),
-                        column_analysis: None,
+                        column_analysis: crate::graph::ColumnDataSlot::Empty,
                     },
                 );
             }
@@ -5363,7 +5368,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         let store_a = GraphStore::from_graph("a", graph_a);
@@ -7767,7 +7772,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: wk.clone(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -7778,7 +7783,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: wk,
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -7792,7 +7797,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: wk2.clone(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -7803,7 +7808,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: wk2,
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -7815,7 +7820,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -7924,7 +7929,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -8100,8 +8105,8 @@ mod tests {
     #[test]
     fn should_skip_derived_graph_indexes_on_disk_and_rebuild_on_load() {
         assert_eq!(
-            STORE_VERSION, 18,
-            "Tier 4 4b-2 moves body_sql to the records sidecar and bumps STORE_VERSION to 18"
+            STORE_VERSION, 19,
+            "Tier 4 4c-1 puts Edge column_analysis in a ColumnDataSlot and bumps STORE_VERSION to 19"
         );
 
         let dir = TempDir::new().unwrap();
@@ -8155,7 +8160,7 @@ mod tests {
                     file: std::sync::Arc::new(PathBuf::from("sales.sql")),
                     line: 12,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -8322,7 +8327,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: HashSet::new(),
                 location: loc_b.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -8348,7 +8353,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: HashSet::new(),
                 location: loc_a.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 

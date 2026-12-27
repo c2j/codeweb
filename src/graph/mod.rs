@@ -656,6 +656,76 @@ impl ColumnDataSlot {
     pub fn is_stored(&self) -> bool {
         matches!(self, Self::Stored { .. })
     }
+
+    /// The inline analysis as an owned `Option<Box<ColumnAnalysis>>`, for export DTOs and
+    /// merge accumulators still shaped that way. `Empty` yields `None`; a `Stored` slot
+    /// also yields `None` because its bytes are not in the graph — callers on a persisted
+    /// store hydrate through `GraphStore` first (4c-1 keeps every slot `Inline`).
+    pub fn to_owned_option(&self) -> Option<Box<ColumnAnalysis>> {
+        self.as_inline().map(|analysis| Box::new(analysis.clone()))
+    }
+}
+
+/// `None` → `Empty`, `Some(b)` → `Inline(b)`. Lets builders that already produce the
+/// pre-4c `Option<Box<ColumnAnalysis>>` hand their value over with `.into()` instead of
+/// rewriting every branch.
+impl From<Option<Box<ColumnAnalysis>>> for ColumnDataSlot {
+    fn from(option: Option<Box<ColumnAnalysis>>) -> Self {
+        match option {
+            None => Self::Empty,
+            Some(analysis) => Self::Inline(analysis),
+        }
+    }
+}
+
+impl From<ColumnAnalysis> for ColumnDataSlot {
+    fn from(analysis: ColumnAnalysis) -> Self {
+        Self::Inline(Box::new(analysis))
+    }
+}
+
+/// Serde bridge keeping the two on-disk shapes `column_analysis` has to serve, exactly
+/// mirroring [`body_sql_slot_serde`] for `body_sql`.
+///
+/// JSON (`is_human_readable() == true`) keeps the pre-4c `Option` shape — `null` for
+/// `Empty`, the bare analysis object for `Inline` — so existing export consumers read it
+/// unchanged; a `Stored` slot has no object to show (its bytes are in a file JSON cannot
+/// reference) so exporting one fails loudly and callers hydrate first. bincode 1.3.3
+/// reports `false` and gets the derived variant encoding (the change that bumps
+/// `STORE_VERSION`).
+mod column_data_slot_serde {
+    use super::{ColumnAnalysis, ColumnDataSlot};
+    use serde::{de::Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        slot: &ColumnDataSlot,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            match slot {
+                ColumnDataSlot::Empty => serializer.serialize_none(),
+                ColumnDataSlot::Inline(analysis) => analysis.serialize(serializer),
+                ColumnDataSlot::Stored { .. } => Err(serde::ser::Error::custom(
+                    "column_analysis is in the records sidecar; hydrate it before JSON export",
+                )),
+            }
+        } else {
+            slot.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ColumnDataSlot, D::Error> {
+        if deserializer.is_human_readable() {
+            Option::<ColumnAnalysis>::deserialize(deserializer).map(|option| match option {
+                None => ColumnDataSlot::Empty,
+                Some(analysis) => ColumnDataSlot::Inline(Box::new(analysis)),
+            })
+        } else {
+            ColumnDataSlot::deserialize(deserializer)
+        }
+    }
 }
 
 /// A node in the call graph.
@@ -1005,13 +1075,13 @@ pub enum Edge {
         #[serde(serialize_with = "serialize_sorted_write_kinds")]
         write_kinds: std::collections::HashSet<WriteKind>,
         location: SourceLocation,
-        #[serde(default)]
-        column_analysis: Option<Box<ColumnAnalysis>>,
+        #[serde(default, with = "column_data_slot_serde")]
+        column_analysis: ColumnDataSlot,
     },
     DependsOn {
         location: SourceLocation,
-        #[serde(default)]
-        column_analysis: Option<Box<ColumnAnalysis>>,
+        #[serde(default, with = "column_data_slot_serde")]
+        column_analysis: ColumnDataSlot,
     },
     ContainsRoutine,
     TriggersRoutine {
@@ -1400,11 +1470,11 @@ mod tests {
                 modes: AccessMode::Read,
                 write_kinds: HashSet::new(),
                 location: loc(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
             Edge::DependsOn {
                 location: loc(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
             Edge::ContainsRoutine,
             Edge::TriggersRoutine { location: loc() },
@@ -1440,14 +1510,83 @@ mod tests {
             modes: AccessMode::Read,
             write_kinds: HashSet::new(),
             location: loc(),
-            column_analysis: None,
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
         };
         let depends_on = Edge::DependsOn {
             location: loc(),
-            column_analysis: None,
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
         };
         assert_eq!(table_access.kind_tag(), 10);
         assert_eq!(depends_on.kind_tag(), 11);
+    }
+
+    /// 4c-1 保留 `Edge.column_analysis` 的人可读 JSON 形状，与旧的
+    /// `Option<Box<ColumnAnalysis>>` 完全一致：`Empty` → `null`，`Inline` → 裸对象。
+    /// store 的 JSON 格式（`save_json`/`load_json`）直接序列化 `Edge`，所以「行为不变」这条
+    /// 论断正落在这个接缝上；`Stored` 的字节在 records 容器里、JSON 无法引用，必须显式报错
+    /// 而非静默降级成 `null`。镜像 `guard_body_sql_slot_variant_indices` 里的 JSON 裸数组断言。
+    #[test]
+    fn should_keep_column_data_slot_human_readable_shape_bare_object() {
+        let loc = || SourceLocation {
+            file: Arc::new(PathBuf::from("a.sql")),
+            line: 1,
+        };
+        let empty = Edge::DependsOn {
+            location: loc(),
+            column_analysis: ColumnDataSlot::Empty,
+        };
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(
+            json.contains(r#""column_analysis":null"#),
+            "Empty 不再序列化成 null：{}",
+            json
+        );
+
+        let inline = Edge::TableAccess {
+            flow_kind: DataFlowKind::DmlAccess,
+            modes: AccessMode::Read,
+            write_kinds: HashSet::new(),
+            location: loc(),
+            column_analysis: ColumnDataSlot::Inline(Box::<ColumnAnalysis>::default()),
+        };
+        let json = serde_json::to_string(&inline).unwrap();
+        assert!(
+            json.contains(r#""column_analysis":{"#),
+            "Inline 不再是裸对象：{}",
+            json
+        );
+        assert!(
+            !json.contains(r#""Inline""#) && !json.contains(r#""Stored""#),
+            "JSON 泄漏了内部枚举判别名：{}",
+            json
+        );
+
+        // 过桥往返：裸对象读回仍是 Inline，null 读回仍是 Empty。
+        let back: Edge = serde_json::from_str(&json).unwrap();
+        assert!(
+            matches!(
+                back,
+                Edge::TableAccess {
+                    column_analysis: ColumnDataSlot::Inline(_),
+                    ..
+                }
+            ),
+            "JSON 往返后 column_analysis 不再是 Inline"
+        );
+
+        let stored = Edge::DependsOn {
+            location: loc(),
+            column_analysis: ColumnDataSlot::Stored {
+                sidecar: sidecar::SidecarRef { offset: 0, len: 8 },
+                mapping_count: 1,
+                edge_kind_tag: 11,
+                read_tables: Box::new([]),
+            },
+        };
+        assert!(
+            serde_json::to_string(&stored).is_err(),
+            "Stored 槽位必须拒绝直接 JSON 导出，而不是静默写成 null"
+        );
     }
 
     #[test]
@@ -1575,7 +1714,7 @@ mod tests {
                 file: Arc::new(PathBuf::from("t.sql")),
                 line: 1,
             },
-            column_analysis: None,
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
         };
 
         let json = serde_json::to_string(&edge).unwrap();

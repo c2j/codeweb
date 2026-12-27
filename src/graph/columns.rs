@@ -285,7 +285,7 @@ fn collect_diagnostics(
         for dir in [Direction::Outgoing, Direction::Incoming] {
             for edge_ref in graph.edges_directed(routine, dir) {
                 let Edge::TableAccess {
-                    column_analysis: Some(analysis),
+                    column_analysis: crate::graph::ColumnDataSlot::Inline(analysis),
                     location,
                     ..
                 } = edge_ref.weight()
@@ -975,7 +975,7 @@ mod tests {
                     modes: AccessMode::Read,
                     write_kinds: Default::default(),
                     location: loc(),
-                    column_analysis: Some(Box::new(analysis)),
+                    column_analysis: crate::graph::ColumnDataSlot::Inline(Box::new(analysis)),
                 },
             );
         }

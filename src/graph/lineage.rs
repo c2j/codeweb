@@ -312,7 +312,7 @@ pub fn classify_edge_role(
             if !modes.contains(AccessMode::Write) || !produces_columns(write_kinds) {
                 continue;
             }
-            if let Some(a) = column_analysis {
+            if let Some(a) = column_analysis.as_inline() {
                 if !a.column_mappings.is_empty() {
                     has_column_data = true;
                     mappings.extend(a.column_mappings.iter().cloned());
@@ -323,7 +323,7 @@ pub fn classify_edge_role(
     // View case: DependsOn edges (view → base = origin) carry the view column mappings.
     for edge_ref in graph.edges_connecting(connector_idx, origin) {
         if let Edge::DependsOn {
-            column_analysis: Some(a),
+            column_analysis: crate::graph::ColumnDataSlot::Inline(a),
             ..
         } = edge_ref.weight()
         {
@@ -452,9 +452,7 @@ fn build_table_lineage(
             }
             if modes.contains(AccessMode::Write)
                 && produces_columns(write_kinds)
-                && column_analysis
-                    .as_ref()
-                    .is_none_or(|a| a.column_mappings.is_empty())
+                && column_analysis.mapping_count() == 0
             {
                 edges_without_column_data += 1;
             }
@@ -475,7 +473,7 @@ fn build_table_lineage(
         for edge_ref in graph.edges_connecting(routine_idx, idx) {
             if let Edge::TableAccess {
                 modes,
-                column_analysis: Some(a),
+                column_analysis: crate::graph::ColumnDataSlot::Inline(a),
                 ..
             } = edge_ref.weight()
             {
@@ -515,7 +513,7 @@ fn build_table_lineage(
                             // cursor/record chain, which puts `idx` in the write edge's
                             // resolved read_tables.
                             LineageDirection::Downstream => column_analysis
-                                .as_ref()
+                                .as_inline()
                                 .and_then(|a| a.read_tables.as_ref())
                                 .is_some_and(|rt| {
                                     rt.iter().any(|t| t.eq_ignore_ascii_case(&idx_name))
@@ -1117,7 +1115,7 @@ fn transform_summary(graph: &CodeGraph, routine: NodeIndex, node_idx: NodeIndex)
     for edge_ref in graph.edges_connecting(routine, node_idx) {
         if let Edge::TableAccess {
             modes,
-            column_analysis: Some(a),
+            column_analysis: crate::graph::ColumnDataSlot::Inline(a),
             ..
         } = edge_ref.weight()
         {
@@ -1483,7 +1481,7 @@ fn mappings_of_routine(graph: &CodeGraph, routine: NodeIndex) -> Vec<ColumnMappi
     for dir in [Direction::Outgoing, Direction::Incoming] {
         for edge_ref in graph.edges_directed(routine, dir) {
             if let Edge::TableAccess {
-                column_analysis: Some(analysis),
+                column_analysis: crate::graph::ColumnDataSlot::Inline(analysis),
                 ..
             } = edge_ref.weight()
             {
@@ -1747,7 +1745,7 @@ fn lineage_column_inner(
         LineageDirection::Upstream => {
             for edge_ref in graph.edges_directed(table_idx, Direction::Outgoing) {
                 if let Edge::DependsOn {
-                    column_analysis: Some(analysis),
+                    column_analysis: crate::graph::ColumnDataSlot::Inline(analysis),
                     ..
                 } = edge_ref.weight()
                 {
@@ -1790,7 +1788,7 @@ fn lineage_column_inner(
         LineageDirection::Downstream => {
             for edge_ref in graph.edges_directed(table_idx, Direction::Incoming) {
                 if let Edge::DependsOn {
-                    column_analysis: Some(analysis),
+                    column_analysis: crate::graph::ColumnDataSlot::Inline(analysis),
                     ..
                 } = edge_ref.weight()
                 {
@@ -2217,7 +2215,7 @@ mod tests {
                 modes: AccessMode::Write,
                 write_kinds: write_kinds.iter().copied().collect(),
                 location: loc(),
-                column_analysis: Some(Box::new(ColumnAnalysis {
+                column_analysis: crate::graph::ColumnDataSlot::Inline(Box::new(ColumnAnalysis {
                     alias_map: BTreeMap::new(),
                     column_refs: Vec::new(),
                     join_conditions: Vec::new(),
@@ -2388,9 +2386,9 @@ mod tests {
             base,
             Edge::DependsOn {
                 location: loc(),
-                column_analysis: Some(column_analysis(vec![target_mapping(
-                    "v_q", "x", "base_t", "a",
-                )])),
+                column_analysis: crate::graph::ColumnDataSlot::Inline(column_analysis(vec![
+                    target_mapping("v_q", "x", "base_t", "a"),
+                ])),
             },
         );
 

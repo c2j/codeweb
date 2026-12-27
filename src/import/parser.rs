@@ -633,12 +633,12 @@ impl CgefParser {
                     modes,
                     write_kinds,
                     location: location.unwrap_or_else(dummy_location),
-                    column_analysis: None,
+                    column_analysis: crate::graph::ColumnDataSlot::Empty,
                 })
             }
             "depends_on" => Ok(Edge::DependsOn {
                 location: location.unwrap_or_else(dummy_location),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             }),
             "contains_routine" => Ok(Edge::ContainsRoutine),
             "triggers_routine" => Ok(Edge::TriggersRoutine {
