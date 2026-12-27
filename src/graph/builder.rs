@@ -3,7 +3,7 @@ use crate::graph::key::NodeKey;
 use crate::graph::store::GraphStore;
 use crate::graph::{
     determine_call_scope, extract_routine_id, AccessMode, BodySqlSlot, CallScope, CodeGraph,
-    DataFlowKind, Edge, Node, RoutineId, RoutineKind, SourceLocation,
+    ColumnDataSlot, DataFlowKind, Edge, Node, RoutineId, RoutineKind, SourceLocation,
 };
 use crate::graph::{ColumnSummary, DistributeInfo, IndexConstraint, PartitionInfo};
 use crate::parser::{
@@ -764,7 +764,7 @@ impl GraphBuilder {
     pub fn finalize_graph(ctx: &mut GraphBuildContext) {
         Self::dedup_table_view_nodes(&mut ctx.graph);
         apply_deferred_column_comments(ctx);
-        Self::merge_table_access_edges(&mut ctx.graph);
+        Self::merge_table_access_edges(&mut ctx.graph, &|_| None);
         Self::resolve_unresolved_nodes(&mut ctx.graph);
         // Must run last: rewiring in the earlier passes can append a second copy
         // of an edge that already existed.
@@ -4443,11 +4443,22 @@ impl GraphBuilder {
         }
     }
 
-    fn merge_table_access_edges(graph: &mut CodeGraph) {
+    /// Union the per-statement `ColumnAnalysis` of duplicate `TableAccess` edges sharing a
+    /// `(src, dst, flow_kind)` key.
+    ///
+    /// `hydrate` reconstructs a `Stored` operand's full analysis from a sidecar (4c-2 build-time
+    /// spill), grafting `read_tables` back so the #147 tri-state survives. `Inline` operands are
+    /// borrowed, not cloned, so the all-resident build path keeps its old shape; a build that has
+    /// not spilled yet passes a provider returning `None` and the union reads the inline slots.
+    fn merge_table_access_edges(
+        graph: &mut CodeGraph,
+        hydrate: &dyn Fn(petgraph::graph::EdgeIndex) -> Option<crate::parser::ColumnAnalysis>,
+    ) {
         use crate::parser::{
             ColumnAnalysis, ColumnMapping, ColumnRef, CrossTableEquality, EnumMapping, HardFilter,
             InsertColumnInfo, JoinCondition, SelectIntoMapping, UpdateColumnInfo,
         };
+        use std::borrow::Cow;
 
         struct ColumnAnalysisMergeSets {
             column_mappings: HashSet<ColumnMapping>,
@@ -4515,7 +4526,11 @@ impl GraphBuilder {
                 (
                     *modes,
                     write_kinds.clone(),
-                    column_analysis.to_owned_option(),
+                    match column_analysis {
+                        ColumnDataSlot::Inline(a) => Some(Box::new((**a).clone())),
+                        ColumnDataSlot::Stored { .. } => hydrate(keep).map(Box::new),
+                        ColumnDataSlot::Empty => None,
+                    },
                 )
             } else {
                 continue;
@@ -4543,7 +4558,12 @@ impl GraphBuilder {
                     // alias_map extend (first-wins on key collision), so statements that
                     // write the same table with distinct filters/joins don't lose all but
                     // the first statement's diagnostics.
-                    if let Some(ca) = column_analysis.as_inline() {
+                    let ca = match column_analysis {
+                        ColumnDataSlot::Inline(a) => Some(Cow::Borrowed(&**a)),
+                        ColumnDataSlot::Stored { .. } => hydrate(remove_idx).map(Cow::Owned),
+                        ColumnDataSlot::Empty => None,
+                    };
+                    if let Some(ca) = ca {
                         match &mut merged_col {
                             Some(m) => {
                                 let sets = merge_sets.get_or_insert_with(|| {
@@ -4613,7 +4633,7 @@ impl GraphBuilder {
                                         .or_insert_with(|| table.clone());
                                 }
                             }
-                            None => merged_col = Some(Box::new(ca.clone())),
+                            None => merged_col = Some(Box::new(ca.into_owned())),
                         }
                     }
                 }
@@ -6168,7 +6188,7 @@ mod tests {
         }
         assert_eq!(graph.edge_count(), 16);
 
-        GraphBuilder::merge_table_access_edges(&mut graph);
+        GraphBuilder::merge_table_access_edges(&mut graph, &|_| None);
 
         let mut seen: HashSet<(petgraph::graph::NodeIndex, petgraph::graph::NodeIndex)> =
             HashSet::new();
@@ -6190,6 +6210,259 @@ mod tests {
             seen.len()
         );
         assert_eq!(graph.edge_count(), 8);
+    }
+
+    /// PR #210 review note #4: `merge_table_access_edges` read its operands through
+    /// `as_inline()`, so a `Stored` operand's analysis silently dropped out of the union.
+    /// The merge is now hydrate-aware — `Stored` operands reconstruct through the injected
+    /// provider — and every union result must equal the all-`Inline` twin's, field for
+    /// field, including the #147 `read_tables` tri-state and alias first-wins.
+    #[test]
+    fn should_merge_sidecar_backed_stored_operands() {
+        use crate::graph::sidecar::SidecarRef;
+        use crate::graph::{AccessMode, CodeGraph, ColumnDataSlot, DataFlowKind, SourceLocation};
+        use crate::parser::{ColumnAnalysis, FilterOperator, FilterValue, HardFilter, TableAlias};
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        fn filter(column: &str, value: i64) -> HardFilter {
+            HardFilter {
+                table: None,
+                column: column.to_string(),
+                operator: FilterOperator::Eq,
+                value: FilterValue::Integer(value),
+                transform: None,
+            }
+        }
+
+        fn analysis(
+            hard_filters: Vec<HardFilter>,
+            read_tables: Option<Vec<String>>,
+            aliases: &[(&str, &str)],
+        ) -> ColumnAnalysis {
+            let mut a = ColumnAnalysis {
+                hard_filters,
+                read_tables,
+                ..Default::default()
+            };
+            a.alias_map = aliases
+                .iter()
+                .map(|(alias, table)| {
+                    (
+                        alias.to_string(),
+                        TableAlias {
+                            schema: None,
+                            table: table.to_string(),
+                        },
+                    )
+                })
+                .collect();
+            a
+        }
+
+        let keep1 = analysis(
+            vec![filter("col", 1), filter("dup", 9)],
+            Some(vec!["s".into()]),
+            &[("x", "A")],
+        );
+        let rem1 = analysis(
+            vec![filter("col", 2), filter("dup", 9)],
+            Some(vec!["u".into()]),
+            &[("x", "B"), ("y", "C")],
+        );
+        // Pre-#147 shape: `read_tables: None` stays `Inline` even on a spilled store
+        // (only populated slots convert), so group 2 exercises mixed operands.
+        let keep2 = analysis(vec![filter("tri", 3)], None, &[]);
+        let rem2 = analysis(vec![], Some(vec![]), &[]);
+        let keep3 = analysis(vec![filter("a", 1)], Some(vec![]), &[]);
+        let rem3 = analysis(vec![filter("a", 1), filter("b", 2)], Some(vec![]), &[]);
+        let fixtures = [(keep1, rem1), (keep2, rem2), (keep3, rem3)];
+
+        fn build_graph(
+            fixtures: &[(ColumnAnalysis, ColumnAnalysis)],
+            stored: bool,
+        ) -> (
+            CodeGraph,
+            Vec<petgraph::graph::NodeIndex>,
+            HashMap<petgraph::graph::EdgeIndex, ColumnAnalysis>,
+        ) {
+            let file = Arc::new(PathBuf::from("t.sql"));
+            let mut graph = CodeGraph::new();
+            let proc = graph.add_node(Node::Unresolved {
+                raw_expr: Box::new("p".to_string()),
+                context: Box::new("test".to_string()),
+            });
+            let mut dsts = Vec::new();
+            let mut provider_map = HashMap::new();
+            for (g, (keep, rem)) in fixtures.iter().enumerate() {
+                let dst = graph.add_node(Node::Unresolved {
+                    raw_expr: Box::new(format!("t{g}")),
+                    context: Box::new("test".to_string()),
+                });
+                dsts.push(dst);
+                for (ca, mode, line) in [
+                    (keep, AccessMode::Read, 2 * g),
+                    (rem, AccessMode::Write, 2 * g + 1),
+                ] {
+                    let spill = stored && ca.read_tables.is_some();
+                    let slot = if spill {
+                        ColumnDataSlot::stored_from_inline(
+                            SidecarRef {
+                                offset: line as u64,
+                                len: 1,
+                            },
+                            ca,
+                            10, // Edge::TableAccess kind tag
+                        )
+                    } else {
+                        ColumnDataSlot::Inline(Box::new(ca.clone()))
+                    };
+                    let edge = graph.add_edge(
+                        proc,
+                        dst,
+                        Edge::TableAccess {
+                            flow_kind: DataFlowKind::DmlAccess,
+                            modes: mode,
+                            write_kinds: HashSet::new(),
+                            location: SourceLocation {
+                                file: file.clone(),
+                                line,
+                            },
+                            column_analysis: slot,
+                        },
+                    );
+                    if spill {
+                        provider_map.insert(edge, ca.clone());
+                    }
+                }
+            }
+            (graph, dsts, provider_map)
+        }
+
+        let (mut graph_inline, dsts_inline, _) = build_graph(&fixtures, false);
+        let (mut graph_stored, dsts_stored, provider_map) = build_graph(&fixtures, true);
+        assert_eq!(
+            graph_stored.edge_count(),
+            6,
+            "fixture: three 2-edge groups per (proc, table, flow_kind) key"
+        );
+        assert_eq!(
+            provider_map.len(),
+            5,
+            "only analyses with populated read_tables spill; keep2 stays Inline"
+        );
+
+        GraphBuilder::merge_table_access_edges(&mut graph_inline, &|_| None);
+        GraphBuilder::merge_table_access_edges(&mut graph_stored, &|e| {
+            provider_map.get(&e).cloned()
+        });
+
+        fn merged(graph: &CodeGraph, dst: petgraph::graph::NodeIndex) -> &ColumnAnalysis {
+            let mut found: Option<&ColumnAnalysis> = None;
+            for e in graph.edge_indices() {
+                let (_src, d) = graph.edge_endpoints(e).unwrap();
+                if d != dst {
+                    continue;
+                }
+                assert!(
+                    found.is_none(),
+                    "group to {dst:?} must collapse to exactly one edge"
+                );
+                match &graph[e] {
+                    Edge::TableAccess {
+                        modes,
+                        column_analysis,
+                        ..
+                    } => {
+                        assert!(
+                            modes.contains(AccessMode::Read) && modes.contains(AccessMode::Write),
+                            "modes must union across the merged group"
+                        );
+                        match column_analysis {
+                            ColumnDataSlot::Inline(a) => found = Some(a),
+                            other => {
+                                panic!("merge result must be materialized Inline, got {other:?}")
+                            }
+                        }
+                    }
+                    other => panic!("expected only TableAccess edges, got {other:?}"),
+                }
+            }
+            found.expect("surviving merged edge missing")
+        }
+
+        for (label, graph, dsts) in [
+            ("inline", &graph_inline, &dsts_inline),
+            ("stored", &graph_stored, &dsts_stored),
+        ] {
+            assert_eq!(
+                graph.edge_count(),
+                3,
+                "{label}: each group collapses to one edge"
+            );
+
+            let g1 = merged(graph, dsts[0]);
+            let filters1: HashSet<&HardFilter> = g1.hard_filters.iter().collect();
+            assert_eq!(
+                filters1.len(),
+                3,
+                "{label}: overlapping filters must dedup to {{col=1, col=2, dup=9}}, got {:?}",
+                g1.hard_filters
+            );
+            assert!(filters1.contains(&filter("col", 1)), "{label}: keep filter");
+            assert!(
+                filters1.contains(&filter("col", 2)),
+                "{label}: remove filter must not be dropped from {label} graph"
+            );
+            assert!(
+                filters1.contains(&filter("dup", 9)),
+                "{label}: shared filter"
+            );
+            assert_eq!(
+                g1.read_tables,
+                Some(vec!["s".to_string(), "u".to_string()]),
+                "{label}: read_tables union must be keep-then-remove order"
+            );
+            assert_eq!(
+                g1.alias_map.get("x"),
+                Some(&TableAlias {
+                    schema: None,
+                    table: "A".into()
+                }),
+                "{label}: alias_map must stay first-wins"
+            );
+            assert_eq!(
+                g1.alias_map.get("y"),
+                Some(&TableAlias {
+                    schema: None,
+                    table: "C".into()
+                }),
+                "{label}: the remove operand's aliases must survive the union"
+            );
+
+            let g2 = merged(graph, dsts[1]);
+            assert_eq!(
+                g2.hard_filters,
+                vec![filter("tri", 3)],
+                "{label}: keep's filter must survive the mixed merge"
+            );
+            assert_eq!(
+                g2.read_tables,
+                Some(vec![]),
+                "{label}: hydrated Some(empty) must not degrade to the pre-#147 None fallback"
+            );
+
+            let g3 = merged(graph, dsts[2]);
+            let filters3: HashSet<&HardFilter> = g3.hard_filters.iter().collect();
+            assert_eq!(
+                filters3.len(),
+                2,
+                "{label}: dedup across hydrated operands, got {:?}",
+                g3.hard_filters
+            );
+            assert!(filters3.contains(&filter("a", 1)), "{label}: shared filter");
+            assert!(filters3.contains(&filter("b", 2)), "{label}: extra filter");
+        }
     }
 
     /// 方案A (issue #165): merged TableAccess edges must UNION diagnostic fields,
@@ -10894,7 +11167,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
             );
         }
 
-        GraphBuilder::merge_table_access_edges(&mut graph);
+        GraphBuilder::merge_table_access_edges(&mut graph, &|_| None);
 
         assert_eq!(graph.edge_count(), 1);
         let edge = graph.edge_weights().next().unwrap();
