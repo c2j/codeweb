@@ -2188,6 +2188,10 @@ fn cmd_stats(project: &Path) -> Result<()> {
     let mut proj = project::Project::find(project)?;
     let store = proj.load_store()?;
     let stats = store.stats();
+    // Tier 4 §4.6: the deep records-region digest check. It rehashes the whole container,
+    // so it runs only for a human invoking `stats`, never on load (open already did the
+    // O(1) header check). Captured here so the store borrow ends before `proj` is reused.
+    let records_digest = store.verify_records_digest()?;
 
     println_stdout!("Project: {}", proj.name());
     println_stdout!();
@@ -2229,6 +2233,25 @@ fn cmd_stats(project: &Path) -> Result<()> {
     println_stdout!();
     println_stdout!("  {:>12}  edges", stats.edges,);
     println_stdout!("  {:>12}  files", stats.files,);
+    // Tier 4 §4.3-4: these three come from the slot headers, not from hydrating bodies.
+    if stats.bodies > 0 {
+        println_stdout!();
+        println_stdout!("  {:>12}  routine bodies", stats.bodies);
+        println_stdout!("  {:>12}  body sql fragments", stats.body_fragments);
+        println_stdout!("  {:>12}  body sql bytes", stats.body_bytes);
+    }
+
+    // Tier 4 §4.6: the deep records-region digest check. It rehashes the whole container,
+    // so it runs only for a human invoking `stats`, never on load (open already did the
+    // O(1) header check). Absent when there is no container.
+    match records_digest {
+        Some(true) => println_stdout!("  {:>12}  records digest", "OK"),
+        Some(false) => println_stdout!(
+            "  {:>12}  records digest — MISMATCH (re-run codeweb analyze -p <root>)",
+            "CORRUPT"
+        ),
+        None => {}
+    }
 
     Ok(())
 }

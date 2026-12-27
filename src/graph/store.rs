@@ -354,11 +354,11 @@ impl GraphStore {
     /// Body texts the eager indexes are built from (§4.2: indexing happens before the
     /// flush, so the slots still hold their fragments).
     ///
-    /// Every caller either builds a graph from a parse (`from_graph`, where nothing is
-    /// flushed yet) or hydrates first (`rebuild_secondary_indexes`,
-    /// `ensure_consistency_with_progress`); the incremental path reuses
-    /// `PreservedSqlIndexes` keyed by `NodeKey` instead of re-deriving. A stored slot
-    /// reaching here would silently shrink the index, so debug builds say so loudly.
+    /// Reached only with a `None` `streamed` argument — i.e. `from_graph` (nothing flushed
+    /// yet), the incremental reindex of freshly-parsed nodes, and the `build_*_index`
+    /// wrappers those share. A streamed rebuild instead passes `Some(fragments)` pulled from
+    /// the container scan, so it never hits this fallback with a stored slot. A stored slot
+    /// reaching *here* would silently shrink the index, so debug builds say so loudly.
     fn indexable_body_texts(slot: &BodySqlSlot) -> Vec<&str> {
         debug_assert!(
             !slot.is_stored(),
@@ -372,10 +372,24 @@ impl GraphStore {
         }
     }
 
+    /// Body texts for the indexers, from a streamed record when the caller is walking the
+    /// container (`rebuild_sql_indexes_streamed`), else from the inline slot. Keeping the
+    /// two paths in one function is what lets a streamed rebuild reproduce the exact
+    /// per-key insert order of a fully-hydrated one.
+    fn body_texts_for_index<'f>(
+        slot: &'f BodySqlSlot,
+        streamed: Option<&'f Vec<ProcedureBodySql>>,
+    ) -> Vec<&'f str> {
+        match streamed {
+            Some(fragments) => fragments.iter().map(|s| s.sql_text.as_str()).collect(),
+            None => Self::indexable_body_texts(slot),
+        }
+    }
+
     fn build_sql_fingerprint_index(graph: &CodeGraph) -> HashMap<String, Vec<(NodeIndex, String)>> {
         let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
         for idx in graph.node_indices() {
-            Self::index_sql_fingerprint_for_node(graph, idx, &mut index);
+            Self::index_sql_fingerprint_for_node(graph, idx, &mut index, None);
         }
         index
     }
@@ -384,6 +398,7 @@ impl GraphStore {
         graph: &CodeGraph,
         idx: NodeIndex,
         index: &mut HashMap<String, Vec<(NodeIndex, String)>>,
+        streamed: Option<&Vec<ProcedureBodySql>>,
     ) {
         match &graph[idx] {
             Node::MappedStatement {
@@ -418,7 +433,7 @@ impl GraphStore {
                     return;
                 }
                 let display_key = format!("proc:{}", id);
-                for sql_text in Self::indexable_body_texts(body_sql) {
+                for sql_text in Self::body_texts_for_index(body_sql, streamed) {
                     let fp = sql_match::sql_fingerprint(sql_text);
                     index
                         .entry(fp)
@@ -431,7 +446,7 @@ impl GraphStore {
                     return;
                 }
                 let display_key = format!("func:{}", id);
-                for sql_text in Self::indexable_body_texts(body_sql) {
+                for sql_text in Self::body_texts_for_index(body_sql, streamed) {
                     let fp = sql_match::sql_fingerprint(sql_text);
                     index
                         .entry(fp)
@@ -446,7 +461,7 @@ impl GraphStore {
     fn build_lock_clause_index(graph: &CodeGraph) -> HashMap<String, Vec<(NodeIndex, String)>> {
         let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
         for idx in graph.node_indices() {
-            Self::index_lock_clause_for_node(graph, idx, &mut index);
+            Self::index_lock_clause_for_node(graph, idx, &mut index, None);
         }
         index
     }
@@ -455,6 +470,7 @@ impl GraphStore {
         graph: &CodeGraph,
         idx: NodeIndex,
         index: &mut HashMap<String, Vec<(NodeIndex, String)>>,
+        streamed: Option<&Vec<ProcedureBodySql>>,
     ) {
         let (display_key, sql_texts): (String, Vec<&str>) = match &graph[idx] {
             Node::MappedStatement {
@@ -481,12 +497,14 @@ impl GraphStore {
                 };
                 (format!("javasql:{}:{}", ctx, line), vec![sql_text.as_str()])
             }
-            Node::Procedure { id, body_sql, .. } => {
-                (format!("proc:{}", id), Self::indexable_body_texts(body_sql))
-            }
-            Node::Function { id, body_sql, .. } => {
-                (format!("func:{}", id), Self::indexable_body_texts(body_sql))
-            }
+            Node::Procedure { id, body_sql, .. } => (
+                format!("proc:{}", id),
+                Self::body_texts_for_index(body_sql, streamed),
+            ),
+            Node::Function { id, body_sql, .. } => (
+                format!("func:{}", id),
+                Self::body_texts_for_index(body_sql, streamed),
+            ),
             _ => return,
         };
         for sql in sql_texts {
@@ -786,11 +804,13 @@ impl GraphStore {
                             &store.graph,
                             idx,
                             &mut store.sql_fingerprint_index,
+                            None,
                         );
                         Self::index_lock_clause_for_node(
                             &store.graph,
                             idx,
                             &mut store.lock_clause_index,
+                            None,
                         );
                     }
                 }
@@ -866,9 +886,9 @@ impl GraphStore {
             return;
         }
         let expected = self.graph.node_count();
-        // Same reason as `rebuild_secondary_indexes`: the fingerprint and lock-clause
-        // indexes below are derived from body text.
-        self.hydrate_body_sql_for_reindex();
+        // The fingerprint and lock-clause indexes below are derived from body text; they
+        // are rebuilt by a single sequential scan (`rebuild_sql_indexes_streamed`) rather
+        // than by hydrating every body into an inline slot first.
 
         let pb = indicatif::ProgressBar::new(expected as u64);
         pb.set_style(
@@ -958,11 +978,8 @@ impl GraphStore {
                 .push(edge_idx);
         }
 
-        pb.set_message("fingerprint index...");
-        self.sql_fingerprint_index = Self::build_sql_fingerprint_index(&self.graph);
-
-        pb.set_message("lock clause index...");
-        self.lock_clause_index = Self::build_lock_clause_index(&self.graph);
+        pb.set_message("sql indexes...");
+        self.rebuild_sql_indexes_streamed();
 
         pb.finish_with_message(format!(
             "Indexes rebuilt ({} nodes, {} edges)",
@@ -991,8 +1008,14 @@ impl GraphStore {
         let mut s = StoreStats::default();
         for idx in self.graph.node_indices() {
             match &self.graph[idx] {
-                Node::Procedure { .. } => s.procedures += 1,
-                Node::Function { .. } => s.functions += 1,
+                Node::Procedure { .. } => {
+                    s.procedures += 1;
+                    self.count_body_totals(idx, &mut s);
+                }
+                Node::Function { .. } => {
+                    s.functions += 1;
+                    self.count_body_totals(idx, &mut s);
+                }
                 Node::Unresolved { .. } => s.unresolved += 1,
                 Node::MappedStatement { .. } => s.mappers += 1,
                 Node::JavaSql { .. } => s.java_sql += 1,
@@ -1112,6 +1135,7 @@ impl GraphStore {
 
         let prepared = sql_match::PreparedQuery::new(query);
         let mut results: Vec<(NodeIndex, String, f64)> = Vec::new();
+        let mut bodies = self.body_source();
         for idx in self.graph.node_indices() {
             match &self.graph[idx] {
                 Node::MappedStatement {
@@ -1145,28 +1169,21 @@ impl GraphStore {
                     let score = prepared.score(sql_text);
                     results.push((idx, format!("javasql:{}:{}", ctx, line), score));
                 }
-                Node::Procedure { id, .. } => {
+                Node::Procedure { id, .. } | Node::Function { id, .. } => {
                     let mut best: Option<f64> = None;
-                    for sql in self.body_sql_for_scan(idx) {
+                    for sql in bodies.fragments_for(self, idx) {
                         if prepared.matches(&sql.sql_text) {
                             let s = prepared.score(&sql.sql_text);
                             best = Some(best.map_or(s, |b| b.max(s)));
                         }
                     }
                     if let Some(score) = best {
-                        results.push((idx, format!("proc:{}", id), score));
-                    }
-                }
-                Node::Function { id, .. } => {
-                    let mut best: Option<f64> = None;
-                    for sql in self.body_sql_for_scan(idx) {
-                        if prepared.matches(&sql.sql_text) {
-                            let s = prepared.score(&sql.sql_text);
-                            best = Some(best.map_or(s, |b| b.max(s)));
-                        }
-                    }
-                    if let Some(score) = best {
-                        results.push((idx, format!("func:{}", id), score));
+                        let prefix = if matches!(self.graph[idx], Node::Function { .. }) {
+                            "func"
+                        } else {
+                            "proc"
+                        };
+                        results.push((idx, format!("{}:{}", prefix, id), score));
                     }
                 }
                 _ => {}
@@ -1174,6 +1191,112 @@ impl GraphStore {
         }
         sql_match::sort_scored_results(&mut results);
         results
+    }
+
+    /// How the fallback search loop should obtain routine bodies.
+    ///
+    /// A saved graph keeps every body as one record, so asking for them one node at a
+    /// time costs a positional read per body — 17,566 reads over ~86 MB on the delivery
+    /// corpus, which is the latency this stage exists to remove. [`sidecar::RecordScan`]
+    /// reads the same bytes as one sequential pass. The pass is only taken when the
+    /// carrier census and the container header agree, because zip-ing graph order against
+    /// region order is what makes the pairing correct; on any disagreement or damaged
+    /// frame it reverts to the per-node reads, whose degrade-per-node behaviour
+    /// [`Self::body_sql_for_scan`] documents.
+    fn body_source(&self) -> BodySource<'_> {
+        let Some(reader) = self.records.as_deref() else {
+            return BodySource::ByNode;
+        };
+        let carriers = self.stored_carrier_count();
+        let records = usize::try_from(reader.record_count()).unwrap_or(usize::MAX);
+        if carriers != records {
+            // Zero Stored carriers means every body already lives inline in the graph, so
+            // there is no live pointer to zip against the region — per-node reads serve them
+            // for free. A long-lived session that fully hydrated (JSON export / merge) lands
+            // here while the records container still holds its original count; that is benign,
+            // not a signal to re-analyze, so stay quiet rather than alarm on every slow search.
+            if carriers == 0 {
+                return BodySource::ByNode;
+            }
+            eprintln!(
+                "store: {} body carriers but the records container holds {} records; \
+                 run codeweb analyze -p <root> (falling back to per-record reads)",
+                carriers, records,
+            );
+            return BodySource::ByNode;
+        }
+        BodySource::Pass(reader.scan_records())
+    }
+
+    /// Nodes whose body lives in the records container, i.e. the carriers in the order
+    /// [`Self::flush_body_sql`] appended them.
+    fn stored_carrier_count(&self) -> usize {
+        self.graph
+            .node_indices()
+            .filter(|&idx| matches!(self.body_sql_slot(idx), Some(BodySqlSlot::Stored { .. })))
+            .count()
+    }
+
+    /// Add one routine's body shape to the aggregate stats, reading only the slot header.
+    /// A `Stored` body contributes the fragment count and byte total that `flush_body_sql`
+    /// recorded in the graph, so `codeweb stats` never hydrates a body to count it.
+    fn count_body_totals(&self, idx: NodeIndex, s: &mut StoreStats) {
+        let Some(slot) = self.body_sql_slot(idx) else {
+            return;
+        };
+        if slot.is_empty() {
+            return;
+        }
+        s.bodies += 1;
+        s.body_fragments += slot.fragment_count();
+        s.body_bytes += self.body_sql_total_bytes(idx);
+    }
+}
+
+/// Body supply for the infallible search loop; see [`GraphStore::body_source`].
+///
+/// The pass is consumed lazily against the node walk, and only nodes whose slot is
+/// `Stored` take a record from it — the census that authorized the pairing counts exactly
+/// those nodes, so skipping the rest is what keeps record *k* on carrier *k*.
+enum BodySource<'a> {
+    Pass(sidecar::RecordScan<'a>),
+    ByNode,
+}
+
+impl<'a> BodySource<'a> {
+    /// The body of `idx` in carrier order. A scan that cannot answer for the current
+    /// node switches the rest of the loop to per-node reads and re-asks, so the caller
+    /// never sees a body go missing because the container surprised it.
+    fn fragments_for(&mut self, store: &GraphStore, idx: NodeIndex) -> Vec<ProcedureBodySql> {
+        // Only carriers own a record in the container. A bodyless or still-inline routine
+        // must not pull one off the scan, or every later carrier shifts by a slot and a
+        // search hands back the wrong procedure.
+        if !matches!(store.body_sql_slot(idx), Some(BodySqlSlot::Stored { .. })) {
+            return store.body_sql_for_scan(idx);
+        }
+        let problem = match self {
+            BodySource::Pass(scan) => match scan.next() {
+                Some(Ok((sidecar::RecordKind::BodySql, payload))) => {
+                    match sidecar::decode_body_payload(&payload) {
+                        Ok(fragments) => return fragments,
+                        Err(reason) => format!("body record did not decode: {}", reason),
+                    }
+                }
+                Some(Ok((found, _))) => {
+                    format!("scan met a {:?} record where a BodySql was due", found)
+                }
+                Some(Err(err)) => format!("scan stopped: {}", err),
+                None => "scan ran out of records mid-graph".to_string(),
+            },
+            BodySource::ByNode => return store.body_sql_for_scan(idx),
+        };
+        eprintln!(
+            "store: node {} body unavailable from the sequential scan ({}); falling back to per-record reads",
+            idx.index(),
+            problem
+        );
+        *self = BodySource::ByNode;
+        store.body_sql_for_scan(idx)
     }
 }
 
@@ -1662,6 +1785,27 @@ impl GraphStore {
         self.records.as_ref().map_or(0, |r| r.hydrate_count())
     }
 
+    /// Sequential passes started over the container so far. Kept apart from
+    /// [`Self::sidecar_reads`] so a whole-region scan can never be mistaken for
+    /// on-demand hydration in the §9.2 oracle.
+    pub fn sidecar_scans(&self) -> u64 {
+        self.records.as_ref().map_or(0, |r| r.scan_count())
+    }
+
+    /// Deep integrity verdict on the records container for the `codeweb stats` diagnostic
+    /// (design §4.6 / §698): recompute the region digest and compare it with the header.
+    /// `Ok(None)` when the store has no container; `Ok(Some(true/false))` when it does.
+    ///
+    /// This streams the whole file, so it is deliberately a one-shot diagnostic a human
+    /// asks for via `stats` — never run on `open` or in any query path, which would rehash
+    /// the full region on every load and undo the memory/time Tier 4 saved.
+    pub fn verify_records_digest(&self) -> crate::error::Result<Option<bool>> {
+        match self.records.as_deref() {
+            Some(reader) => Ok(Some(reader.verify_digest()?)),
+            None => Ok(None),
+        }
+    }
+
     /// Body fragments of node `idx`, hydrating from the container when the slot
     /// points there. Non-routine nodes yield an empty vector.
     ///
@@ -1748,9 +1892,10 @@ impl GraphStore {
 
     /// Rewrite every `Stored` slot back to `Inline` by reading the container.
     ///
-    /// Only for paths that genuinely need all bodies at once — JSON export, store
-    /// merge, a full index rebuild. Query paths hydrate one node at a time via
-    /// [`Self::node_body_sql`], which keeps the peak at the largest single record.
+    /// Only for paths that genuinely need all bodies at once — JSON export and store
+    /// merge. Query paths hydrate one node at a time via [`Self::node_body_sql`], and
+    /// [`Self::rebuild_sql_indexes_streamed`] pulls bodies from a single scan, both of
+    /// which keep the peak at the largest single record.
     pub fn hydrate_body_sql(&mut self) -> crate::error::Result<usize> {
         let stored: Vec<(NodeIndex, sidecar::SidecarRef)> = self
             .graph
@@ -1891,8 +2036,9 @@ impl GraphStore {
         let Some(meta) = self.sidecar else {
             // Deep defence against a half-copied artefact set: META says "no container"
             // while nodes still carry `Stored` pointers. Reachable only from hand-written
-            // wire bytes, so it has no test yet (tracking: 4b-3, PR #208 note 3); without
-            // it such a pointer would silently read as "this procedure has no SQL".
+            // wire bytes; pinned by `should_reject_stored_pointers_when_the_meta_claims_no_container`
+            // (PR #208 note 3). Without it such a pointer would silently read as "this
+            // procedure has no SQL".
             if let Some(idx) = self.first_stored_body() {
                 return Err(self.records_missing_error(idx));
             }
@@ -2339,25 +2485,56 @@ impl GraphStore {
         merged
     }
 
-    /// Bring flushed bodies back before an index rebuild derives fingerprints from
-    /// their text. Both rebuild entry points predate `Result`, so a container that
-    /// cannot be read is reported on stderr and the rebuild continues with whatever is
-    /// inline — an incomplete index the next healthy `analyze` repairs, never a silent
-    /// success.
-    fn hydrate_body_sql_for_reindex(&mut self) {
-        if let Err(err) = self.hydrate_body_sql() {
-            eprintln!(
-                "store: cannot hydrate body_sql for the index rebuild: {}",
-                err
-            );
+    /// Rebuild the two body-derived indexes (`sql_fingerprint_index`, `lock_clause_index`)
+    /// in a single node walk that pulls each `Stored` body from one sequential scan, so a
+    /// reindex costs a pass over the container rather than materializing every body into
+    /// inline slots (issue #202 Tier 4 4b-3). Peak extra memory is one body, not the whole
+    /// region. Reusing [`BodySource`] keeps the pairing and its degrade-on-surprise rules
+    /// identical to [`Self::search_by_sql`], and the one merged walk reproduces the exact
+    /// per-key insert order of the two separate builds it replaces — so the resulting maps
+    /// are byte-for-byte what a fully-hydrated rebuild produced.
+    ///
+    /// Both entry points predate `Result`: a container that surprises the scan falls back
+    /// to per-node reads inside [`BodySource::fragments_for`], and a missing container
+    /// degrades node-by-node. The index may be incomplete in that case — which the next
+    /// healthy `analyze` repairs — never a panic and never a silent success.
+    fn rebuild_sql_indexes_streamed(&mut self) {
+        let mut fingerprint: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
+        let mut lock_clause: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
+        {
+            let mut source = self.body_source();
+            for idx in self.graph.node_indices() {
+                // Only routine nodes carry a body; pulling for the others would both read
+                // nothing and (for a Stored slot) mis-pair the scan against carrier order.
+                let frags = if matches!(
+                    self.graph[idx],
+                    Node::Procedure { .. } | Node::Function { .. }
+                ) {
+                    Some(source.fragments_for(self, idx))
+                } else {
+                    None
+                };
+                Self::index_sql_fingerprint_for_node(
+                    &self.graph,
+                    idx,
+                    &mut fingerprint,
+                    frags.as_ref(),
+                );
+                Self::index_lock_clause_for_node(
+                    &self.graph,
+                    idx,
+                    &mut lock_clause,
+                    frags.as_ref(),
+                );
+            }
         }
+        self.sql_fingerprint_index = fingerprint;
+        self.lock_clause_index = lock_clause;
     }
 
     fn rebuild_secondary_indexes(&mut self) {
-        self.hydrate_body_sql_for_reindex();
         self.rebuild_graph_indexes();
-        self.sql_fingerprint_index = Self::build_sql_fingerprint_index(&self.graph);
-        self.lock_clause_index = Self::build_lock_clause_index(&self.graph);
+        self.rebuild_sql_indexes_streamed();
     }
 
     #[allow(dead_code)]
@@ -2651,6 +2828,11 @@ pub struct StoreStats {
     // 对 feature 组合的硬约束，见 STORE_VERSION 注释）。
     pub jsp_pages: usize,
     pub jsp_sql: usize,
+    // Tier 4 §4.3-4：body 的聚合计数从 slot 头算，Inline 与 Stored 一视同仁，绝不为
+    // 汇总把整区水合。三个字段都是持久化口径（`stats` 跨版本要可比）。
+    pub bodies: usize,
+    pub body_fragments: usize,
+    pub body_bytes: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -9579,9 +9761,356 @@ mod tests {
             vec!["p_customers".to_string()],
             "hydrating one body must not bleed into another"
         );
+        // 4b-3 replaced the read-per-node strategy this assertion used to pin: the scan
+        // still reaches the container, but as one sequential pass per slow-path query, so
+        // it hydrates nothing. The second query above is an exact body fingerprint and is
+        // answered from the index, hence one pass rather than two.
+        assert_eq!(loaded.sidecar_scans(), 1, "慢路径整区一趟");
+        assert_eq!(loaded.sidecar_reads(), 0, "扫描不算水合");
+    }
+
+    /// 4b-3：慢路径的读法从「每个存过一次定位读」换成「整区一趟」。这里同时钉三件事：
+    /// 结果集与内联时逐字相同、Procedure 与 Function 交错时 zip 不错位、以及读法确实换了
+    /// （零次水合、每次搜索恰好一趟扫描）。
+    #[test]
+    fn should_search_bodies_with_one_sequential_pass_instead_of_a_read_each() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = mixed_store(
+            "seq-scan",
+            &[
+                (
+                    "p_orders",
+                    &["SELECT order_id FROM orders WHERE status = 'OPEN'"],
+                ),
+                (
+                    "p_mixed",
+                    &[
+                        "SELECT 1 FROM dual",
+                        "SELECT tag FROM audit WHERE tag = 'SEQ'",
+                    ],
+                ),
+            ],
+            &[(
+                "f_customers",
+                &["SELECT name FROM customers WHERE active = 1"],
+            )],
+        );
+        let names = |hits: Vec<(NodeIndex, String, f64)>, graph: &CodeGraph| -> Vec<String> {
+            let mut out: Vec<String> = hits
+                .iter()
+                .map(|(idx, _, _)| routine_name(graph, *idx).unwrap_or_default())
+                .collect();
+            out.sort();
+            out
+        };
+        // 三条查询各指向不同位置的载体，zip 差一位就会报错名字。
+        let probes: [(&str, &[&str]); 3] = [
+            ("select order_id from orders", &["p_orders"]),
+            ("select tag from audit", &["p_mixed"]),
+            ("select name from customers", &["f_customers"]),
+        ];
+        for &(query, expected) in probes.iter() {
+            assert_eq!(
+                names(store.search_by_sql(query), store.graph()),
+                expected.to_vec(),
+                "inline fixture must answer before the sidecar is involved"
+            );
+        }
+
+        store.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+        for &(query, expected) in probes.iter() {
+            assert_eq!(
+                names(loaded.search_by_sql(query), loaded.graph()),
+                expected.to_vec(),
+                "同一批查询走整区扫描必须给出和水合同样的命中"
+            );
+        }
+        assert_eq!(
+            loaded.sidecar_reads(),
+            0,
+            "顺序扫描不是逐条水合，counts 不能被它污染"
+        );
+        assert_eq!(
+            loaded.sidecar_scans(),
+            probes.len() as u64,
+            "一次搜索一趟扫描，绝不是一存过一趟"
+        );
+    }
+
+    /// 空 body 的存过不是载体，容器里没有它的记录。若扫描照例为它取一条，后面的载体
+    /// 就会全体错位一位——命中的是别人的 body。这里钉住「扫描只为 Stored 载体前进」。
+    #[test]
+    fn should_not_let_a_bodyless_routine_shift_the_sequential_pass() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = mixed_store(
+            "zip-align",
+            &[
+                ("p_a", &["SELECT aa FROM t_a WHERE x = 1"]),
+                ("p_none", &[]),
+                ("p_c", &["SELECT cc FROM t_c WHERE x = 1"]),
+            ],
+            &[
+                ("f_none", &[]),
+                ("f_d", &["SELECT dd FROM t_d WHERE x = 1"]),
+            ],
+        );
+        store.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(
+            loaded.sidecar_meta().map(|meta| meta.record_count),
+            Some(3),
+            "两个空 body 节点不该占容器位"
+        );
+
+        let names = |hits: Vec<(NodeIndex, String, f64)>| -> Vec<String> {
+            let mut out: Vec<String> = hits
+                .iter()
+                .map(|(idx, _, _)| routine_name(loaded.graph(), *idx).unwrap_or_default())
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(
+            names(loaded.search_by_sql("select cc from t_c")),
+            vec!["p_c".to_string()],
+            "空 body 节点不得替后面的载体吃掉一条记录"
+        );
+        assert_eq!(
+            names(loaded.search_by_sql("select dd from t_d")),
+            vec!["f_d".to_string()],
+            "Function 侧同样不得错位"
+        );
         assert!(
-            loaded.sidecar_reads() > 0,
-            "the scan must hydrate the nodes it matches"
+            names(loaded.search_by_sql("select aa from t_a")).contains(&"p_a".to_string()),
+            "第一个载体仍然命中"
+        );
+        assert_eq!(loaded.sidecar_reads(), 0, "对齐靠的是跳过，不是回退重读");
+    }
+
+    /// #209 注记 1：census 门（图中 `Stored` 载体数 == 容器 record_count）是唯一授权「节点序
+    /// zip 区序」的守卫。放宽它（复审里的 `census → 恒放行` 变异）会让某个 `Stored` 载体错配到
+    /// 邻居的记录——解码合法、却把别人的 body 当成自己的命中，静默返回错误存过。save→load 后
+    /// 就地把一个 `Stored` 载体改回 `Inline` 制造真实不符，断言搜索落到逐条读（`scans == 0`）
+    /// 且结果集仍等于按 `SidecarRef` 定位读的基准；再把最后一个也改回 `Inline` 覆盖「全内联」
+    /// 的良性态（0 != 2），钉住它同样不开扫描。
+    #[test]
+    fn should_not_take_the_sequential_pass_when_the_census_disagrees() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = mixed_store(
+            "census-desync",
+            &[
+                ("p_a", &["SELECT aa FROM t_a WHERE x = 1"]),
+                ("p_b", &["SELECT bb FROM t_b WHERE x = 1"]),
+            ],
+            &[],
+        );
+        store.save_bincode(&path).unwrap();
+
+        let names = |store: &GraphStore, hits: Vec<(NodeIndex, String, f64)>| -> Vec<String> {
+            let mut out: Vec<String> = hits
+                .iter()
+                .map(|(idx, _, _)| routine_name(store.graph(), *idx).unwrap_or_default())
+                .collect();
+            out.sort();
+            out
+        };
+
+        // 全新载入：载体数与容器记录数相等，才允许整区一趟、且零逐条水合。
+        let mut ok = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(
+            names(&ok, ok.search_by_sql("select bb from t_b")),
+            vec!["p_b".to_string()],
+            "census 相符时基准命中 p_b"
+        );
+        assert_eq!(ok.sidecar_scans(), 1, "census 相符才允许整区扫描");
+        assert_eq!(ok.sidecar_reads(), 0, "扫描不计入水合");
+
+        // 制造真实不符：把 p_a 的槽位从 Stored 改回 Inline（用按 ref 定位读拿到真身）。图中只剩
+        // p_b 一个 Stored 载体，容器却仍有 2 条记录 → census 1 != 2。
+        let mut desync = GraphStore::load_bincode(&path).unwrap();
+        let a = routine_index(&desync, "p_a");
+        let a_body = desync.node_body_sql(a).unwrap();
+        *desync.body_sql_slot_mut(a).expect("p_a has a slot") = BodySqlSlot::Inline(a_body);
+        // p_b 的 body 靠它 slot 里的 SidecarRef 定位读，不受扫描错位影响 → 结果不变；且 census
+        // 不符必须让它落到逐条读：一趟扫描都不许开。
+        assert_eq!(
+            names(&desync, desync.search_by_sql("select bb from t_b")),
+            vec!["p_b".to_string()],
+            "census 不符退到逐条读后结果集不得改变"
+        );
+        assert_eq!(
+            desync.sidecar_scans(),
+            0,
+            "census 不符时绝不 zip 节点序与区序——这正是复审 `恒放行` 变异要杀的"
+        );
+
+        // 良性全内联：把最后一个 Stored 载体也改回 Inline → census 0 != 2，逐条读直接吃图里的
+        // 内联 body，同样不得开扫描（并触发 body_source 的静默降级，不再吓唬用户重跑 analyze）。
+        let b = routine_index(&desync, "p_b");
+        let b_body = desync.node_body_sql(b).unwrap();
+        *desync.body_sql_slot_mut(b).expect("p_b has a slot") = BodySqlSlot::Inline(b_body);
+        assert_eq!(
+            names(&desync, desync.search_by_sql("select aa from t_a")),
+            vec!["p_a".to_string()],
+            "全内联仍须命中内联 body"
+        );
+        assert_eq!(desync.sidecar_scans(), 0, "0 载体时更不该开扫描");
+    }
+
+    /// `stats()` 汇总 body 的条数 / 片段数 / 字节数，全部从图里的 slot 头得到：一次
+    /// `codeweb stats` 不得为了计数就把整区 body 水合（§4.3-4，Tier 4 计数口径）。
+    #[test]
+    fn should_report_aggregate_body_totals_from_slots_without_reading() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store(
+            "agg-totals",
+            &[
+                ("p_one", &["SELECT 1"]),
+                ("p_many", &["SELECT a", "SELECT b", "SELECT c"]),
+                ("p_none", &[]),
+            ],
+        );
+        store.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+
+        let stats = loaded.stats();
+        assert_eq!(stats.bodies, 2, "只有非空 body 计数");
+        assert_eq!(stats.body_fragments, 4, "1 + 3 片段");
+        assert_eq!(stats.body_bytes, 8 + 24, "SELECT 1 (8) + 3×8 (24)");
+        assert_eq!(loaded.sidecar_reads(), 0, "计数走 slot 头，不为汇总而水合");
+    }
+
+    /// 4b-3：整区重建此前先把每个 body 水合进图（峰值 = 整区），只为喂 fingerprint /
+    /// lock 两个索引。改成顺序扫一趟、命中即索引、槽位保持指针——峰值回到「单个最大
+    /// body」，且索引结果与全量水合逐字节一致（含每个 key 下的插入顺序）。
+    #[test]
+    fn should_rebuild_sql_indexes_without_materializing_bodies() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = mixed_store(
+            "streamed-reindex",
+            &[
+                ("p_lock", &["SELECT acct_id FROM accounts FOR UPDATE"]),
+                ("p_plain", &["SELECT x FROM t_x", "SELECT y FROM t_y"]),
+            ],
+            &[("f_lock", &["SELECT z FROM t_z FOR UPDATE NOWAIT"])],
+        );
+        let fp_before = store.sql_fingerprint_index().clone();
+        let lock_before = store.lock_clause_index().clone();
+        assert!(!fp_before.is_empty() && !lock_before.is_empty());
+
+        store.save_bincode(&path).unwrap();
+        let mut loaded = GraphStore::load_bincode(&path).unwrap();
+        // 强制走「派生索引失效 → 重建」这条真实路径。
+        loaded.sql_fingerprint_index.clear();
+        loaded.lock_clause_index.clear();
+        loaded.rebuild_secondary_indexes();
+
+        assert_eq!(
+            loaded.sql_fingerprint_index(),
+            &fp_before,
+            "流式重建必须给出与内联时相同的 fingerprint 索引（含每个 key 下的顺序）"
+        );
+        assert_eq!(loaded.lock_clause_index(), &lock_before, "lock 索引同理");
+        assert_eq!(
+            loaded.sidecar_reads(),
+            0,
+            "重建不得把每个 body 逐条水合进图——那正是本步要消灭的峰值"
+        );
+        assert!(
+            loaded.sidecar_scans() >= 1,
+            "body 走的是顺序扫描，不是逐条读"
+        );
+        for name in ["p_lock", "p_plain", "f_lock"] {
+            let idx = routine_index(&loaded, name);
+            assert!(
+                loaded.body_sql_slot(idx).is_some_and(|s| s.is_stored()),
+                "{} 的槽位必须还是指针，否则又变回整区驻留",
+                name
+            );
+        }
+    }
+
+    /// `codeweb stats`' deep integrity line needs a single store-level entry point: the
+    /// records container's digest verdict, or `None` when there is no container. A byte
+    /// flipped inside the region — leaving the header length and the store's digest
+    /// reference untouched — must still pass `open` yet be caught here: the exact
+    /// intra-region rot §4.6 says the shallow open check cannot see.
+    #[test]
+    fn should_report_the_records_digest_verdict_at_the_store_level() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+
+        // No container yet → the doctor line is simply absent, never an error.
+        let mut plain = mixed_store("plain", &[("p_plain", &["SELECT 1 FROM t"])], &[]);
+        assert_eq!(plain.verify_records_digest().unwrap(), None);
+
+        // A published container hashes clean.
+        plain.save_bincode(&path).unwrap();
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(loaded.verify_records_digest().unwrap(), Some(true));
+
+        // Flip the last region byte. The header's stored digest and the store's reference
+        // are unchanged, so `open` still accepts the file — only the deep check notices.
+        let records_path = crate::graph::sidecar::records_sidecar_path(&path);
+        let mut bytes = std::fs::read(&records_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&records_path, &bytes).unwrap();
+
+        let rot = GraphStore::load_bincode(&path)
+            .expect("open must still accept header-consistent intra-region rot");
+        assert_eq!(rot.verify_records_digest().unwrap(), Some(false));
+    }
+
+    /// PR #208 note ③: pin the `open_records` guard that rejects a half-copied artefact set
+    /// — a `store.bincode` whose META says "no records container" while its graph still
+    /// carries `Stored` body pointers. Without the branch such a pointer degrades silently to
+    /// "this procedure has no SQL"; with it the load must fail loudly.
+    ///
+    /// This state never comes off a healthy save, so it is reproduced by handing `open_records`
+    /// exactly the two facts it inspects (`self.sidecar` and the graph) rather than rewriting
+    /// the version-gated wire: a single flipped discriminant byte would misalign every field
+    /// serialized after `sidecar`, so the load would fail on decode, not reach the guard. This
+    /// is the mutation the reviewer's `first_stored_body → always None` probe survived;
+    /// neutering the predicate (or the guard) makes `open_records` return `Ok` and this test red.
+    #[test]
+    fn should_reject_stored_pointers_when_the_meta_claims_no_container() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph.bincode");
+        let mut store = sidecar_store("half-copy", &[("p_gone", &["SELECT secret FROM t"])]);
+        store.save_bincode(&path).unwrap();
+        let mut loaded = GraphStore::load_bincode(&path).unwrap();
+        // The real artifact is coherent: a container exists and exactly one slot points into it.
+        assert!(
+            loaded.sidecar.is_some(),
+            "healthy save carries a META record"
+        );
+        let carrier = routine_index(&loaded, "p_gone");
+        assert!(
+            matches!(
+                loaded.body_sql_slot(carrier),
+                Some(BodySqlSlot::Stored { .. })
+            ),
+            "fixture body must be a Stored pointer for the guard to apply"
+        );
+
+        // Simulate a store.bincode that lost its META: `sidecar = None` while a Stored pointer
+        // survives. `open_records` reads only these, so it behaves exactly as if the deserialized
+        // wire had carried that disagreement.
+        loaded.sidecar = None;
+        loaded.records = None;
+        let err = loaded
+            .open_records(&path)
+            .expect_err("META absent but a body still points to the container");
+        assert!(
+            matches!(err, crate::error::CodeWebError::SidecarMismatch { .. }),
+            "expected the half-copy guard error, got {err:?}"
         );
     }
 
