@@ -591,7 +591,7 @@ async fn columns(
                 format!("'{}' is not a procedure or function", name),
             ));
         }
-        codeweb::graph::columns::column_analysis_of_routine(graph, idx, table_filter)
+        codeweb::graph::columns::column_analysis_of_routine(store, idx, table_filter)
     } else {
         let name = query.package.as_ref().expect("checked exactly-one above");
         let idx =
@@ -602,7 +602,7 @@ async fn columns(
                 format!("'{}' is not a package", name),
             ));
         }
-        codeweb::graph::columns::column_analysis_of_package(graph, idx, table_filter)
+        codeweb::graph::columns::column_analysis_of_package(store, idx, table_filter)
     };
 
     match result {
@@ -652,7 +652,7 @@ async fn lineage(
         codeweb::graph::lineage::ParsedLineageTarget::Column(table, column) => {
             let render = |dir: codeweb::graph::lineage::LineageDirection| {
                 let node =
-                    codeweb::graph::lineage::lineage_column(graph, &table, &column, dir, depth);
+                    codeweb::graph::lineage::lineage_column(store, &table, &column, dir, depth);
                 codeweb::graph::lineage::format_column_lineage_json(&node, graph)
             };
             let json = match dir_spec {
@@ -686,19 +686,19 @@ async fn lineage(
             let json = match dir_spec {
                 Some(dir) => {
                     let node =
-                        codeweb::graph::lineage::lineage_table(graph, table_idx, dir, depth, &cfg);
+                        codeweb::graph::lineage::lineage_table(store, table_idx, dir, depth, &cfg);
                     codeweb::graph::lineage::format_lineage_json(&node, graph, &opts)
                 }
                 None => {
                     let up = codeweb::graph::lineage::lineage_table(
-                        graph,
+                        store,
                         table_idx,
                         codeweb::graph::lineage::LineageDirection::Upstream,
                         depth,
                         &cfg,
                     );
                     let down = codeweb::graph::lineage::lineage_table(
-                        graph,
+                        store,
                         table_idx,
                         codeweb::graph::lineage::LineageDirection::Downstream,
                         depth,
@@ -814,8 +814,11 @@ async fn node_callees(
 }
 
 async fn graph_data(State(state): State<AppState>) -> Result<impl IntoResponse, StatusCode> {
-    let graph = state.graph();
-    match codeweb::export::json::to_json(graph) {
+    let graph = match state.store().exportable_graph() {
+        Ok(graph) => graph,
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    match codeweb::export::json::to_json(&graph) {
         Ok(json) => Ok(([(header::CONTENT_TYPE, "application/json")], json)),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
@@ -834,9 +837,16 @@ async fn export(
 
     let (content_type, body) = match query.format.as_str() {
         "dot" => ("text/vnd.graphviz", codeweb::export::dot::to_dot(graph)),
-        "json" => match codeweb::export::json::to_json(graph) {
+        "json" => match state
+            .store()
+            .exportable_graph()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+            .and_then(|graph| {
+                codeweb::export::json::to_json(&graph)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+            }) {
             Ok(json) => ("application/json", json),
-            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+            Err(status) => return Err(status),
         },
         "ndjson" => {
             let mut buf = Vec::new();

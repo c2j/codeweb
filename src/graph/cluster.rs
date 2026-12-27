@@ -1508,7 +1508,7 @@ mod tests {
             modes: AccessMode::Read,
             write_kinds: HashSet::new(),
             location: loc("test.sql", 1),
-            column_analysis: None,
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
         }
     }
 

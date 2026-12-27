@@ -1,7 +1,9 @@
 use crate::graph::key::NodeKey;
 use crate::graph::node_type_tag;
 use crate::graph::sidecar::{self, SidecarMeta, SidecarReader, SidecarWriter};
-use crate::graph::{BodySqlSlot, CodeGraph, Node, ProcedureBodySql};
+use crate::graph::{
+    BodySqlSlot, CodeGraph, ColumnDataSlot, Edge, Node, ProcedureBodySql, ReadTablesInline,
+};
 use crate::parser::fingerprint::FileRecord;
 use crate::parser::{AnchorKind, AnchorSite};
 use crate::sql_match;
@@ -57,7 +59,12 @@ const STORE_MAGIC: [u8; 9] = *b"CWEBSTORE";
 /// `GraphStore` gains the `sidecar` binding, so procedure bodies live in the
 /// `.codeweb/store.bincode.records` container instead of in the graph segment
 /// (issue #202 Tier 4 4b-2). v17 stores are rejected (re-analyze to rebuild).
-pub const STORE_VERSION: u32 = 18;
+/// v19: `Edge::TableAccess`/`Edge::DependsOn` carry `column_analysis` as a
+/// `ColumnDataSlot` instead of `Option<Box<ColumnAnalysis>>` (issue #202 Tier 4 4c-1).
+/// The bincode variant encoding changes the graph segment's byte layout, so v18 stores
+/// are rejected (re-analyze to rebuild). In 4c-1 the slot is still always `Inline`, so
+/// the payload moves to the records container only in a later stage.
+pub const STORE_VERSION: u32 = 19;
 /// Age a `.codeweb/*.tmp` must exceed before `save_bincode` sweeps it. Generous on
 /// purpose: a save of the 14.6k-file corpus takes seconds, and deleting a tmp that is
 /// still being renamed would turn another process's healthy save into a failure.
@@ -174,10 +181,22 @@ pub struct GraphStore {
     /// disagreement is `CodeWebError::SidecarMismatch`, never an empty body.
     #[serde(default)]
     sidecar: Option<SidecarMeta>,
+    /// Count of `BodySql` records the container holds — the leading region that
+    /// [`Self::body_source`] zips against the graph's `Stored` body carriers. Kept apart
+    /// from `sidecar.record_count` (which is now bodies **plus** column-analysis records)
+    /// because the sequential body scan must not be disauthorized by the presence of
+    /// column-analysis records behind it (issue #202 Tier 4 §5.3).
+    #[serde(default)]
+    sidecar_body_records: Option<u32>,
     /// Live reader over `sidecar`'s file. Rebuilt by `load_bincode`/`save_bincode`
     /// and never serialized; shared with `Clone` so a store copy keeps hydrating.
     #[serde(skip)]
     records: Option<std::sync::Arc<SidecarReader>>,
+    /// Bounded (byte- and entry-capped, §5.3) cache of hydrated column analyses, keyed
+    /// by `(generation, offset)` so two stores sharing this `Arc` can never cross containers.
+    /// Never serialized; a re-flush or reopen clears it with the reader it belongs to.
+    #[serde(skip, default)]
+    ca_cache: std::sync::Arc<std::sync::Mutex<ColumnAnalysisCache>>,
     /// Where the container was last read from, kept only so an error can name the
     /// file when `records` is absent but the graph still holds pointers into it.
     #[serde(skip)]
@@ -217,6 +236,68 @@ impl BodySqlPreview {
     }
 }
 
+/// Entry cap for the hydrated column-analysis cache (issue #202 §5.3: "≤ 512 条").
+const CA_CACHE_MAX_ENTRIES: usize = 512;
+
+/// Byte cap for the hydrated column-analysis cache (issue #202 §5.3: "≤ 8 MB"). Measured
+/// against each record's on-disk length, the quantity the resident budget actually trades.
+const CA_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Byte- and entry-bounded LRU of hydrated `ColumnAnalysis` values, keyed by
+/// `(generation, offset)` (§5.3): the generation component lets several stores that share
+/// this `Arc` never serve a record that belongs to another container. Kept small and
+/// linear because a lineage query touches at most a routine's neighbours, so 512 entries
+/// already cover realistic working sets without a hash ring.
+#[derive(Debug, Default)]
+struct ColumnAnalysisCache {
+    map: HashMap<(u64, u64), (crate::parser::ColumnAnalysis, u32)>,
+    /// Access order, oldest first. `VecDeque` is fine at the 512-entry ceiling.
+    order: std::collections::VecDeque<(u64, u64)>,
+    bytes: usize,
+}
+
+impl ColumnAnalysisCache {
+    fn get(&mut self, key: (u64, u64)) -> Option<crate::parser::ColumnAnalysis> {
+        let (analysis, _) = self.map.get(&key)?.clone();
+        // Refresh recency: move the key to the back of the order deque.
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key);
+        }
+        Some(analysis)
+    }
+
+    fn insert(&mut self, key: (u64, u64), analysis: crate::parser::ColumnAnalysis, cost: u32) {
+        if self.map.contains_key(&key) {
+            return;
+        }
+        self.bytes += cost as usize;
+        self.map.insert(key, (analysis, cost));
+        self.order.push_back(key);
+        // Evict least-recently-used until both caps hold again. A single record larger than
+        // the whole byte budget is still kept (one entry) so a query for it can succeed;
+        // the entry cap bounds how many such records accumulate.
+        while (self.map.len() > CA_CACHE_MAX_ENTRIES || self.bytes > CA_CACHE_MAX_BYTES)
+            && self.map.len() > 1
+        {
+            match self.order.pop_front() {
+                Some(evict) => {
+                    if let Some((_, cost)) = self.map.remove(&evict) {
+                        self.bytes -= cost as usize;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
 #[allow(dead_code)]
 impl GraphStore {
     pub fn new(project_name: &str) -> Self {
@@ -240,8 +321,10 @@ impl GraphStore {
             procedure_predicates: HashMap::new(),
             routine_parameters: HashMap::new(),
             sidecar: None,
+            sidecar_body_records: None,
             records: None,
             records_path: None,
+            ca_cache: Default::default(),
         }
     }
 
@@ -269,8 +352,10 @@ impl GraphStore {
             procedure_predicates: HashMap::new(),
             routine_parameters: HashMap::new(),
             sidecar: None,
+            sidecar_body_records: None,
             records: None,
             records_path: None,
+            ca_cache: Default::default(),
         };
         store.rebuild_graph_indexes();
         store
@@ -761,8 +846,14 @@ impl GraphStore {
             procedure_predicates,
             routine_parameters,
             sidecar,
+            // The carried container is stale for the edited graph: the next save's
+            // `flush_records` recomputes both the container and this count. Until then the
+            // sequential body scan stays disauthorized (`None` never equals a carrier
+            // count), which is the safe fallback, not a correctness loss.
+            sidecar_body_records: None,
             records,
             records_path,
+            ca_cache: Default::default(),
         };
         store.rebuild_graph_indexes();
 
@@ -1208,8 +1299,13 @@ impl GraphStore {
             return BodySource::ByNode;
         };
         let carriers = self.stored_carrier_count();
-        let records = usize::try_from(reader.record_count()).unwrap_or(usize::MAX);
-        if carriers != records {
+        // `flush_records` appends every body record first, so the leading region the scan
+        // walks is exactly the body carriers. The authorization must therefore be against
+        // the BODY record count, not `sidecar.record_count` (which since 4c also counts the
+        // column-analysis records appended behind them). A `None` count can never equal a
+        // positive carrier census, so a store that never flushed stays on the safe path.
+        let records = self.sidecar_body_records.map(|n| n as usize);
+        if records != Some(carriers) {
             // Zero Stored carriers means every body already lives inline in the graph, so
             // there is no live pointer to zip against the region — per-node reads serve them
             // for free. A long-lived session that fully hydrated (JSON export / merge) lands
@@ -1219,9 +1315,11 @@ impl GraphStore {
                 return BodySource::ByNode;
             }
             eprintln!(
-                "store: {} body carriers but the records container holds {} records; \
-                 run codeweb analyze -p <root> (falling back to per-record reads)",
-                carriers, records,
+                "store: {} body carriers but the body-record census does not match (container \
+                 holds {} records total); run codeweb analyze -p <root> (falling back to \
+                 per-record reads)",
+                carriers,
+                reader.record_count(),
             );
             return BodySource::ByNode;
         }
@@ -1666,7 +1764,7 @@ impl GraphStore {
         // crash in between leaves a store whose binding matches nothing, which loads
         // as `SidecarMismatch` and self-heals through a full re-analyze — never as an
         // empty body.
-        self.flush_body_sql(path)?;
+        self.flush_records(path)?;
 
         let write_result: crate::error::Result<()> = (|| {
             let file = std::fs::File::create(&tmp_path).map_err(|e| {
@@ -1890,6 +1988,182 @@ impl GraphStore {
         }
     }
 
+    /// The `column_analysis` of edge `idx`, hydrating from the container on demand.
+    ///
+    /// The resident counterpart to [`Self::node_body_sql`]: an `Inline` analysis is cloned
+    /// straight out of the graph, while a `Stored` one is read by its pointer and served
+    /// through the byte/entry-capped [`ColumnAnalysisCache`] (§5.3) so a lineage traversal
+    /// that revisits an edge does not re-read it. The `read_tables` the slot keeps inline
+    /// is grafted back onto the returned analysis; a `TableAccess` record was only flushed
+    /// once `read_tables` was populated, so that graft is faithful, and a `DependsOn`
+    /// record never consults `read_tables` without hydrating, so grafting an empty set
+    /// there is inert.
+    pub fn edge_column_analysis(
+        &self,
+        idx: petgraph::graph::EdgeIndex,
+    ) -> crate::error::Result<Option<Box<crate::parser::ColumnAnalysis>>> {
+        let slot = match self.column_data_slot(idx) {
+            Some(slot) => slot,
+            None => return Ok(None),
+        };
+        match slot {
+            ColumnDataSlot::Empty => Ok(None),
+            ColumnDataSlot::Inline(analysis) => Ok(Some(analysis.clone())),
+            ColumnDataSlot::Stored {
+                sidecar,
+                edge_kind_tag,
+                read_tables,
+                ..
+            } => {
+                let reader = self
+                    .records
+                    .as_deref()
+                    .ok_or_else(|| self.column_records_missing_error(idx))?;
+                let key = (reader.generation(), sidecar.offset);
+                if let Some(cached) = self.ca_cache.lock().ok().and_then(|mut c| c.get(key)) {
+                    return Ok(Some(Box::new(cached)));
+                }
+                let mut analysis = match Self::record_kind_for_tag(*edge_kind_tag) {
+                    Some(sidecar::RecordKind::ColumnMappings) => {
+                        let mappings: Vec<crate::parser::ColumnMapping> = reader.read(sidecar)?;
+                        crate::parser::ColumnAnalysis {
+                            column_mappings: mappings,
+                            ..Default::default()
+                        }
+                    }
+                    _ => reader.read::<crate::parser::ColumnAnalysis>(sidecar)?,
+                };
+                analysis.read_tables = Some(read_tables.iter().map(|t| t.to_string()).collect());
+                if let Ok(mut cache) = self.ca_cache.lock() {
+                    cache.insert(key, analysis.clone(), sidecar.len);
+                }
+                Ok(Some(Box::new(analysis)))
+            }
+        }
+    }
+
+    /// The `edge_column_analysis` result for the infallible query paths: an unreadable or
+    /// absent container is reported on stderr with the repair command and reads as "no
+    /// column data", never as a corrupt store — mirroring [`Self::body_sql_for_scan`].
+    pub fn edge_column_analysis_or_empty(
+        &self,
+        idx: petgraph::graph::EdgeIndex,
+    ) -> Option<crate::parser::ColumnAnalysis> {
+        match self.edge_column_analysis(idx) {
+            Ok(Some(analysis)) => Some(*analysis),
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!("store: {}", err);
+                None
+            }
+        }
+    }
+
+    /// Rewrite every `Stored` column-analysis slot back to `Inline` by reading the
+    /// container. Only for paths that need all of them at once — the JSON export (§5.3 row
+    /// 9, whose serde bridge refuses a `Stored` slot) and store merge. Per-query consumers
+    /// use [`Self::edge_column_analysis`] so the peak stays at the working set.
+    pub fn hydrate_column_analysis_all(&mut self) -> crate::error::Result<usize> {
+        let stored: Vec<(
+            petgraph::graph::EdgeIndex,
+            sidecar::SidecarRef,
+            u8,
+            ReadTablesInline,
+        )> = self
+            .graph
+            .edge_indices()
+            .filter_map(|idx| match self.column_data_slot(idx) {
+                Some(ColumnDataSlot::Stored {
+                    sidecar,
+                    edge_kind_tag,
+                    read_tables,
+                    ..
+                }) => Some((idx, *sidecar, *edge_kind_tag, read_tables.clone())),
+                _ => None,
+            })
+            .collect();
+        if stored.is_empty() {
+            return Ok(0);
+        }
+        let first = stored[0].0;
+        let reader = self
+            .records
+            .clone()
+            .ok_or_else(|| self.column_records_missing_error(first))?;
+        for (idx, reference, tag, read_tables) in &stored {
+            let mut analysis = match Self::record_kind_for_tag(*tag) {
+                Some(sidecar::RecordKind::ColumnMappings) => {
+                    let mappings: Vec<crate::parser::ColumnMapping> = reader.read(reference)?;
+                    crate::parser::ColumnAnalysis {
+                        column_mappings: mappings,
+                        ..Default::default()
+                    }
+                }
+                _ => reader.read::<crate::parser::ColumnAnalysis>(reference)?,
+            };
+            analysis.read_tables = Some(read_tables.iter().map(|t| t.to_string()).collect());
+            if let Some(slot) = self.column_data_slot_mut(*idx) {
+                *slot = ColumnDataSlot::Inline(Box::new(analysis));
+            }
+        }
+        Ok(stored.len())
+    }
+
+    /// A graph clone with every `Stored` column-analysis slot materialised back to `Inline`,
+    /// for export paths that hold only a shared `&GraphStore` and cannot hydrate in place.
+    ///
+    /// The JSON serde bridge (§5.3 row 9) refuses a `Stored` slot, and the clone is handed to
+    /// `to_json` by value, so the sidecar read has to happen here. The clone itself is bounded
+    /// by the working set that export already materialises; per-query consumers still use
+    /// [`Self::edge_column_analysis`] and never reach this.
+    pub fn exportable_graph(&self) -> crate::error::Result<CodeGraph> {
+        let mut graph = self.graph.clone();
+        let stored: Vec<(
+            petgraph::graph::EdgeIndex,
+            sidecar::SidecarRef,
+            u8,
+            ReadTablesInline,
+        )> = self
+            .graph
+            .edge_indices()
+            .filter_map(|idx| match self.column_data_slot(idx) {
+                Some(ColumnDataSlot::Stored {
+                    sidecar,
+                    edge_kind_tag,
+                    read_tables,
+                    ..
+                }) => Some((idx, *sidecar, *edge_kind_tag, read_tables.clone())),
+                _ => None,
+            })
+            .collect();
+        if stored.is_empty() {
+            return Ok(graph);
+        }
+        let reader = self
+            .records
+            .clone()
+            .ok_or_else(|| self.column_records_missing_error(stored[0].0))?;
+        for (idx, reference, tag, read_tables) in &stored {
+            let mut analysis = match Self::record_kind_for_tag(*tag) {
+                Some(sidecar::RecordKind::ColumnMappings) => {
+                    let mappings: Vec<crate::parser::ColumnMapping> = reader.read(reference)?;
+                    crate::parser::ColumnAnalysis {
+                        column_mappings: mappings,
+                        ..Default::default()
+                    }
+                }
+                _ => reader.read::<crate::parser::ColumnAnalysis>(reference)?,
+            };
+            analysis.read_tables = Some(read_tables.iter().map(|t| t.to_string()).collect());
+            Self::set_column_slot_inline(
+                &mut graph,
+                *idx,
+                ColumnDataSlot::Inline(Box::new(analysis)),
+            );
+        }
+        Ok(graph)
+    }
+
     /// Rewrite every `Stored` slot back to `Inline` by reading the container.
     ///
     /// Only for paths that genuinely need all bodies at once — JSON export and store
@@ -1922,22 +2196,33 @@ impl GraphStore {
         Ok(stored.len())
     }
 
-    /// Move inline bodies into the records container and rewrite their slots to
-    /// pointers (issue #202 Tier 4 §3.3).
+    /// Move inline bodies and column analyses into the records container and rewrite their
+    /// slots to pointers (issue #202 Tier 4 §3.3 / §5).
     ///
     /// Rewrite-per-save: the whole container is rebuilt from the live graph on every
-    /// save, in node-slot order, so an offset is a pure function of the graph
-    /// (#175 determinism) and evicted nodes leave no orphan record, freelist, or
-    /// tombstone behind. Bodies that already live in the previous container move as
-    /// raw bytes — re-encoding them would put back in RAM exactly what the sidecar
-    /// took out.
-    fn flush_body_sql(&mut self, store_path: &Path) -> crate::error::Result<()> {
+    /// save, so an offset is a pure function of the graph (#175 determinism) and evicted
+    /// payloads leave no orphan record, freelist, or tombstone behind. Payloads that already
+    /// live in the previous container move as raw bytes — re-encoding them would put back in
+    /// RAM exactly what the sidecar took out.
+    ///
+    /// **Bodies are appended first, in node order; column analyses second, in edge order.**
+    /// That ordering is what lets [`Self::body_source`] walk the leading region as the body
+    /// scan: the scan consumes one record per `Stored` body carrier and never reaches the
+    /// column-analysis records, which are read on demand by [`Self::edge_column_analysis`].
+    /// `sidecar_body_records` records the body count so the census gate stays exact even
+    /// though `sidecar.record_count` now counts both kinds.
+    fn flush_records(&mut self, store_path: &Path) -> crate::error::Result<()> {
         let carriers: Vec<NodeIndex> = self
             .graph
             .node_indices()
             .filter(|&idx| self.body_sql_slot(idx).is_some_and(|s| !s.is_empty()))
             .collect();
-        if carriers.is_empty() {
+        let ca_carriers: Vec<petgraph::graph::EdgeIndex> = self
+            .graph
+            .edge_indices()
+            .filter(|&idx| self.column_analysis_is_carrier(idx))
+            .collect();
+        if carriers.is_empty() && ca_carriers.is_empty() {
             return self.retire_records(store_path);
         }
 
@@ -1987,29 +2272,210 @@ impl GraphStore {
             rewrites.push((idx, reference, fragment_count, total_bytes));
         }
 
+        // Body records occupy the region prefix; the count the census gate compares against
+        // is fixed here, before any column-analysis record is appended.
+        let body_records = writer.record_count();
+
+        let mut ca_rewrites: Vec<(petgraph::graph::EdgeIndex, crate::graph::ColumnDataSlot)> =
+            Vec::with_capacity(ca_carriers.len());
+        for &idx in &ca_carriers {
+            let slot = match self.column_data_slot(idx) {
+                Some(slot) => slot.clone(),
+                None => continue,
+            };
+            let new_slot = match &slot {
+                ColumnDataSlot::Inline(analysis) => {
+                    let edge_tag = self.edge_kind_tag(idx);
+                    let reference = self.append_column_record(&mut writer, idx, analysis)?;
+                    ColumnDataSlot::stored_from_inline(reference, analysis, edge_tag)
+                }
+                ColumnDataSlot::Stored {
+                    sidecar,
+                    mapping_count,
+                    edge_kind_tag,
+                    read_tables,
+                } => {
+                    let reader = previous
+                        .as_deref()
+                        .ok_or_else(|| self.column_records_missing_error(idx))?;
+                    let (kind, payload) = reader.read_raw(sidecar)?;
+                    let expected = Self::record_kind_for_tag(*edge_kind_tag);
+                    if Some(kind) != expected {
+                        return Err(self.column_records_kind_error(sidecar.offset, kind));
+                    }
+                    let reference = writer.append_raw(kind, &payload)?;
+                    ColumnDataSlot::Stored {
+                        sidecar: reference,
+                        mapping_count: *mapping_count,
+                        edge_kind_tag: *edge_kind_tag,
+                        read_tables: read_tables.clone(),
+                    }
+                }
+                ColumnDataSlot::Empty => continue,
+            };
+            ca_rewrites.push((idx, new_slot));
+        }
+
         drop(previous);
         let meta = writer.finish()?;
 
         for (idx, reference, fragment_count, total_bytes) in rewrites {
-            if let Some(slot) = self.body_sql_slot_mut(idx) {
-                *slot = BodySqlSlot::Stored {
+            if let Some(body_sql) = self.body_sql_slot_mut(idx) {
+                *body_sql = BodySqlSlot::Stored {
                     sidecar: reference,
                     fragment_count,
                     total_bytes,
                 };
             }
         }
+        for (idx, new_slot) in ca_rewrites {
+            if let Some(column_analysis) = self.column_data_slot_mut(idx) {
+                *column_analysis = new_slot;
+            }
+        }
         self.sidecar = Some(meta);
+        self.sidecar_body_records = Some(body_records);
         self.records_path = Some(sidecar::records_sidecar_path(store_path));
         let reader = SidecarReader::open(store_path, meta.generation, &meta.digest)?;
         self.records = Some(std::sync::Arc::new(reader));
+        // The container this cache read from is gone; drop it so no stale generation serves.
+        if let Ok(mut cache) = self.ca_cache.lock() {
+            cache.clear();
+        }
         Ok(())
+    }
+
+    /// Whether edge `idx` carries a column analysis that belongs in the container: a
+    /// `Stored` slot (re-pack), or an `Inline` analysis that is safe to convert. A
+    /// `TableAccess` is only converted once `read_tables` is populated, so the
+    /// `Some(empty)` / `None` distinction that drives the lineage hop fallback (#147) is
+    /// preserved rather than flattened into an empty inline copy; a `DependsOn` carries no
+    /// such distinction (its `read_tables` is never read without hydrating) and always moves.
+    fn column_analysis_is_carrier(&self, idx: petgraph::graph::EdgeIndex) -> bool {
+        match self.column_data_slot(idx) {
+            Some(ColumnDataSlot::Stored { .. }) => true,
+            Some(ColumnDataSlot::Inline(analysis)) => match &self.graph[idx] {
+                Edge::DependsOn { .. } => true,
+                _ => analysis.read_tables.is_some(),
+            },
+            _ => false,
+        }
+    }
+
+    fn column_data_slot(&self, idx: petgraph::graph::EdgeIndex) -> Option<&ColumnDataSlot> {
+        match &self.graph[idx] {
+            Edge::TableAccess {
+                column_analysis, ..
+            }
+            | Edge::DependsOn {
+                column_analysis, ..
+            } => Some(column_analysis),
+            _ => None,
+        }
+    }
+
+    fn column_data_slot_mut(
+        &mut self,
+        idx: petgraph::graph::EdgeIndex,
+    ) -> Option<&mut ColumnDataSlot> {
+        match &mut self.graph[idx] {
+            Edge::TableAccess {
+                column_analysis, ..
+            }
+            | Edge::DependsOn {
+                column_analysis, ..
+            } => Some(column_analysis),
+            _ => None,
+        }
+    }
+
+    /// [`Self::column_data_slot_mut`] for a foreign graph clone (see [`Self::exportable_graph`]).
+    fn set_column_slot_inline(
+        graph: &mut CodeGraph,
+        idx: petgraph::graph::EdgeIndex,
+        slot: ColumnDataSlot,
+    ) {
+        match &mut graph[idx] {
+            Edge::TableAccess {
+                column_analysis, ..
+            }
+            | Edge::DependsOn {
+                column_analysis, ..
+            } => *column_analysis = slot,
+            _ => {}
+        }
+    }
+
+    fn edge_kind_tag(&self, idx: petgraph::graph::EdgeIndex) -> u8 {
+        self.graph[idx].kind_tag()
+    }
+
+    /// Which `RecordKind` an edge's column analysis is stored under, derived from the
+    /// owning variant's kind tag (§5.3 row 7): `TableAccess` (10) → a full
+    /// `ColumnAnalysis`; `DependsOn` (11) → a bare `Vec<ColumnMapping>`.
+    fn record_kind_for_tag(tag: u8) -> Option<sidecar::RecordKind> {
+        match tag {
+            10 => Some(sidecar::RecordKind::ColumnAnalysis),
+            11 => Some(sidecar::RecordKind::ColumnMappings),
+            _ => None,
+        }
+    }
+
+    /// Append one `Inline` analysis to the container under the kind its edge selects,
+    /// storing a `TableAccess` analysis with `read_tables` cleared (it is duplicated inline
+    /// in the slot) and a `DependsOn` as just its `column_mappings`.
+    fn append_column_record(
+        &self,
+        writer: &mut SidecarWriter,
+        idx: petgraph::graph::EdgeIndex,
+        analysis: &crate::parser::ColumnAnalysis,
+    ) -> crate::error::Result<sidecar::SidecarRef> {
+        match self.edge_kind_tag(idx) {
+            11 => writer.append(&analysis.column_mappings.clone()),
+            _ => {
+                let mut stored = analysis.clone();
+                stored.read_tables = None;
+                writer.append(&stored)
+            }
+        }
+    }
+
+    fn column_records_missing_error(
+        &self,
+        idx: petgraph::graph::EdgeIndex,
+    ) -> crate::error::CodeWebError {
+        crate::error::CodeWebError::SidecarMismatch {
+            path: self.records_path.clone().unwrap_or_default(),
+            reason: format!(
+                "edge {} references a records container but none is open; run codeweb analyze -p <root>",
+                idx.index()
+            ),
+        }
+    }
+
+    fn column_records_kind_error(
+        &self,
+        offset: u64,
+        found: sidecar::RecordKind,
+    ) -> crate::error::CodeWebError {
+        crate::error::CodeWebError::CorruptRecord {
+            path: self.records_path.clone().unwrap_or_default(),
+            offset,
+            reason: format!(
+                "column-analysis re-pack met an unexpected {:?} record",
+                found
+            ),
+        }
     }
 
     /// Forget the container: no live node points into it any more, so the file goes
     /// with them and the next save starts a fresh generation.
     fn retire_records(&mut self, store_path: &Path) -> crate::error::Result<()> {
         self.sidecar = None;
+        self.sidecar_body_records = None;
+        if let Ok(mut cache) = self.ca_cache.lock() {
+            cache.clear();
+        }
         // Dropped first: an open handle blocks the removal on Windows.
         self.records = None;
         let records_path = sidecar::records_sidecar_path(store_path);
@@ -2033,14 +2499,20 @@ impl GraphStore {
     /// rebuild instead of serving empty payloads.
     fn open_records(&mut self, store_path: &Path) -> crate::error::Result<()> {
         self.records_path = Some(sidecar::records_sidecar_path(store_path));
+        if let Ok(mut cache) = self.ca_cache.lock() {
+            cache.clear();
+        }
         let Some(meta) = self.sidecar else {
             // Deep defence against a half-copied artefact set: META says "no container"
             // while nodes still carry `Stored` pointers. Reachable only from hand-written
             // wire bytes; pinned by `should_reject_stored_pointers_when_the_meta_claims_no_container`
             // (PR #208 note 3). Without it such a pointer would silently read as "this
-            // procedure has no SQL".
+            // procedure has no SQL". Column-analysis pointers get the same treatment (#202 4c).
             if let Some(idx) = self.first_stored_body() {
                 return Err(self.records_missing_error(idx));
+            }
+            if let Some(idx) = self.first_stored_column() {
+                return Err(self.column_records_missing_error(idx));
             }
             self.records = None;
             return Ok(());
@@ -2048,6 +2520,15 @@ impl GraphStore {
         let reader = SidecarReader::open(store_path, meta.generation, &meta.digest)?;
         self.records = Some(std::sync::Arc::new(reader));
         Ok(())
+    }
+
+    fn first_stored_column(&self) -> Option<petgraph::graph::EdgeIndex> {
+        self.graph.edge_indices().find(|&idx| {
+            matches!(
+                self.column_data_slot(idx),
+                Some(ColumnDataSlot::Stored { .. })
+            )
+        })
     }
 
     fn save_manifest_sidecar(
@@ -3145,7 +3626,7 @@ mod tests {
                     file: std::sync::Arc::new(std::path::PathBuf::from("a.sql")),
                     line: 5,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -3202,7 +3683,7 @@ mod tests {
                     file: std::sync::Arc::new(std::path::PathBuf::from("a.sql")),
                     line: 5,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -4402,7 +4883,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -4730,7 +5211,7 @@ mod tests {
                     file: std::sync::Arc::new(std::path::PathBuf::from("lineage/excel")),
                     line: 0,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         let store_b = GraphStore::from_graph("cgef-import", graph_b);
@@ -5070,7 +5551,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         let store_a = GraphStore::from_graph("a", graph_a);
@@ -5099,7 +5580,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         let store_b = GraphStore::from_graph("b", graph_b);
@@ -5284,7 +5765,7 @@ mod tests {
                         modes,
                         write_kinds: std::collections::HashSet::new(),
                         location: loc.clone(),
-                        column_analysis: None,
+                        column_analysis: crate::graph::ColumnDataSlot::Empty,
                     },
                 );
             }
@@ -5363,7 +5844,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         let store_a = GraphStore::from_graph("a", graph_a);
@@ -7767,7 +8248,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: wk.clone(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -7778,7 +8259,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: wk,
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -7792,7 +8273,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: wk2.clone(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -7803,7 +8284,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: wk2,
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -7815,7 +8296,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -7924,7 +8405,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Write,
                 write_kinds: HashSet::new(),
                 location: loc.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -8100,8 +8581,8 @@ mod tests {
     #[test]
     fn should_skip_derived_graph_indexes_on_disk_and_rebuild_on_load() {
         assert_eq!(
-            STORE_VERSION, 18,
-            "Tier 4 4b-2 moves body_sql to the records sidecar and bumps STORE_VERSION to 18"
+            STORE_VERSION, 19,
+            "Tier 4 4c-1 puts Edge column_analysis in a ColumnDataSlot and bumps STORE_VERSION to 19"
         );
 
         let dir = TempDir::new().unwrap();
@@ -8155,7 +8636,7 @@ mod tests {
                     file: std::sync::Arc::new(PathBuf::from("sales.sql")),
                     line: 12,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -8322,7 +8803,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: HashSet::new(),
                 location: loc_b.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -8348,7 +8829,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: HashSet::new(),
                 location: loc_a.clone(),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 

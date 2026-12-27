@@ -119,6 +119,19 @@ impl SidecarRecord for Vec<crate::graph::ProcedureBodySql> {
     const KIND: RecordKind = RecordKind::BodySql;
 }
 
+/// A `Edge::TableAccess` column analysis, written with `read_tables` cleared (it lives
+/// inline in the [`crate::graph::ColumnDataSlot`] instead) and grafted back on hydrate.
+impl SidecarRecord for crate::parser::ColumnAnalysis {
+    const KIND: RecordKind = RecordKind::ColumnAnalysis;
+}
+
+/// The `column_mappings` of a view `Edge::DependsOn`, stored bare (issue #202 §5.3 row 7)
+/// so a view dependency skips the eleven empty `ColumnAnalysis` field headers and §6's
+/// selective rebuild can skip this kind entirely when a query wants only table access.
+impl SidecarRecord for Vec<crate::parser::ColumnMapping> {
+    const KIND: RecordKind = RecordKind::ColumnMappings;
+}
+
 /// Identity of one published sidecar generation, persisted in the store so the two
 /// files can be cross-checked on load. Serialized inside `GraphStore` from 4b-2
 /// onward, therefore feature-independent like every other persisted type.

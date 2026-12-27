@@ -1319,7 +1319,7 @@ impl GraphBuilder {
                                         file: file_arc.clone(),
                                         line: info.start_line,
                                     },
-                                    column_analysis: view_column_analysis.clone(),
+                                    column_analysis: view_column_analysis.clone().into(),
                                 },
                             );
                         }
@@ -2029,7 +2029,7 @@ impl GraphBuilder {
                                         file: file_arc.clone(),
                                         line: info.start_line,
                                     },
-                                    column_analysis: view_column_analysis.clone(),
+                                    column_analysis: view_column_analysis.clone().into(),
                                 },
                             );
                         }
@@ -4128,9 +4128,9 @@ impl GraphBuilder {
                                     .clone()
                             };
                             ca.read_tables = Some(read_tables);
-                            Some(Box::new(ca))
+                            crate::graph::ColumnDataSlot::Inline(Box::new(ca))
                         } else {
-                            None
+                            crate::graph::ColumnDataSlot::Empty
                         },
                     },
                 );
@@ -4512,7 +4512,11 @@ impl GraphBuilder {
                 ..
             } = &graph[keep]
             {
-                (*modes, write_kinds.clone(), column_analysis.clone())
+                (
+                    *modes,
+                    write_kinds.clone(),
+                    column_analysis.to_owned_option(),
+                )
             } else {
                 continue;
             };
@@ -4539,7 +4543,7 @@ impl GraphBuilder {
                     // alias_map extend (first-wins on key collision), so statements that
                     // write the same table with distinct filters/joins don't lose all but
                     // the first statement's diagnostics.
-                    if let Some(ca) = column_analysis {
+                    if let Some(ca) = column_analysis.as_inline() {
                         match &mut merged_col {
                             Some(m) => {
                                 let sets = merge_sets.get_or_insert_with(|| {
@@ -4609,7 +4613,7 @@ impl GraphBuilder {
                                         .or_insert_with(|| table.clone());
                                 }
                             }
-                            None => merged_col = Some(ca.clone()),
+                            None => merged_col = Some(Box::new(ca.clone())),
                         }
                     }
                 }
@@ -4623,7 +4627,7 @@ impl GraphBuilder {
             {
                 *modes = merged_modes;
                 *write_kinds = merged_kinds;
-                *column_analysis = merged_col;
+                *column_analysis = merged_col.into();
             }
             edges_to_remove.extend(edge_indices);
         }
@@ -6145,7 +6149,7 @@ mod tests {
                     modes: AccessMode::Read,
                     write_kinds: HashSet::new(),
                     location: loc(i),
-                    column_analysis: None,
+                    column_analysis: crate::graph::ColumnDataSlot::Empty,
                 },
             );
         }
@@ -6158,7 +6162,7 @@ mod tests {
                     modes: AccessMode::Write,
                     write_kinds: HashSet::new(),
                     location: loc(100 + i),
-                    column_analysis: None,
+                    column_analysis: crate::graph::ColumnDataSlot::Empty,
                 },
             );
         }
@@ -6234,7 +6238,7 @@ mod tests {
 
         let ca = match &graph[write_edges[0]] {
             Edge::TableAccess {
-                column_analysis: Some(ca),
+                column_analysis: crate::graph::ColumnDataSlot::Inline(ca),
                 ..
             } => ca,
             other => panic!("expected TableAccess edge with column_analysis, got {other:?}"),
@@ -8265,7 +8269,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc(4),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         ctx.graph.add_edge(
@@ -8276,7 +8280,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc(4),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -10693,7 +10697,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                         file: file.clone(),
                         line,
                     },
-                    column_analysis: None,
+                    column_analysis: crate::graph::ColumnDataSlot::Empty,
                 },
             );
         }
@@ -10885,7 +10889,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                         file: file.clone(),
                         line: i + 10,
                     },
-                    column_analysis: Some(Box::new(ca)),
+                    column_analysis: crate::graph::ColumnDataSlot::Inline(Box::new(ca)),
                 },
             );
         }
@@ -10895,7 +10899,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
         assert_eq!(graph.edge_count(), 1);
         let edge = graph.edge_weights().next().unwrap();
         let Edge::TableAccess {
-            column_analysis: Some(ca),
+            column_analysis: crate::graph::ColumnDataSlot::Inline(ca),
             ..
         } = edge
         else {
@@ -10936,7 +10940,7 @@ END;
         for edge_idx in graph.edge_indices() {
             let Edge::TableAccess {
                 modes,
-                column_analysis: Some(ca),
+                column_analysis: crate::graph::ColumnDataSlot::Inline(ca),
                 ..
             } = &graph[edge_idx]
             else {
@@ -11023,7 +11027,7 @@ WHERE a.status = 'ACTIVE';
         let mut depends_on_count = 0usize;
         for edge_idx in graph.edge_indices() {
             if let Edge::DependsOn {
-                column_analysis: Some(ca),
+                column_analysis: crate::graph::ColumnDataSlot::Inline(ca),
                 ..
             } = &graph[edge_idx]
             {
@@ -11298,7 +11302,7 @@ WHERE a.status = 'ACTIVE';
                     modes: AccessMode::Read,
                     write_kinds: HashSet::new(),
                     location: loc_b.clone(),
-                    column_analysis: None,
+                    column_analysis: crate::graph::ColumnDataSlot::Empty,
                 },
             },
             // Target explicit sequence deleted -> demote to implicit Sequence.

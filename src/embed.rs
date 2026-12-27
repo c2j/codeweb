@@ -792,7 +792,7 @@ mod tests {
                 modes: AccessMode::Read | AccessMode::Write,
                 write_kinds: HashSet::from([WriteKind::Insert, WriteKind::SelectInto]),
                 location: loc("b.sql", 13),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         g.add_edge(
@@ -800,7 +800,7 @@ mod tests {
             view,
             Edge::DependsOn {
                 location: loc("b.sql", 14),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         g.add_edge(
@@ -846,7 +846,7 @@ mod tests {
                 modes: AccessMode::Read,
                 write_kinds: HashSet::new(),
                 location: loc("X.java", 7),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
