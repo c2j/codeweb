@@ -81,6 +81,14 @@ pub struct RssLimit {
     pub source: RssLimitSource,
 }
 
+/// The single accept-rule for `CODEWEB_RSS_LIMIT_MB` values (PR #214 review
+/// note 4): trim, parse as `u64`, demand `> 0`. Consumed by both
+/// [`resolve_rss_limit_bytes`] and [`rss_limit_env_parse_warning`] so the two
+/// sides can no longer drift.
+pub fn parse_rss_limit_env_mb(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|&v| v > 0)
+}
+
 /// Pure resolution of the RSS waterline: explicit env (MiB, must be > 0) wins
 /// verbatim; otherwise `min(RSS_LIMIT_CAP_MB, total / 4)` when physical memory
 /// is known, capped with a 1 MiB floor; otherwise the fallback cap.
@@ -89,10 +97,7 @@ pub fn resolve_rss_limit_bytes(
     total_mem_bytes: Option<u64>,
 ) -> RssLimit {
     let mib = 1024u64 * 1024;
-    if let Some(mb) = explicit_mb
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0)
-    {
+    if let Some(mb) = explicit_mb.and_then(parse_rss_limit_env_mb) {
         return RssLimit {
             bytes: mb.saturating_mul(mib),
             source: RssLimitSource::ExplicitEnv(mb),
@@ -129,7 +134,7 @@ pub fn configured_rss_limit() -> RssLimit {
 /// was in force. Unset / empty stays silent; usable values never warn.
 pub fn rss_limit_env_parse_warning(raw: Option<&str>) -> Option<String> {
     let raw = raw.filter(|s| !s.trim().is_empty())?;
-    let usable = matches!(raw.trim().parse::<u64>(), Ok(v) if v > 0);
+    let usable = parse_rss_limit_env_mb(raw).is_some();
     if usable {
         return None;
     }
@@ -394,6 +399,21 @@ mod tests {
     fn should_read_nonzero_current_rss_on_unix() {
         let rss = current_rss_bytes().expect("current_rss_bytes should succeed on Linux/macOS");
         assert!(rss > 0, "process RSS must be > 0 bytes");
+    }
+
+    /// PR #214 review note 4: the accept-rule ("positive integer MB after
+    /// trimming") had two copies — one in `resolve_rss_limit_bytes`, one in
+    /// `rss_limit_env_parse_warning`. Pin the extracted shared rule on the same
+    /// matrix both callers were locked to, so the next divergence fails here.
+    #[test]
+    fn should_accept_only_positive_integer_mb_in_the_shared_env_rule() {
+        assert_eq!(parse_rss_limit_env_mb("1024"), Some(1024));
+        assert_eq!(parse_rss_limit_env_mb(" 42 "), Some(42));
+        assert_eq!(parse_rss_limit_env_mb("0"), None);
+        assert_eq!(parse_rss_limit_env_mb("-5"), None);
+        assert_eq!(parse_rss_limit_env_mb("2G"), None);
+        assert_eq!(parse_rss_limit_env_mb("not-a-number"), None);
+        assert_eq!(parse_rss_limit_env_mb(""), None);
     }
 
     #[test]

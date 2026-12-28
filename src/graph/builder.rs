@@ -167,6 +167,10 @@ pub struct GraphBuildContext {
     /// removed only inside `finalize_graph`, after the last spill pass — so every edge below
     /// the cursor has already been visited.
     pub spill_cursor: usize,
+    /// Next node index to examine for body spilling (4c-3b). Same append-only window as
+    /// [`Self::spill_cursor`]: routine nodes are removed only inside `finalize_graph`,
+    /// after the last spill pass.
+    pub body_spill_cursor: usize,
 }
 
 impl Default for GraphBuildContext {
@@ -192,6 +196,7 @@ impl GraphBuildContext {
             build_spill: None,
             carried_records: None,
             spill_cursor: 0,
+            body_spill_cursor: 0,
         }
     }
 
@@ -218,6 +223,7 @@ impl GraphBuildContext {
             build_spill: None,
             carried_records: None,
             spill_cursor: 0,
+            body_spill_cursor: 0,
         };
 
         for idx in ctx.graph.node_indices() {
@@ -859,6 +865,64 @@ impl GraphBuilder {
             };
             if let Some(column_analysis) = Self::edge_column_slot_mut(&mut ctx.graph[idx]) {
                 *column_analysis = final_slot;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the `Inline` routine bodies added since the previous pass into the build-time
+    /// spill container, converting their slots to tag-carrying `Stored` (issue #202 Tier 4
+    /// §11.3, 4c-3b L1).
+    ///
+    /// Convertibility and payload mirror the `Inline` branch of `GraphStore::flush_records`
+    /// exactly — non-empty bodies only, the whole `Vec<ProcedureBodySql>` as one
+    /// `RecordKind::BodySql` record, counts kept in the slot — so the save-time repack from
+    /// the spill produces the identical canonical container. Only `Procedure`/`Function`
+    /// slots move; every other node kind is skipped. Without [`Self::enable_build_spill`]
+    /// this is a no-op, and an I/O error aborts the build mid-node exactly like
+    /// [`Self::spill_column_analysis`] does mid-edge.
+    pub fn spill_body_sql(ctx: &mut GraphBuildContext) -> crate::error::Result<()> {
+        let Some(spill) = ctx.build_spill.clone() else {
+            return Ok(());
+        };
+        // Append-only between passes (see `body_spill_cursor`), so the cursor skips
+        // exactly the nodes a previous pass already examined.
+        let next_index = ctx.graph.node_count();
+        while ctx.body_spill_cursor < next_index {
+            let idx = petgraph::graph::NodeIndex::new(ctx.body_spill_cursor);
+            ctx.body_spill_cursor += 1;
+            let fragments = match &mut ctx.graph[idx] {
+                Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => {
+                    match body_sql {
+                        BodySqlSlot::Inline(fragments) if !fragments.is_empty() => {
+                            std::mem::take(fragments)
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let total_bytes = fragments
+                .iter()
+                .map(|f| f.sql_text.len())
+                .sum::<usize>()
+                .try_into()
+                .map_err(|_| crate::error::CodeWebError::ExportError {
+                    message: format!(
+                        "body_sql of node {} exceeds the 4 GiB sidecar size field",
+                        idx.index()
+                    ),
+                })?;
+            let fragment_count = fragments.len() as u32;
+            let reference = spill.append(&fragments)?;
+            if let Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } =
+                &mut ctx.graph[idx]
+            {
+                *body_sql = BodySqlSlot::Stored {
+                    sidecar: reference,
+                    fragment_count,
+                    total_bytes,
+                };
             }
         }
         Ok(())
@@ -11984,6 +12048,176 @@ WHERE a.status = 'ACTIVE';
             .deserialize(&payload)
             .unwrap();
         assert_eq!(maps, vec![mapping("c")]);
+    }
+
+    /// 4c-3b (L1): routine bodies mirror the 4c-2 column-analysis spill — each chunk
+    /// pass moves non-empty `Inline` bodies into the build-spill container as
+    /// tag-carrying `Stored` refs, in node order and with exactly the same payload
+    /// framing as the `Inline` branch of `GraphStore::flush_records`, so the save-time
+    /// repack is byte-equivalent. Empty bodies stay `Inline` (they were never
+    /// externalized); the cursor converts freshly appended nodes on the next pass and
+    /// re-runs convert nothing; without `enable_build_spill` the pass is a no-op.
+    #[test]
+    fn should_spill_inline_routine_bodies_into_build_spill() {
+        use crate::graph::sidecar::{BuildColumnSpill, RecordKind};
+        use crate::graph::{
+            BodySqlSlot, Node, ProcedureBodySql, RoutineId, RoutineKind, SourceLocation,
+        };
+        use bincode::Options;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut ctx = crate::graph::builder::GraphBuildContext::new();
+        GraphBuilder::enable_build_spill(&mut ctx, &dir.path().join("store.bincode")).unwrap();
+
+        let file = std::sync::Arc::new(PathBuf::from("t.sql"));
+        let frag = |text: &str, line: usize| ProcedureBodySql {
+            sql_text: text.to_string(),
+            kind: "INSERT".to_string(),
+            line: Some(line),
+        };
+        let loc = SourceLocation {
+            file: file.clone(),
+            line: 1,
+        };
+        let id = |name: &str, kind| RoutineId {
+            schema: Some("app".to_string()),
+            package: None,
+            name: name.to_string(),
+            kind,
+        };
+        let bodies = || {
+            vec![
+                frag("insert into app.a select * from app.b", 2),
+                frag("commit", 9),
+            ]
+        };
+        ctx.graph.add_node(Node::Procedure {
+            id: id("p_etl", RoutineKind::Procedure),
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(bodies()),
+        });
+        ctx.graph.add_node(Node::Function {
+            id: id("f_cnt", RoutineKind::Function),
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![frag("select count(*) from app.b", 3)]),
+        });
+        ctx.graph.add_node(Node::Procedure {
+            id: id("p_empty", RoutineKind::Procedure),
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(Vec::new()),
+        });
+        ctx.graph.add_node(Node::Unresolved {
+            raw_expr: Box::new("dyn_call".to_string()),
+            context: Box::new("test".to_string()),
+        });
+
+        GraphBuilder::spill_body_sql(&mut ctx).unwrap();
+        let spill = ctx.build_spill.clone().unwrap();
+        assert_eq!(
+            spill.record_count(),
+            2,
+            "the two non-empty bodies append exactly one record each"
+        );
+
+        fn body_slot(graph: &crate::graph::CodeGraph, i: usize) -> &BodySqlSlot {
+            match &graph[petgraph::graph::NodeIndex::new(i)] {
+                Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => body_sql,
+                other => panic!("unexpected node {other:?}"),
+            }
+        }
+        let BodySqlSlot::Stored {
+            sidecar,
+            fragment_count,
+            total_bytes,
+        } = body_slot(&ctx.graph, 0)
+        else {
+            panic!("non-empty body must convert to Stored")
+        };
+        assert!(
+            BuildColumnSpill::owns(sidecar),
+            "build-time body refs carry the spill tag"
+        );
+        assert_eq!(*fragment_count, 2);
+        assert_eq!(
+            *total_bytes as usize,
+            bodies().iter().map(|f| f.sql_text.len()).sum::<usize>(),
+            "total_bytes is the sql_text byte sum, as flush_records computes it"
+        );
+        let first_offset = sidecar.offset;
+        let (kind, payload) = spill.read_raw(sidecar).unwrap();
+        assert_eq!(kind, RecordKind::BodySql);
+        let back: Vec<ProcedureBodySql> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(payload.len() as u64)
+            .deserialize(&payload)
+            .unwrap();
+        assert_eq!(back, bodies(), "the spilled payload round-trips exactly");
+        assert!(
+            matches!(
+                body_slot(&ctx.graph, 1),
+                BodySqlSlot::Stored {
+                    fragment_count: 1,
+                    ..
+                }
+            ),
+            "the function body converts too"
+        );
+        assert!(
+            matches!(body_slot(&ctx.graph, 2), BodySqlSlot::Inline(f) if f.is_empty()),
+            "empty bodies must stay Inline (flush_records never externalizes them)"
+        );
+
+        // Cursor semantics: appended nodes convert on the next pass, converted ones
+        // and untouched nodes do not move again, re-runs are no-ops.
+        ctx.graph.add_node(Node::Procedure {
+            id: id("p_late", RoutineKind::Procedure),
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![frag("update app.a set x = 1", 1)]),
+        });
+        GraphBuilder::spill_body_sql(&mut ctx).unwrap();
+        assert_eq!(
+            spill.record_count(),
+            3,
+            "only the appended node converts on the next pass"
+        );
+        let BodySqlSlot::Stored { sidecar, .. } = body_slot(&ctx.graph, 0) else {
+            panic!("converted slot must not churn")
+        };
+        assert_eq!(sidecar.offset, first_offset, "cursor skips converted nodes");
+        assert!(matches!(
+            body_slot(&ctx.graph, 4),
+            BodySqlSlot::Stored { .. }
+        ));
+        GraphBuilder::spill_body_sql(&mut ctx).unwrap();
+        assert_eq!(
+            spill.record_count(),
+            3,
+            "a re-run with no new nodes is a no-op"
+        );
+
+        // No spill container enabled → pure no-op (one-shot build() shape).
+        let mut plain = crate::graph::builder::GraphBuildContext::new();
+        plain.graph.add_node(Node::Procedure {
+            id: id("p_plain", RoutineKind::Procedure),
+            location: loc,
+            partial: false,
+            body_sql: BodySqlSlot::Inline(bodies()),
+        });
+        GraphBuilder::spill_body_sql(&mut plain).unwrap();
+        assert!(
+            matches!(
+                &plain.graph[petgraph::graph::NodeIndex::new(0)],
+                Node::Procedure {
+                    body_sql: BodySqlSlot::Inline(_),
+                    ..
+                }
+            ),
+            "without enable_build_spill the bodies stay resident"
+        );
     }
 
     /// Review note 2 (T2) teeth: the "serialize failed → hydrate a clone" branch of
