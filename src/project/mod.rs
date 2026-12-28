@@ -698,13 +698,17 @@ impl Project {
 
         let variant_start = std::time::Instant::now();
         new_store.enrich_fingerprint_index_with_variants(&variant_map);
+        // 4c-3c L3: the map's only reader just ran; free its strings before the save
+        // window's serialization churn instead of at function end.
+        drop(variant_map);
         runtime::log_substage_metrics("save_variant_map", variant_start.elapsed().as_millis());
 
-        // Build manifest from collected hashes (no re-reading files)
+        // Build manifest from collected hashes (no re-reading files). 4c-3c L3: consume
+        // the vector — cloning each entry left a second full copy resident through save.
         let manifest_start = std::time::Instant::now();
-        let mut new_records = Vec::new();
-        for (path, hash, file_type) in &all_hashes {
-            if let Some(record) = FileRecord::from_parts(path.clone(), hash.clone(), *file_type) {
+        let mut new_records = Vec::with_capacity(all_hashes.len());
+        for (path, hash, file_type) in std::mem::take(&mut all_hashes) {
+            if let Some(record) = FileRecord::from_parts(path, hash, file_type) {
                 new_records.push(record);
             }
         }
