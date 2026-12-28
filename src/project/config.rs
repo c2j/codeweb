@@ -33,6 +33,11 @@ pub struct AnalysisConfig {
     /// Default: 100. Upper bound: 100 (set lower only).
     #[serde(default = "default_sql_chunk_size")]
     pub sql_chunk_size: usize,
+    /// Files per planned build shard (issue #202 §11.4-1, Tier 5a window).
+    /// 5a-1: drives only the `shard_plan` / `shard_residency` telemetry bills;
+    /// the build stays monolithic. Unset = `runtime::DEFAULT_BUILD_SHARD_FILES`.
+    #[serde(default)]
+    pub build_shard_files: Option<usize>,
     /// Column names whose literal values `codeweb columns --format seed-hints`
     /// enumerates as `discriminator_values` (#181). Empty by default: codeweb has
     /// no built-in domain knowledge, so a project opts in explicitly.
@@ -188,6 +193,8 @@ name = "{}"
 paths = [{}]
 # exclude = ["**/test/**", "**/generated/**"]
 # sql_chunk_size = 100
+# Files per planned build shard (Tier 5a window); unset uses the built-in default.
+# build_shard_files = 2000
 # Columns whose literal values `columns --format seed-hints` enumerates as
 # discriminator_values, e.g. discriminator_columns = ["operation_no"]
 # discriminator_columns = []
@@ -240,6 +247,27 @@ mod tests {
     fn template_mentions_discriminator_columns() {
         assert!(
             ProjectConfig::default_template("p").contains("discriminator_columns"),
+            "the generated codeweb.toml should document the new setting"
+        );
+    }
+
+    #[test]
+    fn build_shard_files_defaults_to_none_and_is_read_from_analysis() {
+        let absent = ProjectConfig::load("[project]\nname = \"p\"\n").expect("parse");
+        assert_eq!(
+            absent.analysis.build_shard_files, None,
+            "an unset knob must stay distinguishable from an explicit value"
+        );
+        let set =
+            ProjectConfig::load("[project]\nname = \"p\"\n\n[analysis]\nbuild_shard_files = 250\n")
+                .expect("parse");
+        assert_eq!(set.analysis.build_shard_files, Some(250));
+    }
+
+    #[test]
+    fn template_mentions_build_shard_files() {
+        assert!(
+            ProjectConfig::default_template("p").contains("build_shard_files"),
             "the generated codeweb.toml should document the new setting"
         );
     }

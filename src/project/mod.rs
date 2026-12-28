@@ -377,6 +377,14 @@ impl Project {
             );
         }
 
+        // 5a-1 (issue #202 §11.4): plan this run's shard windows and bill residency
+        // at each shard completion. INFO telemetry only — the build stays monolithic
+        // until 5a-2 gives the plan a flush window.
+        let shard_window =
+            runtime::resolve_build_shard_window(self.config.analysis.build_shard_files);
+        let mut shard_reporter =
+            runtime::ShardReporter::new(runtime::plan_build_shards(total, shard_window));
+
         // Phase 3-4: Chunked parsing + streaming graph building
         // SQL files are parsed in chunks to bound peak memory. Each chunk's
         // parsed AST is dropped before the next chunk begins.
@@ -416,6 +424,7 @@ impl Project {
             GraphBuilder::build_sql_chunk(&mut ctx, &parsed);
             GraphBuilder::spill_column_analysis(&mut ctx)?;
             GraphBuilder::spill_body_sql(&mut ctx)?;
+            shard_reporter.note_files(chunk.len(), ctx.graph.node_count(), ctx.graph.edge_count());
             // parsed dropped here — AST memory freed
         }
 
@@ -512,6 +521,11 @@ impl Project {
                 );
                 GraphBuilder::spill_column_analysis(&mut ctx)?;
                 GraphBuilder::spill_body_sql(&mut ctx)?;
+                shard_reporter.note_files(
+                    chunk.len(),
+                    ctx.graph.node_count(),
+                    ctx.graph.edge_count(),
+                );
                 // jf_chunk + jmr_chunk dropped here
             }
         }
@@ -579,6 +593,11 @@ impl Project {
                 );
                 GraphBuilder::spill_column_analysis(&mut ctx)?;
                 GraphBuilder::spill_body_sql(&mut ctx)?;
+                shard_reporter.note_files(
+                    chunk.len(),
+                    ctx.graph.node_count(),
+                    ctx.graph.edge_count(),
+                );
                 // flat_chunk + structured_chunk dropped here
             }
         }
@@ -615,6 +634,11 @@ impl Project {
                     );
                     GraphBuilder::spill_column_analysis(&mut ctx)?;
                     GraphBuilder::spill_body_sql(&mut ctx)?;
+                    shard_reporter.note_files(
+                        chunk.len(),
+                        ctx.graph.node_count(),
+                        ctx.graph.edge_count(),
+                    );
                     // results dropped here
                 }
             }

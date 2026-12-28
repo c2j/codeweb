@@ -323,6 +323,108 @@ pub fn log_substage_metrics(stage: &str, elapsed_ms: u128) {
     crate::parse_log::info("analyze", &format_stage_metrics(stage, elapsed_ms, rss));
 }
 
+/// Provisional default for `analysis.build_shard_files` (issue #202 §11.4-1).
+/// 5a-1 only plans over it; 5a-2 gives it a flush window and 5e re-tunes it
+/// against the measured per-shard residency slope — do not treat it as a
+/// settled constant.
+pub const DEFAULT_BUILD_SHARD_FILES: usize = 2000;
+
+/// The build window config-first posture: explicit value wins, `0` clamps to
+/// `1` exactly like `sql_chunk_size.max(1)` at use sites.
+pub fn resolve_build_shard_window(configured: Option<usize>) -> usize {
+    configured.unwrap_or(DEFAULT_BUILD_SHARD_FILES).max(1)
+}
+
+/// 5a-1 (issue #202 §11.7): the deterministic shard grouping for one run's file
+/// lists. `done_at_end[i]` is the cumulative processed-file count that closes
+/// shard `i`; ranges are contiguous over run order, the last shard may be
+/// partial, and an empty run plans zero shards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardPlan {
+    pub window: usize,
+    pub total_files: usize,
+    pub done_at_end: Vec<usize>,
+}
+
+impl ShardPlan {
+    pub fn shard_count(&self) -> usize {
+        self.done_at_end.len()
+    }
+}
+
+pub fn plan_build_shards(total_files: usize, window: usize) -> ShardPlan {
+    let window = window.max(1);
+    let done_at_end = (1..=total_files.div_ceil(window))
+        .map(|i| (i * window).min(total_files))
+        .collect();
+    ShardPlan {
+        window,
+        total_files,
+        done_at_end,
+    }
+}
+
+/// INFO bill for the shard-plan header (issue #202 5a-1): the run's grouping,
+/// disclosed before the first file parses. Deterministic (derived from the
+/// sorted run lists + window alone), so twin equivalence paths can diff the
+/// plan lines byte-for-byte.
+pub fn log_shard_plan(plan: &ShardPlan) {
+    crate::parse_log::info(
+        "analyze",
+        &format!(
+            "stage=shard_plan shards={} window={} files={}",
+            plan.shard_count(),
+            plan.window,
+            plan.total_files
+        ),
+    );
+}
+
+/// Per-shard residency bill (5a-1), INFO-only with the same no-warn side-effect
+/// posture as the 4c-3a substage bills. `done_files` is the shard's planned
+/// cumulative end; nodes/edges are the graph skeleton at the sampling boundary.
+pub fn log_shard_residency(shard: usize, done_files: usize, nodes: usize, edges: usize) {
+    let rss = current_rss_bytes().map(|b| format!("{:.1}", b as f64 / (1024.0 * 1024.0)));
+    crate::parse_log::info(
+        "analyze",
+        &format!(
+            "stage=shard_residency shard={shard} done_files={done_files} nodes={nodes} edges={edges} rss_mb={}",
+            rss.unwrap_or_else(|| "n/a".to_string())
+        ),
+    );
+}
+
+/// Cursor watching the per-type chunk loops: after each chunk advances the
+/// processed count, bill every shard whose window ended at or before it —
+/// exactly once, ascending. Telemetry only; nothing feeds back into the build.
+#[derive(Debug)]
+pub struct ShardReporter {
+    plan: ShardPlan,
+    processed: usize,
+    next: usize,
+}
+
+impl ShardReporter {
+    pub fn new(plan: ShardPlan) -> Self {
+        log_shard_plan(&plan);
+        Self {
+            plan,
+            processed: 0,
+            next: 0,
+        }
+    }
+
+    pub fn note_files(&mut self, files: usize, nodes: usize, edges: usize) {
+        self.processed += files;
+        while self.next < self.plan.done_at_end.len()
+            && self.processed >= self.plan.done_at_end[self.next]
+        {
+            log_shard_residency(self.next, self.plan.done_at_end[self.next], nodes, edges);
+            self.next += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +611,48 @@ mod tests {
             advice.contains("physical memory")
                 || fallback.source == RssLimitSource::DetectionFallback,
             "fallback source must be reportable"
+        );
+    }
+
+    /// 5a-1 Red (issue #202 §11.4/§11.7): the shard plan is a pure function over
+    /// (total files, window). Shards cover contiguous run ranges; the last one may
+    /// be partial; a zero window clamps to 1 like `sql_chunk_size` does at use.
+    #[test]
+    fn should_plan_contiguous_shards_over_run_file_totals() {
+        let plan = plan_build_shards(5, 2);
+        assert_eq!(
+            plan.done_at_end,
+            vec![2, 4, 5],
+            "5 files / window 2 → 2+2+1"
+        );
+        assert_eq!(plan.shard_count(), 3);
+        assert_eq!(plan.total_files, 5);
+        assert_eq!(plan.window, 2);
+
+        assert_eq!(plan_build_shards(10, 10).done_at_end, vec![10]);
+        assert_eq!(plan_build_shards(11, 10).done_at_end, vec![10, 11]);
+        assert_eq!(plan_build_shards(5, 10).done_at_end, vec![5]);
+        assert!(
+            plan_build_shards(0, 3).done_at_end.is_empty(),
+            "an empty run has no shards to report"
+        );
+        assert_eq!(
+            plan_build_shards(3, 0).done_at_end,
+            vec![1, 2, 3],
+            "window 0 must clamp to 1, never divide by zero"
+        );
+    }
+
+    /// 5a-1: the effective window is config-first with a disclosed default, and a
+    /// configured 0 still clamps to 1 (same posture as `sql_chunk_size.max(1)`).
+    #[test]
+    fn should_resolve_build_shard_window_from_config_or_default() {
+        assert_eq!(resolve_build_shard_window(None), DEFAULT_BUILD_SHARD_FILES);
+        assert_eq!(resolve_build_shard_window(Some(7)), 7);
+        assert_eq!(resolve_build_shard_window(Some(0)), 1);
+        assert!(
+            DEFAULT_BUILD_SHARD_FILES >= 1,
+            "the default window must never be empty"
         );
     }
 }
