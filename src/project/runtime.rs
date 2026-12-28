@@ -394,6 +394,24 @@ pub fn log_shard_residency(shard: usize, done_files: usize, nodes: usize, edges:
     );
 }
 
+/// 5a-2: bill one shard container write per sharded build. Same INFO-only
+/// posture as the residency bills; the container itself lands in
+/// `graph::shard`.
+pub fn log_shard_flush(path: &std::path::Path, meta: &crate::graph::shard::ShardContainerMeta) {
+    crate::parse_log::info(
+        "analyze",
+        &format!(
+            "stage=shard_flush path={} blocks={} nodes={} edges={} syms={} bytes={}",
+            path.display(),
+            meta.blocks,
+            meta.node_total,
+            meta.edge_total,
+            meta.sym_total,
+            meta.bytes
+        ),
+    );
+}
+
 /// Cursor watching the per-type chunk loops: after each chunk advances the
 /// processed count, bill every shard whose window ended at or before it —
 /// exactly once, ascending. Telemetry only; nothing feeds back into the build.
@@ -402,6 +420,9 @@ pub struct ShardReporter {
     plan: ShardPlan,
     processed: usize,
     next: usize,
+    /// Cumulative node-count snapshot at each settled shard (5a-2 flush
+    /// boundaries; same chunk-boundary sampling as the residency bill).
+    node_bases: Vec<usize>,
 }
 
 impl ShardReporter {
@@ -411,7 +432,14 @@ impl ShardReporter {
             plan,
             processed: 0,
             next: 0,
+            node_bases: Vec::new(),
         }
+    }
+
+    /// Cumulative node ends recorded at each settled shard, in shard order.
+    /// 5a-2 uses these as the flush boundary table for the shard container.
+    pub fn node_bases(&self) -> &[usize] {
+        &self.node_bases
     }
 
     pub fn note_files(&mut self, files: usize, nodes: usize, edges: usize) {
@@ -420,6 +448,7 @@ impl ShardReporter {
             && self.processed >= self.plan.done_at_end[self.next]
         {
             log_shard_residency(self.next, self.plan.done_at_end[self.next], nodes, edges);
+            self.node_bases.push(nodes);
             self.next += 1;
         }
     }
@@ -653,6 +682,19 @@ mod tests {
         assert!(
             DEFAULT_BUILD_SHARD_FILES >= 1,
             "the default window must never be empty"
+        );
+    }
+
+    #[test]
+    fn should_capture_node_bases_as_shards_settle() {
+        let mut reporter = ShardReporter::new(plan_build_shards(5, 2));
+        reporter.note_files(2, 3, 9);
+        reporter.note_files(2, 7, 15);
+        reporter.note_files(1, 8, 17);
+        assert_eq!(
+            reporter.node_bases(),
+            &[3, 7, 8],
+            "one cumulative node end per settled shard, in settle order"
         );
     }
 }

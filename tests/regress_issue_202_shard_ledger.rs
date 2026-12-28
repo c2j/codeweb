@@ -33,6 +33,17 @@ $$ LANGUAGE plpgsql;
 }
 
 fn analyze_with_window(tmp: &TempDir, files: usize, window: Option<usize>) -> String {
+    analyze_patched(tmp, files, window, false)
+}
+
+/// Analyze `files` procedures with the 5a-2 knobs patched into the template.
+/// The caller keeps `tmp` alive and inspects the artifacts afterwards.
+fn analyze_patched(
+    tmp: &TempDir,
+    files: usize,
+    window: Option<usize>,
+    shard_build: bool,
+) -> String {
     let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tmp.path();
     let src_dir = root.join("sql");
@@ -43,24 +54,74 @@ fn analyze_with_window(tmp: &TempDir, files: usize, window: Option<usize>) -> St
     std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
     std::env::remove_var("CODEWEB_RSS_WARN_MB");
 
-    let mut project = Project::init_at(root, &[src_dir], "shard-ledger").unwrap();
+    Project::init_at(root, &[src_dir], "shard-ledger").unwrap();
+    let toml_path = root.join("codeweb.toml");
+    let mut toml = fs::read_to_string(&toml_path).unwrap();
     if let Some(window) = window {
-        let toml_path = root.join("codeweb.toml");
-        let toml = fs::read_to_string(&toml_path).unwrap();
-        fs::write(
-            &toml_path,
-            toml.replace(
-                "# build_shard_files = 2000",
-                &format!("build_shard_files = {window}"),
-            ),
-        )
-        .unwrap();
-        project = Project::open_exact(root).unwrap();
+        toml = toml.replace(
+            "# build_shard_files = 2000",
+            &format!("build_shard_files = {window}"),
+        );
     }
+    if shard_build {
+        toml = toml.replace("# shard_build = false", "shard_build = true");
+    }
+    fs::write(&toml_path, toml).unwrap();
+    let mut project = Project::open_exact(root).unwrap();
     project.analyze().unwrap();
     drop(project);
 
     fs::read_to_string(root.join(".codeweb").join("parse.log")).expect("parse.log")
+}
+
+/// Per-node/per-edge bincode dump of the saved graph, with the TempDir root
+/// normalized away. store.bincode embeds absolute source paths, so raw bytes
+/// can never match across two directories; the red line is instead byte-exact
+/// over the graph payload once each arm's root (canonical and as-created form)
+/// is swapped for a fixed placeholder. Strictly stronger than the #175
+/// canonical signature, which only tags edge variants.
+fn graph_bytes(tmp: &TempDir) -> Vec<u8> {
+    let as_created = tmp.path().to_string_lossy().into_owned();
+    let canonical = std::fs::canonicalize(tmp.path())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    {
+        let mut project = Project::open_exact(tmp.path()).unwrap();
+        let store = project.load_store().expect("store loads");
+        let graph = store.graph();
+        for idx in graph.node_indices() {
+            out.extend(bincode::serialize(&graph[idx]).unwrap());
+        }
+        for idx in graph.edge_indices() {
+            let (s, d) = graph.edge_endpoints(idx).unwrap();
+            out.extend(bincode::serialize(&(s.index() as u32, d.index() as u32)).unwrap());
+            out.extend(bincode::serialize(&graph[idx]).unwrap());
+        }
+    }
+    let mut roots = vec![as_created, canonical];
+    roots.sort_by_key(|r| std::cmp::Reverse(r.len())); // longest form first
+    for root in roots {
+        if !root.is_empty() {
+            replace_all(&mut out, root.as_bytes(), b"@@ROOT@@");
+        }
+    }
+    out
+}
+
+fn replace_all(haystack: &mut Vec<u8>, needle: &[u8], with: &[u8]) {
+    let mut cursor = 0usize;
+    while let Some(pos) = find_sub(haystack, needle, cursor) {
+        haystack.splice(pos..pos + needle.len(), with.iter().copied());
+        cursor = pos + with.len();
+    }
+}
+
+fn find_sub(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| from + p)
 }
 
 fn residency_lines(log: &str) -> Vec<(usize, usize)> {
@@ -180,4 +241,100 @@ fn should_clamp_a_configured_zero_window_to_one_file_per_shard() {
         vec![(0, 1), (1, 2), (2, 3)],
         "clamped window still bills every shard exactly once"
     );
+}
+#[test]
+fn should_keep_store_bytes_identical_between_monolithic_and_sharded_flush() {
+    let mono = TempDir::new().unwrap();
+    let sharded = TempDir::new().unwrap();
+    let log_mono = analyze_patched(&mono, 5, Some(2), false);
+    let log_sharded = analyze_patched(&sharded, 5, Some(2), true);
+
+    assert!(
+        !log_mono.contains("stage=shard_flush "),
+        "opt-in means opt-in: the default path flushes nothing"
+    );
+    assert!(
+        !mono
+            .path()
+            .join(".codeweb")
+            .join("store.cwebshard")
+            .exists(),
+        "no container on the monolithic path"
+    );
+
+    let flush = log_sharded
+        .lines()
+        .find(|l| l.contains("stage=shard_flush "))
+        .expect("one shard_flush bill per sharded run");
+    for field in ["blocks=3", "nodes=", "edges=", "syms=", "bytes="] {
+        assert!(
+            flush.contains(field),
+            "shard_flush bill lacks {field}: {flush}"
+        );
+    }
+    assert!(
+        !log_sharded.contains("WARN"),
+        "flush telemetry is INFO-only, like every other 5a bill"
+    );
+
+    // The red line (§11.4-4): same corpus, same window — the graph the
+    // store holds must not notice the container existed. Store bytes embed
+    // the absolute TempDir root, so the twin is compared per node / per
+    // edge through their bincode encodings with the root normalized
+    // (see graph_bytes).
+    let store_mono = fs::read(mono.path().join(".codeweb").join("store.bincode")).unwrap();
+    let store_sharded = fs::read(sharded.path().join(".codeweb").join("store.bincode"))
+        .expect("sharded run still saves the store");
+    assert_eq!(store_mono.len(), store_sharded.len(), "twin store size");
+    assert_eq!(
+        graph_bytes(&mono),
+        graph_bytes(&sharded),
+        "twin red line: sharded flush must leave the graph byte-identical"
+    );
+}
+
+#[test]
+fn should_expose_flushed_blocks_and_symbol_runs_matching_the_store() {
+    let sharded = TempDir::new().unwrap();
+    analyze_patched(&sharded, 5, Some(2), true);
+    let container_path = sharded.path().join(".codeweb").join("store.cwebshard");
+    let container = codeweb::graph::shard::ShardContainer::open(&container_path)
+        .expect("flushed container opens");
+    assert_eq!(container.block_count(), 3, "window 2 over 5 files");
+
+    let mut project = Project::open_exact(sharded.path()).unwrap();
+    let store = project.load_store().expect("store loads");
+    assert_eq!(container.node_total(), store.graph().node_count());
+    assert_eq!(container.edges().unwrap().len(), store.graph().edge_count());
+
+    // The container is a prefix of the saved graph: finalize did not
+    // disturb it on this corpus, so global indices line up.
+    use codeweb::graph::key::NodeKey;
+    let mut global = 0usize;
+    for block in 0..container.block_count() {
+        for node in container.node_block(block).unwrap() {
+            let live = &store.graph()[petgraph::graph::NodeIndex::new(global)];
+            assert_eq!(
+                NodeKey::from_node(&node).to_string(),
+                NodeKey::from_node(live).to_string(),
+                "container node {global}"
+            );
+            global += 1;
+        }
+    }
+
+    // Symbol runs agree with the store's own sorted name_index, first
+    // occurrence (lowest global index) per key.
+    let mut first: std::collections::HashMap<&str, u32> = Default::default();
+    for (key, idx) in store.name_index() {
+        first.entry(key.as_str()).or_insert(idx.index() as u32);
+    }
+    assert!(!first.is_empty(), "corpus produced name entries");
+    for (key, want) in &first {
+        assert_eq!(
+            container.lookup_symbol(key).map(|(_, idx)| idx),
+            Some(*want),
+            "symbol run lookup for {key}"
+        );
+    }
 }

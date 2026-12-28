@@ -10,6 +10,7 @@ pub mod key;
 pub mod lineage;
 pub mod query;
 pub mod search;
+pub mod shard;
 pub mod sidecar;
 pub mod store;
 pub mod traverse;

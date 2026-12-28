@@ -38,6 +38,14 @@ pub struct AnalysisConfig {
     /// the build stays monolithic. Unset = `runtime::DEFAULT_BUILD_SHARD_FILES`.
     #[serde(default)]
     pub build_shard_files: Option<usize>,
+    /// Additionally flush the parsed skeleton (per-shard node blocks, one
+    /// global edge block) and the sorted symbol runs into a transient shard
+    /// container next to the store (issue #202 §11.4-1, Tier 5a-2). Opt-in:
+    /// the RAM graph is still the build's source of truth, so the container
+    /// currently costs I/O and buys determinism ground for 5a-3's release path.
+    /// The final store stays byte-identical either way (twin test).
+    #[serde(default)]
+    pub shard_build: bool,
     /// Column names whose literal values `codeweb columns --format seed-hints`
     /// enumerates as `discriminator_values` (#181). Empty by default: codeweb has
     /// no built-in domain knowledge, so a project opts in explicitly.
@@ -194,7 +202,9 @@ paths = [{}]
 # exclude = ["**/test/**", "**/generated/**"]
 # sql_chunk_size = 100
 # Files per planned build shard (Tier 5a window); unset uses the built-in default.
-# build_shard_files = 2000
+# build_shard_files = {shard_files}
+# Flush per-shard skeleton + symbol runs to a transient shard container (Tier 5a-2).
+# shard_build = false
 # Columns whose literal values `columns --format seed-hints` enumerates as
 # discriminator_values, e.g. discriminator_columns = ["operation_no"]
 # discriminator_columns = []
@@ -213,7 +223,8 @@ format = "bincode"
 # ignore_columns = []
 "#,
             escape_toml_basic_string(name),
-            paths_toml
+            paths_toml,
+            shard_files = super::runtime::DEFAULT_BUILD_SHARD_FILES
         )
     }
 }
@@ -269,6 +280,37 @@ mod tests {
         assert!(
             ProjectConfig::default_template("p").contains("build_shard_files"),
             "the generated codeweb.toml should document the new setting"
+        );
+    }
+
+    #[test]
+    fn shard_build_defaults_off_and_is_read_from_analysis() {
+        let absent = ProjectConfig::load("[project]\nname = \"p\"\n").unwrap();
+        assert!(!absent.analysis.shard_build);
+        let set =
+            ProjectConfig::load("[project]\nname = \"p\"\n\n[analysis]\nshard_build = true\n")
+                .unwrap();
+        assert!(set.analysis.shard_build);
+    }
+
+    #[test]
+    fn template_mentions_shard_build() {
+        assert!(
+            ProjectConfig::default_template("p").contains("shard_build"),
+            "5a-2 opt-in knob must be documented in the generated codeweb.toml"
+        );
+    }
+
+    #[test]
+    fn template_interpolates_the_default_shard_window() {
+        // Note #1 from PR #217 review: the template must track
+        // `DEFAULT_BUILD_SHARD_FILES` instead of a second literal.
+        assert!(
+            ProjectConfig::default_template("p").contains(&format!(
+                "# build_shard_files = {}",
+                crate::project::runtime::DEFAULT_BUILD_SHARD_FILES
+            )),
+            "template default must be interpolated from the runtime constant"
         );
     }
 }
