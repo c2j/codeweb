@@ -290,6 +290,14 @@ pub fn log_stage_metrics(stage: &str, elapsed_ms: u128, rss_warn_threshold: u64)
     }
 }
 
+/// INFO-only bill line for Phase 6 sub-stages (issue #202 4c-3a): the ledger
+/// must not add warn-threshold side effects on top of the aggregate `save`
+/// line, so these boundaries report RSS without re-checking the threshold.
+pub fn log_substage_metrics(stage: &str, elapsed_ms: u128) {
+    let rss = current_rss_bytes();
+    crate::parse_log::info("analyze", &format_stage_metrics(stage, elapsed_ms, rss));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +374,34 @@ mod tests {
     fn should_read_nonzero_current_rss_on_unix() {
         let rss = current_rss_bytes().expect("current_rss_bytes should succeed on Linux/macOS");
         assert!(rss > 0, "process RSS must be > 0 bytes");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn should_log_substage_metrics_as_info_only_without_warn_side_effect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::parse_log::init(dir.path());
+        // A threshold param does not even exist on the substage helper, so it
+        // structurally cannot emit a memory warn; pin that no warn is counted.
+        log_substage_metrics("save_index", 42);
+        let (warnings, _errors) = crate::parse_log::summary();
+        assert_eq!(
+            warnings, 0,
+            "substage billing must never raise the warn count"
+        );
+        let log = std::fs::read_to_string(dir.path().join("parse.log")).unwrap();
+        let line = log
+            .lines()
+            .find(|l| l.contains("stage=save_index "))
+            .expect("substage line must be written");
+        assert!(
+            line.starts_with("[INFO]"),
+            "substage billing is INFO-only: {line}"
+        );
+        assert!(
+            line.contains("elapsed_ms=42") && line.contains("rss_mb="),
+            "substage line must carry elapsed + rss metrics: {line}"
+        );
     }
 
     #[test]

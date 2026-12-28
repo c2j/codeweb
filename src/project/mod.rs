@@ -671,9 +671,16 @@ impl Project {
             store
         };
         new_store.attach_build_spill(build_spill);
+        // 4c-3a bill: eager fingerprint/lock index build (full) or preserved-index
+        // remap (incremental) both happen inside the store constructor above.
+        runtime::log_substage_metrics("save_index", save_start.elapsed().as_millis());
+
+        let variant_start = std::time::Instant::now();
         new_store.enrich_fingerprint_index_with_variants(&variant_map);
+        runtime::log_substage_metrics("save_variant_map", variant_start.elapsed().as_millis());
 
         // Build manifest from collected hashes (no re-reading files)
+        let manifest_start = std::time::Instant::now();
         let mut new_records = Vec::new();
         for (path, hash, file_type) in &all_hashes {
             if let Some(record) = FileRecord::from_parts(path.clone(), hash.clone(), *file_type) {
@@ -682,6 +689,7 @@ impl Project {
         }
         new_store.update_manifest(new_records);
         new_store.remove_manifest_entries(&changes.deleted);
+        runtime::log_substage_metrics("save_manifest", manifest_start.elapsed().as_millis());
 
         let nodes = new_store.graph().node_count();
         let edges = new_store.graph().edge_count();

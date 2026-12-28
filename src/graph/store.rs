@@ -1776,7 +1776,16 @@ impl GraphStore {
         // crash in between leaves a store whose binding matches nothing, which loads
         // as `SidecarMismatch` and self-heals through a full re-analyze — never as an
         // empty body.
+        //
+        // 4c-3a bill: flush_records is timed here because it is the memory-heavy
+        // sub-step of this write (it re-packs every payload); the streaming
+        // serialize + rename below are the residual of the aggregate `save` line.
+        let flush_start = std::time::Instant::now();
         self.flush_records(path)?;
+        crate::project::runtime::log_substage_metrics(
+            "save_flush_records",
+            flush_start.elapsed().as_millis(),
+        );
 
         let write_result: crate::error::Result<()> = (|| {
             let file = std::fs::File::create(&tmp_path).map_err(|e| {
