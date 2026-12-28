@@ -876,4 +876,29 @@ mod tests {
             .to_lowercase();
         assert_eq!(container.lookup_symbol(&key_a), Some((0, 0)));
     }
+
+    #[test]
+    fn should_reject_frames_whose_tag_disagrees_with_the_footer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.cwebshard");
+        let graph = sample_graph();
+        ShardContainer::write(&path, &graph, &[5]).unwrap();
+
+        // Flip the first node block's frame tag to the symbol-run tag. The
+        // footer still bills it as a node block, so the frame-vs-footer tag
+        // check must reject the read even though offset/len are untouched.
+        let mut patched = std::fs::read(&path).unwrap();
+        patched[12..16].copy_from_slice(&TAG_SYMBOL_RUN.to_le_bytes());
+        std::fs::write(&path, &patched).unwrap();
+
+        let container = ShardContainer::open(&path).unwrap();
+        assert!(
+            container.node_block(0).is_err(),
+            "a frame whose tag contradicts the footer is corrupt"
+        );
+        assert!(
+            container.edges().is_ok(),
+            "untouched frames must still read after one block is corrupted"
+        );
+    }
 }
