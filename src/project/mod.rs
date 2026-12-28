@@ -690,6 +690,16 @@ impl Project {
             runtime::log_shard_flush(&container_path, &meta);
         }
 
+        // 5a-3: on opt-in builds the resolve post-pass answers routine lookups
+        // from disk-resident sorted runs instead of the four RAM indexes. The
+        // temp run files live next to the store and delete themselves on drop.
+        if self.config.analysis.shard_build {
+            ctx.resolve_runs_base = Some(
+                self.store_path()
+                    .with_file_name(format!(".store.cwebruns.{}.crun", std::process::id())),
+            );
+        }
+
         let finalize_start = std::time::Instant::now();
         let mut incremental_carry = incremental_carry;
         if let Some(carry) = incremental_carry.as_mut() {
@@ -705,8 +715,10 @@ impl Project {
             finalize_start.elapsed().as_millis(),
             rss_warn_threshold,
         );
-        // Last stop before Phase 6 touches `.codeweb/`: terminating here leaves the
-        // previous store untouched (design §9.1 "store intact" requirement).
+        // Last stop before Phase 6 rewrites `.codeweb/store.bincode`: terminating
+        // here leaves the previous store untouched (design §9.1 "store intact"
+        // requirement). Phase 5's opt-in writes (shard container, resolve runs)
+        // land beside it as transient artifacts, never on the store itself.
         runtime::check_rss_limit("finalize", &rss_limit)?;
 
         // Phase 6: Build store

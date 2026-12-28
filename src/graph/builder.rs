@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::graph::key::NodeKey;
+use crate::graph::runmerge::{DiskRunBuilder, DiskRunIndex, RunMode};
 use crate::graph::store::GraphStore;
 use crate::graph::{
     determine_call_scope, extract_routine_id, AccessMode, BodySqlSlot, CallScope, CodeGraph,
@@ -171,6 +172,11 @@ pub struct GraphBuildContext {
     /// [`Self::spill_cursor`]: routine nodes are removed only inside `finalize_graph`,
     /// after the last spill pass.
     pub body_spill_cursor: usize,
+    /// 5a-3 (issue #202 Tier 4): when set (opt-in `shard_build`), the resolve
+    /// post-pass answers routine lookups from disk-resident sorted runs built
+    /// on this temp-file base path instead of the four RAM indexes.
+    /// `Project::analyze` wires it; one-shot `build()` callers leave it `None`.
+    pub resolve_runs_base: Option<PathBuf>,
 }
 
 impl Default for GraphBuildContext {
@@ -197,6 +203,7 @@ impl GraphBuildContext {
             carried_records: None,
             spill_cursor: 0,
             body_spill_cursor: 0,
+            resolve_runs_base: None,
         }
     }
 
@@ -224,6 +231,7 @@ impl GraphBuildContext {
             carried_records: None,
             spill_cursor: 0,
             body_spill_cursor: 0,
+            resolve_runs_base: None,
         };
 
         for idx in ctx.graph.node_indices() {
@@ -790,7 +798,33 @@ impl GraphBuilder {
         apply_deferred_column_comments(ctx);
         let hydrate = Self::slot_hydrator(ctx.build_spill.clone(), ctx.carried_records.clone());
         Self::merge_table_access_edges(&mut ctx.graph, &hydrate);
-        Self::resolve_unresolved_nodes(&mut ctx.graph);
+        // 5a-3: with `resolve_runs_base` wired (opt-in `shard_build`), answer
+        // lookups from disk-resident sorted runs; any IO failure falls back to
+        // the RAM maps so the resolve pass itself can never fail the build.
+        if let Some(base) = ctx.resolve_runs_base.clone() {
+            match Self::resolve_unresolved_nodes_runs(
+                &mut ctx.graph,
+                &base,
+                DEFAULT_RESOLVE_RUN_CAP,
+            ) {
+                Ok(stats) => crate::parse_log::info(
+                    "(post-pass)",
+                    &format!(
+                        "stage=shard_resolve mode=runs records={} spill_runs={} cap={}",
+                        stats.records, stats.spill_runs, DEFAULT_RESOLVE_RUN_CAP
+                    ),
+                ),
+                Err(e) => {
+                    crate::parse_log::warn(
+                        "(post-pass)",
+                        &format!("stage=shard_resolve mode=maps_fallback error={e}"),
+                    );
+                    Self::resolve_unresolved_nodes(&mut ctx.graph);
+                }
+            }
+        } else {
+            Self::resolve_unresolved_nodes(&mut ctx.graph);
+        }
         // Must run last: rewiring in the earlier passes can append a second copy
         // of an edge that already existed.
         Self::drop_identical_duplicate_edges(&mut ctx.graph, &hydrate);
@@ -4931,7 +4965,6 @@ impl GraphBuilder {
     /// (PlVariable, BinaryOp, FunctionCall, Literal) or a known non-routine pattern
     /// (SELF.xxx, collection methods .EXTEND/.TRIM/.DELETE, system packages).
     fn resolve_unresolved_nodes(graph: &mut CodeGraph) {
-        // ── Build comprehensive resolution indexes ──
         let mut lower_qualified: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
         let mut bare_name_lower: HashMap<String, Vec<petgraph::graph::NodeIndex>> = HashMap::new();
         let mut bare_name_schemas: HashMap<
@@ -4940,7 +4973,48 @@ impl GraphBuilder {
         > = HashMap::new();
         let mut pkg_member_lower: HashMap<(String, String), petgraph::graph::NodeIndex> =
             HashMap::new();
+        Self::index_routine_lookup_targets(
+            graph,
+            &mut lower_qualified,
+            &mut bare_name_lower,
+            &mut bare_name_schemas,
+            &mut pkg_member_lower,
+        );
+        Self::resolve_via(
+            graph,
+            &MapLookup {
+                lower_qualified: &lower_qualified,
+                bare_name_lower: &bare_name_lower,
+                bare_name_schemas: &bare_name_schemas,
+                pkg_member_lower: &pkg_member_lower,
+            },
+        );
+    }
 
+    /// 5a-3 (issue #202 Tier 4): the same resolve pass as
+    /// [`Self::resolve_unresolved_nodes`], but the four survivor indexes live in
+    /// disk-resident sorted runs built on `temp_base`
+    /// ([`crate::graph::runmerge`]) instead of four RAM hash maps. Returns the
+    /// build bill for the `stage=shard_resolve` ledger line; the run files are
+    /// removed when the internal `RunLookup` drops.
+    pub(crate) fn resolve_unresolved_nodes_runs(
+        graph: &mut CodeGraph,
+        temp_base: &std::path::Path,
+        run_cap: usize,
+    ) -> crate::error::Result<ResolveRunStats> {
+        let lookup = RunLookup::from_graph(graph, temp_base, run_cap)?;
+        let stats = lookup.stats();
+        Self::resolve_via(graph, &lookup);
+        Ok(stats)
+    }
+
+    fn index_routine_lookup_targets(
+        graph: &CodeGraph,
+        lower_qualified: &mut HashMap<String, petgraph::graph::NodeIndex>,
+        bare_name_lower: &mut HashMap<String, Vec<petgraph::graph::NodeIndex>>,
+        bare_name_schemas: &mut HashMap<String, Vec<(Option<String>, petgraph::graph::NodeIndex)>>,
+        pkg_member_lower: &mut HashMap<(String, String), petgraph::graph::NodeIndex>,
+    ) {
         for idx in graph.node_indices() {
             let routine_id = match &graph[idx] {
                 Node::Procedure { id, .. } | Node::Function { id, .. } => id,
@@ -4976,16 +5050,16 @@ impl GraphBuilder {
                 }
             }
         }
+    }
 
+    /// Shared resolve engine: identical decisions for every [`RoutineLookup`]
+    /// backend, so a twin run of the maps and runs backends must produce a
+    /// byte-identical graph (issue #202 5a-3 twin red-line).
+    fn resolve_via(graph: &mut CodeGraph, lookup: &dyn RoutineLookup) {
         // ── Collect unresolved nodes ──
-        let unresolved: Vec<(petgraph::graph::NodeIndex, String, String)> = graph
+        let unresolved: Vec<petgraph::graph::NodeIndex> = graph
             .node_indices()
-            .filter_map(|idx| match &graph[idx] {
-                Node::Unresolved { raw_expr, context } => {
-                    Some((idx, (**raw_expr).clone(), (**context).clone()))
-                }
-                _ => None,
-            })
+            .filter(|idx| matches!(&graph[*idx], Node::Unresolved { .. }))
             .collect();
 
         let mut to_remove: Vec<petgraph::graph::NodeIndex> = Vec::new();
@@ -4995,20 +5069,24 @@ impl GraphBuilder {
         let mut survivor_nearest_emitted: usize = 0;
         let mut survivor_nearest_omitted: usize = 0;
 
-        for (unres_idx, raw_expr, _context) in &unresolved {
-            if let Some(rule) = noise_rule(raw_expr) {
+        for &unres_idx in &unresolved {
+            let raw_expr: String = match &graph[unres_idx] {
+                Node::Unresolved { raw_expr, .. } => (**raw_expr).clone(),
+                _ => continue,
+            };
+            if let Some(rule) = noise_rule(&raw_expr) {
                 crate::parse_log::info(
                     "(post-pass)",
                     &format!("noise-filtered '{}' (rule: {})", raw_expr, rule),
                 );
                 noise_count += 1;
-                to_remove.push(*unres_idx);
+                to_remove.push(unres_idx);
                 continue;
             }
 
             // ── Collect caller schemas from incoming edges for disambiguation ──
             let caller_schemas: Vec<Option<String>> = graph
-                .neighbors_directed(*unres_idx, petgraph::Direction::Incoming)
+                .neighbors_directed(unres_idx, petgraph::Direction::Incoming)
                 .filter_map(|src| match &graph[src] {
                     Node::Procedure { id, .. } | Node::Function { id, .. } => {
                         Some(id.schema.as_ref().map(|s| s.to_lowercase()))
@@ -5018,22 +5096,15 @@ impl GraphBuilder {
                 .collect();
 
             // ── Try to resolve ──
-            match try_resolve_routine(
-                raw_expr,
-                &lower_qualified,
-                &bare_name_lower,
-                &bare_name_schemas,
-                &pkg_member_lower,
-                &caller_schemas,
-            ) {
+            match try_resolve_via(&raw_expr, lookup, &caller_schemas) {
                 ResolveOutcome::Resolved(target_idx, strategy) => {
-                    if target_idx == *unres_idx {
+                    if target_idx == unres_idx {
                         continue; // shouldn't happen, but guard
                     }
 
                     use petgraph::visit::EdgeRef;
                     let incoming: Vec<(petgraph::graph::NodeIndex, Option<String>, Edge)> = graph
-                        .edges_directed(*unres_idx, petgraph::Direction::Incoming)
+                        .edges_directed(unres_idx, petgraph::Direction::Incoming)
                         .map(|e| {
                             let src = e.source();
                             let schema = match &graph[src] {
@@ -5062,14 +5133,7 @@ impl GraphBuilder {
                     for (src, src_schema, weight) in incoming {
                         let edge_target = if needs_per_edge {
                             let single_schema: Vec<Option<String>> = vec![src_schema];
-                            match try_resolve_routine(
-                                raw_expr,
-                                &lower_qualified,
-                                &bare_name_lower,
-                                &bare_name_schemas,
-                                &pkg_member_lower,
-                                &single_schema,
-                            ) {
+                            match try_resolve_via(&raw_expr, lookup, &single_schema) {
                                 ResolveOutcome::Resolved(idx, _) => idx,
                                 ResolveOutcome::Miss(_) => target_idx,
                             }
@@ -5079,20 +5143,23 @@ impl GraphBuilder {
 
                         graph.add_edge(src, edge_target, weight);
                     }
-                    to_remove.push(*unres_idx);
+                    to_remove.push(unres_idx);
                     resolved_count += 1;
                 }
                 ResolveOutcome::Miss(trace) => {
                     let formatted = if survivor_nearest_emitted < MAX_SURVIVOR_NEAREST_DIAGNOSTICS {
                         let index = candidate_index.get_or_insert_with(|| {
-                            RoutineCandidateIndex::build(&lower_qualified, graph)
+                            RoutineCandidateIndex::build_from_targets(
+                                &lookup.qualified_targets(),
+                                graph,
+                            )
                         });
-                        let nearest = index.nearest(raw_expr, 3, 3);
+                        let nearest = index.nearest(&raw_expr, 3, 3);
                         survivor_nearest_emitted += 1;
-                        format_survivor_diagnostic(raw_expr, &trace, &nearest)
+                        format_survivor_diagnostic(&raw_expr, &trace, &nearest)
                     } else {
                         survivor_nearest_omitted += 1;
-                        format_survivor_diagnostic_without_nearest(raw_expr, &trace)
+                        format_survivor_diagnostic_without_nearest(&raw_expr, &trace)
                     };
                     crate::parse_log::warn("(post-pass)", &formatted);
                 }
@@ -5698,12 +5765,197 @@ pub(crate) struct StrategyTrace {
 /// 5. Ambiguous bare name → caller-schema disambiguation
 /// 6. Ambiguous bare name → schema=None (default-schema) preference
 /// 7. Ambiguous bare name → first candidate (best-effort)
+/// Test/compat wrapper over [`try_resolve_via`] with the RAM-map backend.
+#[cfg(test)]
 fn try_resolve_routine(
     raw_name: &str,
     lower_qualified: &HashMap<String, petgraph::graph::NodeIndex>,
     bare_name_lower: &HashMap<String, Vec<petgraph::graph::NodeIndex>>,
     bare_name_schemas: &HashMap<String, Vec<(Option<String>, petgraph::graph::NodeIndex)>>,
     pkg_member_lower: &HashMap<(String, String), petgraph::graph::NodeIndex>,
+    caller_schemas: &[Option<String>],
+) -> ResolveOutcome {
+    try_resolve_via(
+        raw_name,
+        &MapLookup {
+            lower_qualified,
+            bare_name_lower,
+            bare_name_schemas,
+            pkg_member_lower,
+        },
+        caller_schemas,
+    )
+}
+
+/// 5a-3 (issue #202 Tier 4): backend seam for the resolve post-pass. The five
+/// methods mirror the four RAM survivor indexes plus the diagnostic target
+/// list. All keys arrive already lowercased; all returned numbers are petgraph
+/// node indices.
+pub(crate) trait RoutineLookup {
+    /// Strategy 1 key: qualified display name → first-registered routine.
+    fn qualified(&self, key: &str) -> Option<u32>;
+    /// All routines sharing a bare name, ascending by node index (S2/S4 only
+    /// test `len == 1`, order matters solely for determinism).
+    fn bare(&self, key: &str) -> Option<Vec<u32>>;
+    /// `(schema, node)` pairs for a bare name, ascending by node index — S5–S7
+    /// pick the first match in this order, which replicates the RAM map's
+    /// insertion order because nodes are indexed in ascending order.
+    fn bare_schemas(&self, key: &str) -> Option<Vec<(Option<String>, u32)>>;
+    /// Strategy 3 key: `(package_or_schema, member)`, both parts lowercased.
+    fn pkg_member(&self, pkg: &str, name: &str) -> Option<u32>;
+    /// Distinct routine nodes backing nearest-candidate WARN diagnostics.
+    fn qualified_targets(&self) -> Vec<u32>;
+}
+
+/// The pre-5a-3 backend: four in-RAM hash indexes.
+struct MapLookup<'a> {
+    lower_qualified: &'a HashMap<String, petgraph::graph::NodeIndex>,
+    bare_name_lower: &'a HashMap<String, Vec<petgraph::graph::NodeIndex>>,
+    bare_name_schemas: &'a HashMap<String, Vec<(Option<String>, petgraph::graph::NodeIndex)>>,
+    pkg_member_lower: &'a HashMap<(String, String), petgraph::graph::NodeIndex>,
+}
+
+impl RoutineLookup for MapLookup<'_> {
+    fn qualified(&self, key: &str) -> Option<u32> {
+        self.lower_qualified.get(key).map(|i| i.index() as u32)
+    }
+    fn bare(&self, key: &str) -> Option<Vec<u32>> {
+        self.bare_name_lower
+            .get(key)
+            .map(|v| v.iter().map(|i| i.index() as u32).collect())
+    }
+    fn bare_schemas(&self, key: &str) -> Option<Vec<(Option<String>, u32)>> {
+        self.bare_name_schemas.get(key).map(|v| {
+            v.iter()
+                .map(|(s, i)| (s.clone(), i.index() as u32))
+                .collect()
+        })
+    }
+    fn pkg_member(&self, pkg: &str, name: &str) -> Option<u32> {
+        self.pkg_member_lower
+            .get(&(pkg.to_string(), name.to_string()))
+            .map(|i| i.index() as u32)
+    }
+    fn qualified_targets(&self) -> Vec<u32> {
+        self.lower_qualified
+            .values()
+            .map(|i| i.index() as u32)
+            .collect()
+    }
+}
+
+/// Composite key for the package-member run: `pkg \u{1} name`. U+0001 cannot
+/// appear in an identifier, so prefix/split is unambiguous.
+fn pkg_run_key(pkg: &str, name: &str) -> String {
+    format!("{pkg}\u{1}{name}")
+}
+
+/// Default per-run record cap for the run-backed resolve pass: keeps spill
+/// runs small while a real corpus still spills repeatedly, exercising the
+/// external merge.
+pub(crate) const DEFAULT_RESOLVE_RUN_CAP: usize = 4096;
+
+/// 5a-3 backend: the four survivor indexes as disk-resident sorted runs
+/// ([`crate::graph::runmerge`]). `qualified`/`pkg_member` fold duplicate keys
+/// to the smallest value (mirroring the RAM maps' `or_insert`
+/// first-registration-wins over ascending indices); `bare`/`bare_schemas`
+/// keep every entry, ascending by node index. The parent directory of
+/// `temp_base` must already exist; run files are deleted when each
+/// `DiskRunIndex` drops.
+pub(crate) struct RunLookup {
+    qualified: DiskRunIndex,
+    bare: DiskRunIndex,
+    bare_schemas: DiskRunIndex,
+    pkg_member: DiskRunIndex,
+}
+
+impl RunLookup {
+    pub(crate) fn from_graph(
+        graph: &CodeGraph,
+        temp_base: &std::path::Path,
+        run_cap: usize,
+    ) -> crate::error::Result<Self> {
+        let sub = |tag: &str| -> PathBuf {
+            let mut p = temp_base.as_os_str().to_os_string();
+            p.push(format!(".{tag}"));
+            PathBuf::from(p)
+        };
+        let mut qualified = DiskRunBuilder::create(&sub("q"), RunMode::FoldMin, run_cap)?;
+        let mut bare = DiskRunBuilder::create(&sub("b"), RunMode::KeepAll, run_cap)?;
+        let mut bare_schemas = DiskRunBuilder::create(&sub("bs"), RunMode::KeepAll, run_cap)?;
+        let mut pkg_member = DiskRunBuilder::create(&sub("p"), RunMode::FoldMin, run_cap)?;
+        for idx in graph.node_indices() {
+            let routine_id = match &graph[idx] {
+                Node::Procedure { id, .. } | Node::Function { id, .. } => id,
+                _ => continue,
+            };
+            let v = idx.index() as u32;
+            let name_lower = routine_id.name.to_lowercase();
+            qualified.push(routine_id.to_string().to_lowercase(), None, v)?;
+            bare.push(name_lower.clone(), None, v)?;
+            bare_schemas.push(
+                name_lower.clone(),
+                routine_id.schema.as_ref().map(|s| s.to_lowercase()),
+                v,
+            )?;
+            if let Some(ref pkg) = routine_id.package {
+                pkg_member.push(pkg_run_key(&pkg.to_lowercase(), &name_lower), None, v)?;
+            } else if let Some(ref schema) = routine_id.schema {
+                pkg_member.push(pkg_run_key(&schema.to_lowercase(), &name_lower), None, v)?;
+            }
+        }
+        Ok(Self {
+            qualified: qualified.finish()?,
+            bare: bare.finish()?,
+            bare_schemas: bare_schemas.finish()?,
+            pkg_member: pkg_member.finish()?,
+        })
+    }
+
+    pub(crate) fn stats(&self) -> ResolveRunStats {
+        ResolveRunStats {
+            records: self.qualified.records
+                + self.bare.records
+                + self.bare_schemas.records
+                + self.pkg_member.records,
+            spill_runs: self.qualified.runs
+                + self.bare.runs
+                + self.bare_schemas.runs
+                + self.pkg_member.runs,
+        }
+    }
+}
+
+/// Bill of the disk-run construction, for the `stage=shard_resolve` ledger line.
+#[derive(Debug)]
+pub(crate) struct ResolveRunStats {
+    pub records: u64,
+    pub spill_runs: usize,
+}
+
+impl RoutineLookup for RunLookup {
+    fn qualified(&self, key: &str) -> Option<u32> {
+        self.qualified.first(key)
+    }
+    fn bare(&self, key: &str) -> Option<Vec<u32>> {
+        let all = self.bare.all(key);
+        (!all.is_empty()).then(|| all.into_iter().map(|(_, v)| v).collect())
+    }
+    fn bare_schemas(&self, key: &str) -> Option<Vec<(Option<String>, u32)>> {
+        let all = self.bare_schemas.all(key);
+        (!all.is_empty()).then_some(all)
+    }
+    fn pkg_member(&self, pkg: &str, name: &str) -> Option<u32> {
+        self.pkg_member.first(&pkg_run_key(pkg, name))
+    }
+    fn qualified_targets(&self) -> Vec<u32> {
+        self.qualified.values()
+    }
+}
+
+fn try_resolve_via(
+    raw_name: &str,
+    lookup: &dyn RoutineLookup,
     caller_schemas: &[Option<String>],
 ) -> ResolveOutcome {
     let name_lower = raw_name.to_lowercase();
@@ -5726,22 +5978,25 @@ fn try_resolve_routine(
     };
 
     // Strategy 1: Case-insensitive exact match (handles Procedure↔Function implicitly
-    // because lower_qualified is keyed by display string which doesn't include kind)
-    if let Some(&idx) = lower_qualified.get(&name_lower) {
+    // because the qualified index is keyed by display string which doesn't include kind)
+    if let Some(target) = lookup.qualified(&name_lower) {
         trace.s1_hit = true;
-        return ResolveOutcome::Resolved(idx, ResolutionStrategy::ExactQualified);
+        return ResolveOutcome::Resolved(
+            petgraph::graph::NodeIndex::new(target as usize),
+            ResolutionStrategy::ExactQualified,
+        );
     }
 
-    // Strategy 2: If raw_name is "schema.name", try bare name in bare_name_lower
-    // (this handles cases where the schema prefix differs from what's stored)
+    // Strategy 2: If raw_name is "schema.name", try bare name (unique match)
     if let Some(dot_pos) = raw_name.rfind('.') {
         let bare = &raw_name[dot_pos + 1..];
         let bare_lower = bare.to_lowercase();
-
-        // Try case-insensitive bare name (single unambiguous match)
-        if let Some(matches) = bare_name_lower.get(&bare_lower) {
+        if let Some(matches) = lookup.bare(&bare_lower) {
             if matches.len() == 1 {
-                return ResolveOutcome::Resolved(matches[0], ResolutionStrategy::BareNameQualified);
+                return ResolveOutcome::Resolved(
+                    petgraph::graph::NodeIndex::new(matches[0] as usize),
+                    ResolutionStrategy::BareNameQualified,
+                );
             }
         }
     }
@@ -5753,49 +6008,61 @@ fn try_resolve_routine(
         let pkg_part_lower = pkg_part.to_lowercase();
         let name_part_lower = name_part.to_lowercase();
         trace.s3_lookup = Some((pkg_part_lower.clone(), name_part_lower.clone()));
-        if let Some(&idx) = pkg_member_lower.get(&(pkg_part_lower, name_part_lower)) {
+        if let Some(target) = lookup.pkg_member(&pkg_part_lower, &name_part_lower) {
             trace.s3_hit = true;
-            return ResolveOutcome::Resolved(idx, ResolutionStrategy::SchemaAsPackage);
+            return ResolveOutcome::Resolved(
+                petgraph::graph::NodeIndex::new(target as usize),
+                ResolutionStrategy::SchemaAsPackage,
+            );
         }
     }
 
     // Strategy 4: Unqualified bare name — single unambiguous match
     if !raw_name.contains('.') {
-        if let Some(matches) = bare_name_lower.get(&name_lower) {
+        if let Some(matches) = lookup.bare(&name_lower) {
             if matches.len() == 1 {
-                return ResolveOutcome::Resolved(matches[0], ResolutionStrategy::SingleBareName);
+                return ResolveOutcome::Resolved(
+                    petgraph::graph::NodeIndex::new(matches[0] as usize),
+                    ResolutionStrategy::SingleBareName,
+                );
             }
         }
     }
 
     // Strategy 5–7: Ambiguous bare-name disambiguation.
-    // Extract the bare name to search (handles both qualified and unqualified raw_name).
     let bare_lookup = raw_name
         .rsplit_once('.')
         .map(|(_, bare)| bare.to_lowercase())
         .unwrap_or_else(|| name_lower.clone());
 
-    if let Some(candidates) = bare_name_schemas.get(&bare_lookup) {
+    if let Some(candidates) = lookup.bare_schemas(&bare_lookup) {
         if candidates.len() > 1 {
             // Strategy 5: Prefer candidate in the caller's schema.
             for caller_schema in caller_schemas.iter().flatten() {
-                if let Some(&(_, idx)) = candidates
+                if let Some(&(_, target)) = candidates
                     .iter()
                     .find(|(s, _)| s.as_deref() == Some(caller_schema.as_str()))
                 {
-                    return ResolveOutcome::Resolved(idx, ResolutionStrategy::CallerSchema);
+                    return ResolveOutcome::Resolved(
+                        petgraph::graph::NodeIndex::new(target as usize),
+                        ResolutionStrategy::CallerSchema,
+                    );
                 }
             }
 
             // Strategy 6: No caller-schema match — prefer schema=None (default schema).
-            if let Some(&(_, idx)) = candidates.iter().find(|(s, _)| s.is_none()) {
-                return ResolveOutcome::Resolved(idx, ResolutionStrategy::DefaultSchema);
+            if let Some(&(_, target)) = candidates.iter().find(|(s, _)| s.is_none()) {
+                return ResolveOutcome::Resolved(
+                    petgraph::graph::NodeIndex::new(target as usize),
+                    ResolutionStrategy::DefaultSchema,
+                );
             }
 
             // Strategy 7: Truly ambiguous — best-effort: pick first candidate.
-            // For a static code graph this is better than leaving an Unresolved node,
-            // because the user gets a starting point for investigation.
-            return ResolveOutcome::Resolved(candidates[0].1, ResolutionStrategy::Ambiguous);
+            return ResolveOutcome::Resolved(
+                petgraph::graph::NodeIndex::new(candidates[0].1 as usize),
+                ResolutionStrategy::Ambiguous,
+            );
         }
     }
 
@@ -5919,12 +6186,19 @@ struct RoutineCandidateIndex {
 }
 
 impl RoutineCandidateIndex {
+    #[cfg(test)]
     fn build(
         lower_qualified: &HashMap<String, petgraph::graph::NodeIndex>,
         graph: &CodeGraph,
     ) -> Self {
+        let targets: Vec<u32> = lower_qualified.values().map(|i| i.index() as u32).collect();
+        Self::build_from_targets(&targets, graph)
+    }
+
+    fn build_from_targets(targets: &[u32], graph: &CodeGraph) -> Self {
         let mut by_len: HashMap<usize, Vec<(Vec<char>, RoutineId)>> = HashMap::new();
-        for &idx in lower_qualified.values() {
+        for &target in targets {
+            let idx = petgraph::graph::NodeIndex::new(target as usize);
             let routine_id = match &graph[idx] {
                 Node::Procedure { id, .. } | Node::Function { id, .. } => id,
                 _ => continue,
@@ -12359,5 +12633,124 @@ WHERE a.status = 'ACTIVE';
             2,
             "spilled build: distinct Stored payloads must survive"
         );
+    }
+    // ── 5a-3: map vs run resolve backends ─────────────────────────────
+
+    fn bk_proc(
+        graph: &mut crate::graph::CodeGraph,
+        schema: Option<&str>,
+        package: Option<&str>,
+        name: &str,
+    ) -> petgraph::graph::NodeIndex {
+        graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: schema.map(|s| s.to_string()),
+                package: package.map(|s| s.to_string()),
+                name: name.to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: crate::graph::SourceLocation {
+                file: std::sync::Arc::new(PathBuf::from("bk.sql")),
+                line: 1,
+            },
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::default(),
+        })
+    }
+
+    fn bk_unresolved(graph: &mut crate::graph::CodeGraph, raw: &str) -> petgraph::graph::NodeIndex {
+        graph.add_node(Node::Unresolved {
+            raw_expr: Box::new(raw.to_string()),
+            context: Box::new("bk".to_string()),
+        })
+    }
+
+    fn bk_call(
+        graph: &mut crate::graph::CodeGraph,
+        caller: petgraph::graph::NodeIndex,
+        target: petgraph::graph::NodeIndex,
+    ) {
+        graph.add_edge(
+            caller,
+            target,
+            Edge::DirectCall {
+                scope: crate::graph::CallScope::External,
+                location: crate::graph::SourceLocation {
+                    file: std::sync::Arc::new(PathBuf::from("bk.sql")),
+                    line: 2,
+                },
+            },
+        );
+    }
+
+    fn bk_graph() -> crate::graph::CodeGraph {
+        let mut g = crate::graph::CodeGraph::new();
+        let p1a = bk_proc(&mut g, Some("app"), None, "p1");
+        let _p1b = bk_proc(&mut g, Some("other"), None, "p1");
+        let _sp = bk_proc(&mut g, Some("s"), Some("pkg"), "sp");
+        let _x = bk_proc(&mut g, Some("s2"), None, "x");
+        let _dup1 = bk_proc(&mut g, Some("app"), None, "dup");
+        let _dup2 = bk_proc(&mut g, Some("app"), None, "dup");
+        let caller = bk_proc(&mut g, Some("app"), None, "main");
+        let _u1 = bk_unresolved(&mut g, "app.p1");
+        let _u2 = bk_unresolved(&mut g, "pkg.sp");
+        let _u3 = bk_unresolved(&mut g, "dup");
+        let _u4 = bk_unresolved(&mut g, "x");
+        let _u5 = bk_unresolved(&mut g, "s3.sp2");
+        let _u6 = bk_unresolved(&mut g, "SELF.foo");
+        // S6: schema-None candidate preferred; S7: ambiguous first candidate.
+        let _p3_none = bk_proc(&mut g, None, None, "p3");
+        let _p3_other = bk_proc(&mut g, Some("other"), None, "p3");
+        let _p4a = bk_proc(&mut g, Some("aa"), None, "p4");
+        let _p4b = bk_proc(&mut g, Some("bb"), None, "p4");
+        let _u7 = bk_unresolved(&mut g, "p3");
+        let _u8 = bk_unresolved(&mut g, "p4");
+        for u in [_u1, _u2, _u3, _u4, _u5, _u6, _u7, _u8] {
+            bk_call(&mut g, caller, u);
+        }
+        let _ = p1a;
+        g
+    }
+
+    fn bk_signature(g: &crate::graph::CodeGraph) -> Vec<(String, Vec<(u32, u32, Vec<u8>)>)> {
+        use petgraph::visit::EdgeRef;
+        let mut out = Vec::new();
+        for idx in g.node_indices() {
+            let mut edges = Vec::new();
+            for e in g.edges_directed(idx, petgraph::Direction::Outgoing) {
+                edges.push((
+                    idx.index() as u32,
+                    e.target().index() as u32,
+                    bincode::serialize(e.weight()).unwrap(),
+                ));
+            }
+            edges.sort();
+            out.push((NodeKey::from_node(&g[idx]).to_string(), edges));
+        }
+        out
+    }
+
+    #[test]
+    fn should_resolve_identically_through_map_and_run_backends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().join("bk.crun");
+        let mut g_maps = bk_graph();
+        let mut g_runs = g_maps.clone();
+        GraphBuilder::resolve_unresolved_nodes(&mut g_maps);
+        let stats = GraphBuilder::resolve_unresolved_nodes_runs(&mut g_runs, &base, 2).unwrap();
+        assert!(
+            stats.records > 0 && stats.spill_runs > 1,
+            "cap 2 must spill: {stats:?}"
+        );
+        assert_eq!(
+            bk_signature(&g_maps),
+            bk_signature(&g_runs),
+            "run-backed resolve must reproduce the map-backed graph exactly"
+        );
+        // Strategy coverage sanity: survivors and resolutions present.
+        assert!(g_maps.node_indices().any(
+            |i| matches!(&g_maps[i], Node::Unresolved { raw_expr, .. } if &**raw_expr == "s3.sp2")
+        ));
+        assert!(!g_maps.node_indices().any(|i| matches!(&g_maps[i], Node::Unresolved { raw_expr, .. } if &**raw_expr == "SELF.foo")), "noise removed");
     }
 }
