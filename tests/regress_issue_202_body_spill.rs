@@ -62,14 +62,20 @@ $$ LANGUAGE plpgsql;
     .unwrap();
 }
 
-fn all_sql_texts(store: &GraphStore, proc_name: &str) -> Vec<String> {
+fn all_sql_texts(store: &GraphStore, proc_name: &str, expect_stored: bool) -> Vec<String> {
     let mut hits: Vec<Vec<ProcedureBodySql>> = Vec::new();
     for idx in store.graph().node_indices() {
         if let Node::Procedure { id, body_sql, .. } = &store.graph()[idx] {
-            assert!(
+            assert_eq!(
                 body_sql.is_stored(),
-                "{}: the save must leave the body as a container pointer",
-                id.name
+                expect_stored,
+                "{}: the save must {}",
+                id.name,
+                if expect_stored {
+                    "leave the body as a container pointer"
+                } else {
+                    "keep the body inline (JSON format never builds spill)"
+                },
             );
             if id.name == proc_name {
                 hits.push(store.node_body_sql(idx).unwrap());
@@ -107,13 +113,13 @@ fn should_keep_spilled_bodies_queryable_and_indexes_exact_through_chunked_builds
     let store = GraphStore::load_bincode(&root.join(".codeweb").join("store.bincode")).unwrap();
 
     // Bodies survive the spill → save → reload round trip with exact texts.
-    let alpha = all_sql_texts(&store, "p_alpha");
+    let alpha = all_sql_texts(&store, "p_alpha", true);
     assert_eq!(alpha.len(), 2, "p_alpha keeps both fragments: {alpha:?}");
     assert!(alpha[0].contains("for update"));
-    let beta = all_sql_texts(&store, "p_beta");
+    let beta = all_sql_texts(&store, "p_beta", true);
     assert_eq!(beta.len(), 1);
     assert!(beta[0].contains("for share"));
-    let gamma = all_sql_texts(&store, "p_gamma");
+    let gamma = all_sql_texts(&store, "p_gamma", true);
     assert_eq!(
         gamma.len(),
         3,
@@ -161,14 +167,14 @@ $$ LANGUAGE plpgsql;
     project.analyze().unwrap();
     let store = GraphStore::load_bincode(&root.join(".codeweb").join("store.bincode")).unwrap();
 
-    let beta = all_sql_texts(&store, "p_beta");
+    let beta = all_sql_texts(&store, "p_beta", true);
     assert_eq!(
         beta.len(),
         2,
         "edited body reflects both new fragments: {beta:?}"
     );
     assert!(beta[0].contains("for no key update"));
-    let alpha = all_sql_texts(&store, "p_alpha");
+    let alpha = all_sql_texts(&store, "p_alpha", true);
     assert_eq!(alpha.len(), 2, "carried procedures keep their bodies");
     assert!(
         store.lock_clause_index().contains_key("for_no_key_update"),
@@ -193,5 +199,94 @@ $$ LANGUAGE plpgsql;
         (warnings, errors),
         (0, 0),
         "a spilled incremental build must stay warn-free"
+    );
+}
+
+/// PR #215 review blocker: `[store] format = "json"` is documented in
+/// `docs/user-guide.md`, and its save path hydrates bodies from the canonical container
+/// only — a chunked build that spilled into the transient container left tagged pointers
+/// the JSON export could not resolve, turning `analyze` into a hard error where `main`
+/// succeeded. The JSON format must keep the pre-4c-2 resident build: analyze succeeds,
+/// the document contains no container pointers, and bodies stay queryable inline — full
+/// build and incremental alike.
+#[test]
+fn should_keep_the_json_store_format_on_the_resident_build_path() {
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
+    std::env::remove_var("CODEWEB_RSS_WARN_MB");
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let sql_dir = root.join("sql");
+    write_corpus(&sql_dir);
+
+    Project::init_at(root, &[sql_dir.clone()], "json-format").unwrap();
+    let toml_path = root.join("codeweb.toml");
+    let toml = fs::read_to_string(&toml_path).unwrap();
+    assert!(toml.contains("format = \"bincode\""));
+    fs::write(
+        &toml_path,
+        toml.replace(
+            "path = \".codeweb/store.bincode\"",
+            "path = \".codeweb/store.json\"",
+        )
+        .replace("format = \"bincode\"", "format = \"json\"")
+        .replace("# sql_chunk_size = 100", "sql_chunk_size = 1"),
+    )
+    .unwrap();
+
+    let mut project = Project::open_exact(root).unwrap();
+    project.analyze().unwrap();
+    let store_path = root.join(".codeweb").join("store.json");
+    let raw = fs::read_to_string(&store_path).unwrap();
+    assert!(
+        !raw.contains("\"Stored\""),
+        "the human-readable store must never carry container pointers"
+    );
+    let store = GraphStore::load_json(&store_path).unwrap();
+
+    let alpha = all_sql_texts(&store, "p_alpha", false);
+    assert_eq!(alpha.len(), 2, "p_alpha keeps both fragments: {alpha:?}");
+    assert!(alpha[0].contains("for update"));
+    assert_eq!(all_sql_texts(&store, "p_beta", false).len(), 1);
+    assert_eq!(all_sql_texts(&store, "p_gamma", false).len(), 3);
+
+    let (warnings, errors) = parse_log::summary();
+    assert_eq!(
+        (warnings, errors),
+        (0, 0),
+        "a JSON build must stay warn-free"
+    );
+
+    // --- incremental on the JSON path: same resident contract after an edit ---
+    fs::write(
+        sql_dir.join("f_beta.sql"),
+        r#"
+CREATE OR REPLACE PROCEDURE app.p_beta() AS $$
+BEGIN
+    SELECT b1 FROM app.t2 FOR NO KEY UPDATE;
+    SELECT b2 FROM app.t2;
+END;
+$$ LANGUAGE plpgsql;
+"#,
+    )
+    .unwrap();
+    project.analyze().unwrap();
+    let raw = fs::read_to_string(&store_path).unwrap();
+    assert!(
+        !raw.contains("\"Stored\""),
+        "the incremental JSON rewrite must stay pointer-free too"
+    );
+    let store = GraphStore::load_json(&store_path).unwrap();
+    let beta = all_sql_texts(&store, "p_beta", false);
+    assert_eq!(beta.len(), 2, "edited body has both fragments: {beta:?}");
+    assert!(beta[0].contains("for no key update"));
+    assert_eq!(all_sql_texts(&store, "p_alpha", false).len(), 2);
+
+    let (warnings, errors) = parse_log::summary();
+    assert_eq!(
+        (warnings, errors),
+        (0, 0),
+        "a JSON incremental build must stay warn-free"
     );
 }

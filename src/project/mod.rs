@@ -334,7 +334,12 @@ impl Project {
         // silently dropping out of the merge (PR #210 review note #4).
         // 4c-3b: the same container also holds routine bodies (`spill_body_sql` below),
         // so the L1 body payload leaves the heap at chunk granularity too.
-        GraphBuilder::enable_build_spill(&mut ctx, &self.store_path())?;
+        // The JSON store format stays on the pre-4c-2 resident build: `save_json`
+        // hydrates bodies from the canonical container only, which it never writes, so
+        // build-spill tags would strand the export (PR #215 review blocker).
+        if matches!(self.config.store.format, config::StoreFormat::Bincode) {
+            GraphBuilder::enable_build_spill(&mut ctx, &self.store_path())?;
+        }
         if let Some(carry) = incremental_carry.as_ref() {
             ctx.carried_records = carry
                 .preserved_indexes
