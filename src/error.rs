@@ -108,6 +108,17 @@ pub enum CodeWebError {
         offset: u64,
         reason: String,
     },
+
+    /// The `CODEWEB_RSS_LIMIT_MB` waterline (issue #202 clause 1) was crossed.
+    /// Surfaced as a regular error so the CLI exits non-zero with actionable
+    /// advice instead of being silently SIGKILLed by the kernel.
+    #[error("memory waterline exceeded at stage={stage}: rss_mb={rss_mb} >= limit_mb={limit_mb}\n{advice}")]
+    RssLimitExceeded {
+        stage: String,
+        rss_mb: u64,
+        limit_mb: u64,
+        advice: String,
+    },
 }
 
 /// `StoreVersionMismatch` 的 Display 在渲染时才计算修复命令的项目根（构造点可能

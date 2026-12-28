@@ -84,6 +84,14 @@ pub fn run(project_path: &Path) -> Result<()> {
         }
     };
 
+    // Issue #202 clause 1: exit with advice instead of serving until the kernel
+    // kills the process. Probed after load + index consistency — the cold-start
+    // RSS high water.
+    codeweb::project::runtime::check_rss_limit(
+        "mcp_load",
+        &codeweb::project::runtime::configured_rss_limit(),
+    )?;
+
     let state = McpState::new(workspace, project, store, project_name, empty_reason);
 
     let runtime =

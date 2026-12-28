@@ -143,6 +143,7 @@ impl Project {
         let start = std::time::Instant::now();
         ensure_rayon_pool_initialized();
         let rss_warn_threshold = runtime::configured_rss_warn_threshold_bytes();
+        let rss_limit = runtime::configured_rss_limit();
 
         let codeweb_dir = self.root.join(".codeweb");
         crate::parse_log::init(&codeweb_dir);
@@ -183,6 +184,7 @@ impl Project {
 
         let changes = compute_changes(&current_files, &existing_manifest);
         runtime::log_stage_metrics("scan", scan_start.elapsed().as_millis(), rss_warn_threshold);
+        runtime::check_rss_limit("scan", &rss_limit)?;
 
         let is_up_to_date = changes.is_empty() && self.store_is_current();
 
@@ -626,6 +628,7 @@ impl Project {
             parse_build_start.elapsed().as_millis(),
             rss_warn_threshold,
         );
+        runtime::check_rss_limit("parse_build", &rss_limit)?;
 
         let finalize_start = std::time::Instant::now();
         let mut incremental_carry = incremental_carry;
@@ -642,6 +645,9 @@ impl Project {
             finalize_start.elapsed().as_millis(),
             rss_warn_threshold,
         );
+        // Last stop before Phase 6 touches `.codeweb/`: terminating here leaves the
+        // previous store untouched (design §9.1 "store intact" requirement).
+        runtime::check_rss_limit("finalize", &rss_limit)?;
 
         // Phase 6: Build store
         let save_start = std::time::Instant::now();

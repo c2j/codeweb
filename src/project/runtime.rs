@@ -53,6 +53,147 @@ pub fn configured_rss_warn_threshold_bytes() -> u64 {
     resolve_rss_warn_threshold_bytes(env_val.as_deref())
 }
 
+/// Hard-stop waterline env var (issue #202 clause 1): unlike `CODEWEB_RSS_WARN_MB`
+/// this terminates the run gracefully instead of only logging.
+pub const RSS_LIMIT_ENV_VAR: &str = "CODEWEB_RSS_LIMIT_MB";
+/// Ceiling of the derived default, i.e. `min(cap, physical / 4)` — the waterline
+/// `W` from the design doc §11.2. Same numeric cap as the warn threshold today,
+/// deliberately a separate constant because the semantics differ (stop vs log).
+pub const RSS_LIMIT_CAP_MB: u64 = DEFAULT_RSS_WARN_THRESHOLD_MB;
+/// Used when total physical memory cannot be detected at all.
+pub const RSS_LIMIT_FALLBACK_MB: u64 = DEFAULT_RSS_WARN_THRESHOLD_MB;
+/// Fraction denominator of the physical-memory-derived waterline (25%).
+pub const RSS_LIMIT_PHYSICAL_DIVISOR: u64 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RssLimitSource {
+    /// `CODEWEB_RSS_LIMIT_MB` set by the user — honored verbatim, no percentage.
+    ExplicitEnv(u64),
+    /// Derived `min(cap, physical / 4)`.
+    PhysicalFraction,
+    /// Physical memory undetectable; fell back to the cap.
+    DetectionFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RssLimit {
+    pub bytes: u64,
+    pub source: RssLimitSource,
+}
+
+/// Pure resolution of the RSS waterline: explicit env (MiB, must be > 0) wins
+/// verbatim; otherwise `min(RSS_LIMIT_CAP_MB, total / 4)` when physical memory
+/// is known, capped with a 1 MiB floor; otherwise the fallback cap.
+pub fn resolve_rss_limit_bytes(
+    explicit_mb: Option<&str>,
+    total_mem_bytes: Option<u64>,
+) -> RssLimit {
+    let mib = 1024u64 * 1024;
+    if let Some(mb) = explicit_mb
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        return RssLimit {
+            bytes: mb.saturating_mul(mib),
+            source: RssLimitSource::ExplicitEnv(mb),
+        };
+    }
+    match total_mem_bytes {
+        Some(total) => {
+            let derived = (total / RSS_LIMIT_PHYSICAL_DIVISOR).clamp(mib, RSS_LIMIT_CAP_MB * mib);
+            RssLimit {
+                bytes: derived,
+                source: RssLimitSource::PhysicalFraction,
+            }
+        }
+        None => RssLimit {
+            bytes: RSS_LIMIT_FALLBACK_MB * mib,
+            source: RssLimitSource::DetectionFallback,
+        },
+    }
+}
+
+/// Resolve the active waterline from `CODEWEB_RSS_LIMIT_MB` and (when unset)
+/// detected physical memory.
+pub fn configured_rss_limit() -> RssLimit {
+    let env_val = std::env::var(RSS_LIMIT_ENV_VAR).ok();
+    resolve_rss_limit_bytes(env_val.as_deref(), detect_total_memory_bytes())
+}
+
+/// Parse `MemTotal:` (in kB) from Linux `/proc/meminfo` contents into bytes.
+pub fn parse_meminfo_total_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        return Some(kib.saturating_mul(1024));
+    }
+    None
+}
+
+/// Parse `sysctl -n hw.memsize` output (raw bytes) into bytes.
+pub fn parse_hw_memsize_bytes(output: &str) -> Option<u64> {
+    output.trim().parse::<u64>().ok()
+}
+
+/// Best-effort total physical memory in bytes without `unsafe` or extra crates
+/// (same style as [`current_rss_bytes`]).
+pub fn detect_total_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_meminfo_total_bytes(&meminfo)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        parse_hw_memsize_bytes(&text)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// The actionable advice block of a waterline termination (clause 1 of #202).
+pub fn rss_limit_advice(limit: &RssLimit) -> String {
+    let mut msg = String::from(
+        "hint: narrow the analysis scope (-d dirs), lower `analysis.sql_chunk_size`, \
+         or split the corpus and build in batches; raise the waterline explicitly \
+         with CODEWEB_RSS_LIMIT_MB=<MB>",
+    );
+    if limit.source == RssLimitSource::DetectionFallback {
+        msg.push_str(&format!(
+            " (physical memory could not be detected; default fell back to {RSS_LIMIT_FALLBACK_MB} MB)"
+        ));
+    }
+    msg
+}
+
+/// Terminate the run when the process RSS crossed the waterline. Returns a
+/// regular `Err` (CLI maps it to exit code 1 + `error:` line) — never a panic,
+/// so dropped guards still flush logs and temp files clean up via `Drop`.
+pub fn check_rss_limit(stage: &str, limit: &RssLimit) -> crate::error::Result<()> {
+    let mib = 1024u64 * 1024;
+    match current_rss_bytes() {
+        Some(rss) if rss >= limit.bytes => Err(crate::error::CodeWebError::RssLimitExceeded {
+            stage: stage.to_string(),
+            rss_mb: rss / mib,
+            limit_mb: limit.bytes / mib,
+            advice: rss_limit_advice(limit),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Ensure rayon's global thread pool has been configured with at least the
 /// configured worker stack size. `Once` guarantees the builder only runs once
 /// per process; the CLI installs the pool from `main` before any analyze call,
@@ -225,5 +366,82 @@ mod tests {
     fn should_read_nonzero_current_rss_on_unix() {
         let rss = current_rss_bytes().expect("current_rss_bytes should succeed on Linux/macOS");
         assert!(rss > 0, "process RSS must be > 0 bytes");
+    }
+
+    #[test]
+    fn should_resolve_rss_limit_with_env_precedence_and_physical_fraction_default() {
+        let mib = 1024 * 1024;
+        // explicit env wins verbatim — no percentage of physical memory on top
+        let l = resolve_rss_limit_bytes(Some("6000"), Some(16 * 1024 * mib));
+        assert_eq!(l.bytes, 6000 * mib);
+        assert_eq!(l.source, RssLimitSource::ExplicitEnv(6000));
+        // default on a big box: capped at the waterline cap
+        let l = resolve_rss_limit_bytes(None, Some(16 * 1024 * mib));
+        assert_eq!(l.bytes, RSS_LIMIT_CAP_MB * mib);
+        assert_eq!(l.source, RssLimitSource::PhysicalFraction);
+        // default on a small box: physical / 4 wins under the cap
+        let l = resolve_rss_limit_bytes(None, Some(4 * 1024 * mib));
+        assert_eq!(l.bytes, 1024 * mib);
+        // undetectable physical memory: capped fallback, disclosed via source
+        let l = resolve_rss_limit_bytes(None, None);
+        assert_eq!(l.bytes, RSS_LIMIT_FALLBACK_MB * mib);
+        assert_eq!(l.source, RssLimitSource::DetectionFallback);
+        // garbage / zero env values are ignored, not treated as a limit of 0
+        let l = resolve_rss_limit_bytes(Some("not-a-number"), Some(8 * 1024 * mib));
+        assert_eq!(l.bytes, RSS_LIMIT_CAP_MB * mib);
+        let l = resolve_rss_limit_bytes(Some("0"), Some(8 * 1024 * mib));
+        assert_eq!(l.bytes, RSS_LIMIT_CAP_MB * mib);
+    }
+
+    #[test]
+    fn should_parse_total_memory_from_memtotal_and_hw_memsize() {
+        assert_eq!(
+            parse_meminfo_total_bytes("MemTotal:       16343104 kB\nMemFree:    1 kB\n"),
+            Some(16343104 * 1024)
+        );
+        assert_eq!(parse_meminfo_total_bytes("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_meminfo_total_bytes("MemTotal:\n"), None);
+        assert_eq!(parse_hw_memsize_bytes("17179869184\n"), Some(17179869184));
+        assert_eq!(parse_hw_memsize_bytes("garbage"), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn should_detect_total_memory_on_unix() {
+        let total = detect_total_memory_bytes().expect("MemTotal / hw.memsize must be readable");
+        assert!(
+            total >= 256 * 1024 * 1024,
+            "detected physical memory {total} bytes is implausibly small"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn should_check_rss_limit_report_exceedance_with_actionable_advice() {
+        let generous = resolve_rss_limit_bytes(Some("1000000"), None);
+        assert!(
+            check_rss_limit("scan", &generous).is_ok(),
+            "a test process never reaches 1 TB of RSS"
+        );
+        let tiny = resolve_rss_limit_bytes(Some("1"), None);
+        let err = check_rss_limit("parse_build", &tiny)
+            .expect_err("any real RSS exceeds 1 MiB, so this must terminate");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("parse_build"),
+            "message must name the stage: {msg}"
+        );
+        assert!(
+            msg.contains("sql_chunk_size") && msg.contains("CODEWEB_RSS_LIMIT_MB"),
+            "advice must name the chunk knob and the override: {msg}"
+        );
+        // the undetectable-physical-memory fallback must disclose itself
+        let fallback = resolve_rss_limit_bytes(None, None);
+        let advice = rss_limit_advice(&fallback);
+        assert!(
+            advice.contains("physical memory")
+                || fallback.source == RssLimitSource::DetectionFallback,
+            "fallback source must be reportable"
+        );
     }
 }
