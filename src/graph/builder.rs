@@ -12703,9 +12703,15 @@ WHERE a.status = 'ACTIVE';
         let _p3_other = bk_proc(&mut g, Some("other"), None, "p3");
         let _p4a = bk_proc(&mut g, Some("aa"), None, "p4");
         let _p4b = bk_proc(&mut g, Some("bb"), None, "p4");
+        // S5 with a non-first winner: the caller-schema match is the LATER
+        // candidate, so dropping schema payloads (or mis-schemaring) cannot
+        // hide behind the S6/S7 first-candidate fallback (T4 mutation tooth).
+        let _pk1 = bk_proc(&mut g, Some("s2"), None, "pk");
+        let _pk2 = bk_proc(&mut g, Some("app"), None, "pk");
         let _u7 = bk_unresolved(&mut g, "p3");
         let _u8 = bk_unresolved(&mut g, "p4");
-        for u in [_u1, _u2, _u3, _u4, _u5, _u6, _u7, _u8] {
+        let _u9 = bk_unresolved(&mut g, "pk");
+        for u in [_u1, _u2, _u3, _u4, _u5, _u6, _u7, _u8, _u9] {
             bk_call(&mut g, caller, u);
         }
         let _ = p1a;
