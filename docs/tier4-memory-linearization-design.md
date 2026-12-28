@@ -1,7 +1,7 @@
 # codeweb Tier 4：内存线性占有（路径 B）线性化设计
 
 > 对象：issue `c2j/codeweb#202` 路径 B。当前基线 `main` = `2fc2b9a`（Tier 3 P2），`v0.9.13`，`STORE_VERSION = 17`（`src/graph/store.rs:56`）。
-> **进度补记（2026-12-28）**：上句为成文日期快照。§4/§5（4b 全链 + 4c-1/4c-2）与 4a（#213）、4c-3a（#214）、4c-3b（#215，合并后账本实测中位 1,075 MB）、4c-3c（#216）均已落地 main，`STORE_VERSION = 19`，4c-2 实测见 §9.2c；5a-1 已提交 PR #217（落地勘误见 §11.7）；§6（4d）尚未开工。
+> **进度补记（2026-12-28）**：上句为成文日期快照。§4/§5（4b 全链 + 4c-1/4c-2）与 4a（#213）、4c-3a（#214）、4c-3b（#215，合并后账本实测中位 1,075 MB）、4c-3c（#216）均已落地 main，`STORE_VERSION = 19`，4c-2 实测见 §9.2c；5a-1 已落地 `af84fa4`（PR #217）、5a-2 已提交 PR #218（落地勘误见 §11.7）；§6（4d）尚未开工。
 > 本文只设计 **4b / 4c / 4d**。4a（硬上限守卫）与 4e（大项目验收夹具）仅在 §1.3 与 §9 作为范围边界出现。
 > **2026-12-28 口径修订**：#202 的关闭条件已从「线性低常数」改为「有界水位」（见 issue 正文修订节与本文 §11）。§9.2/§9.3 的线性绝对线（≤1,052 MB、≤60 MB/千文件、≤ store×2）**降级为阶段性中间门禁**，不再是路径 B 的关闭判据；Tier 5（5a/5b）才是关闭条件。
 > 命名遵循 `docs/plans/` 既有惯例（中文正文 + 英文标识符原样保留）。
@@ -901,7 +901,7 @@ echo "rss/store=$(( peak * 1024 / STORE_KB ))  rss/(store+records)=$(( peak * 10
 2. **符号摘要索引落盘**：name→(shard, offset) 索引改为磁盘常驻的有序 run——沿用 `SidecarReader` 同款的 pread 定位直读，之上叠加有序 run 二分（二分是新索引结构才有的属性，`SidecarReader` 本身是 O(1) 定址读；零新依赖、零 `unsafe`），替代 RAM HashMap。这是条款 3 平坦度的主要剩余增长项，须实测其每千文件斜率。
 3. **跨 shard 解析 = 外部归并**：unresolved 边导出为 `(key, src, attrs)` 顺序 dump，有界内存的排序 run + 顺序 merge 两趟，再一遍回填。`nearest_routine_candidates` 类诊断路径不进 merge 关键路（保留熔断）。
 4. **确定性红线**：`canonical_graph_signature`（#175 / Tier 3 P2）与既有等价性纪律要求分片切法、merge 趟次、shard 顺序不得改变输出多重集——5a 每个 PR 必带 twin 等价测（分片路径 vs 非分片路径逐字节对拍），等价测试形态沿用 4c-2 的 A/B 方法。
-5. **STORE_VERSION**：shard 容器布局属存储布局变更，按惯例每 PR 只 bump 一类、拒绝旧 store + 提示重分析（§3.8 策略延续，预计 19→20 与 4d-1 合并评估先后）。
+5. **STORE_VERSION**：shard 容器布局属存储布局变更，按惯例每 PR 只 bump 一类、拒绝旧 store + 提示重分析（§3.8 策略延续，预计 19→20 与 4d-1 合并评估先后）。5a-2 实况：容器是瞬态并行工件（不进 store、analyze 后保留不删），`STORE_VERSION` 保持 19；19→20 仍留 5b/4d-1 联合评估。
 
 **时间/磁盘预算**：预期 wall 1.5–2.5×（顺序 I/O 主导，~百 MB/s）；shard 容器 + merge 临时文件 ≈ 今日 store+records ×（1+归并开销），条款 5 的 +25% 封边。
 
@@ -934,6 +934,8 @@ echo "rss/store=$(( peak * 1024 / STORE_KB ))  rss/(store+records)=$(( peak * 10
 LOC 与版本 bump 次序待 4c-3a 账本后补；每 PR 仍走既有门禁三件套与 twin 等价测纪律。
 
 > **落地勘误（PR #217）**：5a-1 落地形态 = `analysis.build_shard_files: Option<usize>` 旋钮（未设 = `DEFAULT_BUILD_SHARD_FILES = 2000`，**暂定常数**，注释已钉死「5a-2/5e 按实测每千文件斜率再调」）+ runtime 纯函数三件套（`plan_build_shards` / `resolve_build_shard_window` / `ShardReporter`）。账单两行：`stage=shard_plan shards window files`（解析开始前，确定性——派生自排序后的 run 列表与 window，twin 对拍可直接 diff）与 `stage=shard_residency shard done_files nodes edges rss_mb`（每 shard 恰一条、升序，4c-3a 同款 INFO-only 姿态）。零行为变更（构建仍整块）、零 wire 变更（`STORE_VERSION` 保持 19）。一处采样点披露：residency 落在 **chunk 边界**而非 shard 完成瞬间——window ≥ chunk 时两者一致，小 window 时多个 shard 共用同一边界快照（`done_files` 为计划值、`nodes/edges/rss` 来自采样点）；5a-2 逐 shard 落盘后采样点自然对齐，届时回看。增量 run 的 plan 覆盖的是按 dirty 集 retain 后的**真实重解析列表**。牙齿：单测 2 + 集成 3（`tests/regress_issue_202_shard_ledger.rs`：逐 shard 账单/默认单 shard/零窗钳位），变异三改三杀（resolve 去 max(1)、while→if 漏结算、末段去 min 越界）。
+
+> **落地勘误（PR #218）**：5a-2 落地形态 = **容器 + 一次 flush 快照**，不是 §11.4-1 字面的"每 shard 落盘即释放"。① 激活为显式 opt-in `analysis.shard_build: bool`（默认 false + 模板行，人工裁决）——默认路径零 flush 零回归；5a-3 在 flush 能真正释放骨架后再议默认开。② flush 点在解析结束（chunk 循环后、`finalize_graph` 前），对活累积图按 `node_bases` 一次 partition 落 `.codeweb/store.cwebshard`；骨架不能 mid-parse 释放的原因：`petgraph::Graph` + GraphBuildContext 7 张 NodeIndex 键索引 + 解析期真跨片变异（表列 enrichment、builtin 去重）——逐 shard 释放归 5a-3。③ `node_bases` 在 shard settle 点捕获（与 residency 账单同款 chunk 边界采样）：window ≪ chunk 时全部 shard 同一采样结算 → 容器接受**非严格递增**边界表（相等邻值 = 空块）；增量 run 首块跨 carry-over 前缀。#217 注 1（模板插值默认窗口）就此闭合，注 4 部分闭合。④ 容器 = `[magic+version]` + 每 shard `[节点块 frame][符号 run frame]` + 全局 `[边块 frame]` + tail 锚定 footer，帧 tag/len 与 footer 交叉校验、`with_limit` 兜底、载荷统一 fixint bincode（写读混用 varint 会炸 deser，已锁牙齿）；符号 run 按 (key, idx) 稳定排序镜像 `name_index` first-occurrence，`lookup_symbol` = run 升序 + run 内偏移表 pread + 二分（§11.4-2 属性真实落地；零新依赖零 `unsafe`）。⑤ 孪生口径收窄（§11.4-4）：store.bincode 内嵌绝对 TempDir 根且 `PathMapper` 仅 CGEF import 侧可用，跨目录原始字节对比不可行 → 红线 = per-node/per-edge bincode + 双臂 root 归一化（as-created 与 canonical 形）+ store 长度相等 + 容器↔store 逐块/逐符号对账。⑥ 牙齿 = shard.rs 单测 7 + config 3 + runtime 1 + 集成 5；变异 7 探针全杀，2 探针首波存活后补牙反杀（单 run 内重复键 first-occurrence、帧 tag 与 footer 相悖必拒读；另记二分删窄的变异形态为活锁，不采信为证据）。
 
 ### 11.8 排序与关闭语义
 

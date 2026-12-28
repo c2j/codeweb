@@ -668,6 +668,28 @@ impl Project {
         );
         runtime::check_rss_limit("parse_build", &rss_limit)?;
 
+        // 5a-2 (issue #202 §11.4-1): opt-in flush of the parse-phase skeleton
+        // and sorted symbol runs to a transient shard container next to the
+        // store. The RAM graph stays untouched — finalize and the save path
+        // ignore the container, and the twin test pins byte-identical stores
+        // either way. The boundary table is the reporter's settled shard
+        // ends; on an incremental run the first block also spans the carried
+        // prefix, and a tail sample short of the final node count is widened
+        // so the table always covers the graph.
+        if self.config.analysis.shard_build && ctx.graph.node_count() > 0 {
+            let node_count = ctx.graph.node_count();
+            let mut bases: Vec<usize> = shard_reporter.node_bases().to_vec();
+            match bases.last_mut() {
+                Some(tail) if *tail < node_count => *tail = node_count,
+                None => bases.push(node_count),
+                _ => {}
+            }
+            let container_path = self.store_path().with_extension("cwebshard");
+            let meta =
+                crate::graph::shard::ShardContainer::write(&container_path, &ctx.graph, &bases)?;
+            runtime::log_shard_flush(&container_path, &meta);
+        }
+
         let finalize_start = std::time::Instant::now();
         let mut incremental_carry = incremental_carry;
         if let Some(carry) = incremental_carry.as_mut() {
