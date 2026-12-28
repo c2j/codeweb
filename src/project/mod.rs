@@ -332,6 +332,8 @@ impl Project {
         // survivors into the canonical container. Incremental builds additionally keep
         // the base container readable, so carried `Stored` slots hydrate instead of
         // silently dropping out of the merge (PR #210 review note #4).
+        // 4c-3b: the same container also holds routine bodies (`spill_body_sql` below),
+        // so the L1 body payload leaves the heap at chunk granularity too.
         GraphBuilder::enable_build_spill(&mut ctx, &self.store_path())?;
         if let Some(carry) = incremental_carry.as_ref() {
             ctx.carried_records = carry
@@ -408,6 +410,7 @@ impl Project {
 
             GraphBuilder::build_sql_chunk(&mut ctx, &parsed);
             GraphBuilder::spill_column_analysis(&mut ctx)?;
+            GraphBuilder::spill_body_sql(&mut ctx)?;
             // parsed dropped here — AST memory freed
         }
 
@@ -503,6 +506,7 @@ impl Project {
                     &ctx.mapper_index,
                 );
                 GraphBuilder::spill_column_analysis(&mut ctx)?;
+                GraphBuilder::spill_body_sql(&mut ctx)?;
                 // jf_chunk + jmr_chunk dropped here
             }
         }
@@ -569,6 +573,7 @@ impl Project {
                     &mut variant_map,
                 );
                 GraphBuilder::spill_column_analysis(&mut ctx)?;
+                GraphBuilder::spill_body_sql(&mut ctx)?;
                 // flat_chunk + structured_chunk dropped here
             }
         }
@@ -604,6 +609,7 @@ impl Project {
                         &simple_to_fqn,
                     );
                     GraphBuilder::spill_column_analysis(&mut ctx)?;
+                    GraphBuilder::spill_body_sql(&mut ctx)?;
                     // results dropped here
                 }
             }
@@ -658,17 +664,24 @@ impl Project {
         let routine_parameters = std::mem::take(&mut ctx.routine_parameters);
         let build_spill = ctx.build_spill.take();
         let mut new_store = if let Some(carry) = incremental_carry {
-            GraphStore::from_incremental_graph(
+            GraphStore::from_incremental_graph_with_spill(
                 &self.config.project.name,
                 ctx.graph,
-                carry.preserved_indexes,
-                &carry.reindexed_files,
-                procedure_predicates,
-                routine_parameters,
-                carry.manifest,
-            )
+                crate::graph::store::IncrementalBuildInputs {
+                    preserved_indexes: carry.preserved_indexes,
+                    reindexed_files: &carry.reindexed_files,
+                    procedure_predicates,
+                    routine_parameters,
+                    manifest: carry.manifest,
+                },
+                build_spill.as_ref(),
+            )?
         } else {
-            let mut store = GraphStore::from_graph(&self.config.project.name, ctx.graph);
+            let mut store = GraphStore::from_graph_with_spill(
+                &self.config.project.name,
+                ctx.graph,
+                build_spill.as_ref(),
+            )?;
             store.set_procedure_predicates(procedure_predicates);
             store.set_routine_parameters(routine_parameters);
             store
