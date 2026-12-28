@@ -857,4 +857,23 @@ mod tests {
         assert_eq!(container.lookup_symbol(&key_z), Some((1, 3)));
         assert_eq!(container.lookup_symbol("procedure:s.no_such_proc"), None);
     }
+
+    #[test]
+    fn should_prefer_smallest_global_index_for_duplicate_keys_inside_one_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s.cwebshard");
+        let mut graph = sample_graph();
+        // Same-name duplicate *inside a single shard*: the run holds two equal
+        // keys; name_index's stable sort makes the lowest global index win.
+        graph.add_node(proc("p_a", "t04.sql"));
+        ShardContainer::write(&path, &graph, &[6]).unwrap();
+
+        let container = ShardContainer::open(&path).unwrap();
+        assert_eq!(container.block_count(), 1);
+        use crate::graph::key::NodeKey;
+        let key_a = NodeKey::from_node(&graph[NodeIndex::new(0)])
+            .to_string()
+            .to_lowercase();
+        assert_eq!(container.lookup_symbol(&key_a), Some((0, 0)));
+    }
 }
