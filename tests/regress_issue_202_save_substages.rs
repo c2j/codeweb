@@ -9,7 +9,6 @@
 //! warn side effects), and the ledger feeds the 5a window budget + the
 //! flatness numeric line (#202 clause 3).
 
-use codeweb::parse_log;
 use codeweb::project::Project;
 use std::fs;
 use std::sync::Mutex;
@@ -83,6 +82,22 @@ fn should_bill_phase6_substages_in_order_on_full_build() {
             line.contains("elapsed_ms=") && line.contains("rss_mb="),
             "substage lines must carry the same metrics as the aggregate, got: {line}"
         );
+    }
+    // INFO-only means more than the line prefix: a substage must never
+    // piggyback a WARN bill either (e.g. if `log_substage_metrics` ever grows
+    // a threshold check, this catches it).
+    for line in log.lines().filter(|l| l.starts_with("[WARN]")) {
+        for name in [
+            "save_index",
+            "save_variant_map",
+            "save_manifest",
+            "save_flush_records",
+        ] {
+            assert!(
+                !line.contains(name),
+                "substage billing must have no warn side effect, got: {line}"
+            );
+        }
     }
     // Aggregate preserved and last: the ledger must stay additive.
     let agg = log

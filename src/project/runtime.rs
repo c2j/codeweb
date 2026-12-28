@@ -117,7 +117,27 @@ pub fn resolve_rss_limit_bytes(
 /// detected physical memory.
 pub fn configured_rss_limit() -> RssLimit {
     let env_val = std::env::var(RSS_LIMIT_ENV_VAR).ok();
+    if let Some(warn) = rss_limit_env_parse_warning(env_val.as_deref()) {
+        crate::parse_log::warn("memory", &warn);
+    }
     resolve_rss_limit_bytes(env_val.as_deref(), detect_total_memory_bytes())
+}
+
+/// One-time echo (PR #213 review note 5) when `CODEWEB_RSS_LIMIT_MB` is set to
+/// something `resolve_rss_limit_bytes` will ignore: without it, a typo like
+/// `2G` only surfaces at termination, where the user believes their own number
+/// was in force. Unset / empty stays silent; usable values never warn.
+pub fn rss_limit_env_parse_warning(raw: Option<&str>) -> Option<String> {
+    let raw = raw.filter(|s| !s.trim().is_empty())?;
+    let usable = matches!(raw.trim().parse::<u64>(), Ok(v) if v > 0);
+    if usable {
+        return None;
+    }
+    Some(format!(
+        "{RSS_LIMIT_ENV_VAR}=\"{raw}\" is not a positive integer MB value; ignoring it — \
+         the waterline falls back to the derived default \
+         (min({RSS_LIMIT_CAP_MB} MB, physical / 4))"
+    ))
 }
 
 /// Parse `MemTotal:` (in kB) from Linux `/proc/meminfo` contents into bytes.
@@ -376,32 +396,23 @@ mod tests {
         assert!(rss > 0, "process RSS must be > 0 bytes");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn should_log_substage_metrics_as_info_only_without_warn_side_effect() {
-        let dir = tempfile::TempDir::new().unwrap();
-        crate::parse_log::init(dir.path());
-        // A threshold param does not even exist on the substage helper, so it
-        // structurally cannot emit a memory warn; pin that no warn is counted.
-        log_substage_metrics("save_index", 42);
-        let (warnings, _errors) = crate::parse_log::summary();
-        assert_eq!(
-            warnings, 0,
-            "substage billing must never raise the warn count"
-        );
-        let log = std::fs::read_to_string(dir.path().join("parse.log")).unwrap();
-        let line = log
-            .lines()
-            .find(|l| l.contains("stage=save_index "))
-            .expect("substage line must be written");
-        assert!(
-            line.starts_with("[INFO]"),
-            "substage billing is INFO-only: {line}"
-        );
-        assert!(
-            line.contains("elapsed_ms=42") && line.contains("rss_mb="),
-            "substage line must carry elapsed + rss metrics: {line}"
-        );
+    fn should_warn_when_explicit_rss_limit_value_is_unusable() {
+        // unset / empty: silent (the derived default is what the user asked for)
+        assert_eq!(rss_limit_env_parse_warning(None), None);
+        assert_eq!(rss_limit_env_parse_warning(Some("")), None);
+        // usable values never warn, including the ones resolve() clamps
+        assert_eq!(rss_limit_env_parse_warning(Some("1024")), None);
+        assert_eq!(rss_limit_env_parse_warning(Some(" 42 ")), None);
+        // unusable values must echo the var name and the offending text
+        for bad in ["2G", "0", "-5", "not-a-number"] {
+            let warn = rss_limit_env_parse_warning(Some(bad))
+                .unwrap_or_else(|| panic!("\"{bad}\" must produce a warning"));
+            assert!(
+                warn.contains(bad) && warn.contains(RSS_LIMIT_ENV_VAR),
+                "warning must name the var and the value: {warn}"
+            );
+        }
     }
 
     #[test]

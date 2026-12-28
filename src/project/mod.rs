@@ -143,7 +143,6 @@ impl Project {
         let start = std::time::Instant::now();
         ensure_rayon_pool_initialized();
         let rss_warn_threshold = runtime::configured_rss_warn_threshold_bytes();
-        let rss_limit = runtime::configured_rss_limit();
 
         let codeweb_dir = self.root.join(".codeweb");
         crate::parse_log::init(&codeweb_dir);
@@ -154,6 +153,10 @@ impl Project {
             }
         }
         let _log_flush_guard = ParseLogFlushGuard;
+
+        // Resolved after `parse_log::init` so an unusable override echoes into
+        // parse.log (PR #213 review note 5); first use is the post-scan checkpoint.
+        let rss_limit = runtime::configured_rss_limit();
 
         let input_paths: Vec<PathBuf> = if self.config.analysis.paths.is_empty() {
             vec![self.root.clone()]
