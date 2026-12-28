@@ -1,7 +1,7 @@
 # codeweb Tier 4：内存线性占有（路径 B）线性化设计
 
 > 对象：issue `c2j/codeweb#202` 路径 B。当前基线 `main` = `2fc2b9a`（Tier 3 P2），`v0.9.13`，`STORE_VERSION = 17`（`src/graph/store.rs:56`）。
-> **进度补记（2026-12-28）**：上句为成文日期快照。§4/§5（4b 全链 + 4c-1/4c-2）与 4a（#213）、4c-3a（#214）、4c-3b（#215，合并后账本实测中位 1,075 MB）均已落地 main，`STORE_VERSION = 19`，4c-2 实测见 §9.2c；4c-3c 已提交 PR #216（落地勘误见 §11.3）；§6（4d）尚未开工。
+> **进度补记（2026-12-28）**：上句为成文日期快照。§4/§5（4b 全链 + 4c-1/4c-2）与 4a（#213）、4c-3a（#214）、4c-3b（#215，合并后账本实测中位 1,075 MB）、4c-3c（#216）均已落地 main，`STORE_VERSION = 19`，4c-2 实测见 §9.2c；5a-1 已提交 PR #217（落地勘误见 §11.7）；§6（4d）尚未开工。
 > 本文只设计 **4b / 4c / 4d**。4a（硬上限守卫）与 4e（大项目验收夹具）仅在 §1.3 与 §9 作为范围边界出现。
 > **2026-12-28 口径修订**：#202 的关闭条件已从「线性低常数」改为「有界水位」（见 issue 正文修订节与本文 §11）。§9.2/§9.3 的线性绝对线（≤1,052 MB、≤60 MB/千文件、≤ store×2）**降级为阶段性中间门禁**，不再是路径 B 的关闭判据；Tier 5（5a/5b）才是关闭条件。
 > 命名遵循 `docs/plans/` 既有惯例（中文正文 + 英文标识符原样保留）。
@@ -932,6 +932,8 @@ echo "rss/store=$(( peak * 1024 / STORE_KB ))  rss/(store+records)=$(( peak * 10
 | 5e | 水位验收夹具（改名 3× S2 + 80k 锚点）+ 测量 harness 入库 `docs/` 或 `tests/` | 5a-3, 5b-2 |
 
 LOC 与版本 bump 次序待 4c-3a 账本后补；每 PR 仍走既有门禁三件套与 twin 等价测纪律。
+
+> **落地勘误（PR #217）**：5a-1 落地形态 = `analysis.build_shard_files: Option<usize>` 旋钮（未设 = `DEFAULT_BUILD_SHARD_FILES = 2000`，**暂定常数**，注释已钉死「5a-2/5e 按实测每千文件斜率再调」）+ runtime 纯函数三件套（`plan_build_shards` / `resolve_build_shard_window` / `ShardReporter`）。账单两行：`stage=shard_plan shards window files`（解析开始前，确定性——派生自排序后的 run 列表与 window，twin 对拍可直接 diff）与 `stage=shard_residency shard done_files nodes edges rss_mb`（每 shard 恰一条、升序，4c-3a 同款 INFO-only 姿态）。零行为变更（构建仍整块）、零 wire 变更（`STORE_VERSION` 保持 19）。一处采样点披露：residency 落在 **chunk 边界**而非 shard 完成瞬间——window ≥ chunk 时两者一致，小 window 时多个 shard 共用同一边界快照（`done_files` 为计划值、`nodes/edges/rss` 来自采样点）；5a-2 逐 shard 落盘后采样点自然对齐，届时回看。增量 run 的 plan 覆盖的是按 dirty 集 retain 后的**真实重解析列表**。牙齿：单测 2 + 集成 3（`tests/regress_issue_202_shard_ledger.rs`：逐 shard 账单/默认单 shard/零窗钳位），变异三改三杀（resolve 去 max(1)、while→if 漏结算、末段去 min 越界）。
 
 ### 11.8 排序与关闭语义
 
