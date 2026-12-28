@@ -364,22 +364,49 @@ impl GraphStore {
     /// already externalized into the build spill by `GraphBuilder::spill_body_sql`. The
     /// eager indexes read the spilled payloads per node (one fragment list alive at a
     /// time) instead of the inline slots; a `None` spill is the old resident path.
+    /// 4c-3c: the eager pass itself lives in the [`Self::attach_graph_indexes`] seam now;
+    /// this constructor is `from_graph_unindexed` + one attach, unchanged in output.
     pub fn from_graph_with_spill(
         project_name: &str,
         graph: CodeGraph,
         build_spill: Option<&std::sync::Arc<sidecar::BuildColumnSpill>>,
     ) -> crate::error::Result<Self> {
-        let Some(spill) = build_spill else {
-            return Ok(Self::from_graph(project_name, graph));
+        let mut store = Self::from_graph_unindexed(project_name, graph);
+        store.attach_graph_indexes(build_spill)?;
+        Ok(store)
+    }
+
+    /// 4c-3c (issue #202 §11.3 L2): constructor seam for Tier 5a — a store WITHOUT the
+    /// eagerly-derived SQL maps. A shard flush must not rebuild the global
+    /// fingerprint/lock index per shard, so shard stores come from here and exactly one
+    /// [`Self::attach_graph_indexes`] runs after the merged graph is final. Everything
+    /// else (linear indexes, timestamps) matches [`Self::from_graph`].
+    pub fn from_graph_unindexed(project_name: &str, graph: CodeGraph) -> Self {
+        Self::new_indexed(project_name, graph, HashMap::new(), HashMap::new())
+    }
+
+    /// 4c-3c counterpart of the `from_graph*` eager pass: builds both derived maps with
+    /// the same walks (and the same 4c-3b spill provider) and *replaces* the store's
+    /// current maps. Insertion order is untouched because the walk stays in
+    /// `node_indices` order, so an attached store equals the constructor output
+    /// index-for-index and entry-for-entry.
+    pub fn attach_graph_indexes(
+        &mut self,
+        build_spill: Option<&std::sync::Arc<sidecar::BuildColumnSpill>>,
+    ) -> crate::error::Result<()> {
+        let (sql_fingerprint_index, lock_clause_index) = match build_spill {
+            Some(spill) => (
+                Self::build_sql_fingerprint_index_from_spill(&self.graph, spill)?,
+                Self::build_lock_clause_index_from_spill(&self.graph, spill)?,
+            ),
+            None => (
+                Self::build_sql_fingerprint_index(&self.graph),
+                Self::build_lock_clause_index(&self.graph),
+            ),
         };
-        let sql_fingerprint_index = Self::build_sql_fingerprint_index_from_spill(&graph, spill)?;
-        let lock_clause_index = Self::build_lock_clause_index_from_spill(&graph, spill)?;
-        Ok(Self::new_indexed(
-            project_name,
-            graph,
-            sql_fingerprint_index,
-            lock_clause_index,
-        ))
+        self.sql_fingerprint_index = sql_fingerprint_index;
+        self.lock_clause_index = lock_clause_index;
+        Ok(())
     }
 
     fn new_indexed(
@@ -11467,5 +11494,131 @@ mod tests {
                 "carrier slot {i} must hold the identical canonical ref"
             );
         }
+    }
+
+    /// 4c-3c Red (issue #202 §11.3 L2): the seam Tier 5a needs. `from_graph_unindexed`
+    /// must produce a store WITHOUT the derived fingerprint/lock maps (shard flushes must
+    /// not rebuild them per shard), and one `attach_graph_indexes` pass must then equal the
+    /// constructor twins index-for-index and entry-for-entry — spilled and inline alike.
+    /// Re-attach replaces instead of appending.
+    #[test]
+    fn should_attach_graph_indexes_to_an_unindexed_store_like_the_constructor_twins() {
+        use crate::graph::builder::{GraphBuildContext, GraphBuilder};
+        use crate::graph::{RoutineId, RoutineKind, SourceLocation};
+
+        fn frag(sql_text: &str, line: usize) -> ProcedureBodySql {
+            ProcedureBodySql {
+                sql_text: sql_text.to_string(),
+                kind: "select".to_string(),
+                line: Some(line),
+            }
+        }
+        fn seed(graph: &mut CodeGraph) {
+            let loc = SourceLocation {
+                file: Arc::new(std::path::PathBuf::from("s.sql")),
+                line: 1,
+            };
+            graph.add_node(Node::Procedure {
+                id: RoutineId {
+                    schema: Some("app".to_string()),
+                    package: None,
+                    name: "p_one".to_string(),
+                    kind: RoutineKind::Procedure,
+                },
+                location: loc.clone(),
+                partial: false,
+                body_sql: BodySqlSlot::Inline(vec![
+                    frag("select x from t1 for update", 1),
+                    frag("select 1", 2),
+                ]),
+            });
+            graph.add_node(Node::Function {
+                id: RoutineId {
+                    schema: Some("app".to_string()),
+                    package: None,
+                    name: "p_two".to_string(),
+                    kind: RoutineKind::Function,
+                },
+                location: loc,
+                partial: false,
+                body_sql: BodySqlSlot::Inline(vec![frag("select y from t2 for share", 1)]),
+            });
+        }
+
+        // Reference: the inline constructor path as it runs in production today.
+        let mut ctx_ref = GraphBuildContext::new();
+        seed(&mut ctx_ref.graph);
+        let reference = GraphStore::from_graph("seam", ctx_ref.graph);
+        assert!(
+            !reference.sql_fingerprint_index.is_empty() && !reference.lock_clause_index.is_empty(),
+            "fixture sanity: both derived maps must have entries"
+        );
+
+        // Seam path, inline: unindexed is genuinely empty of derived maps but keeps the
+        // linear indexes; one attach must land on the constructor twin exactly.
+        let mut ctx_seam = GraphBuildContext::new();
+        seed(&mut ctx_seam.graph);
+        let mut seam = GraphStore::from_graph_unindexed("seam", ctx_seam.graph);
+        assert!(
+            seam.sql_fingerprint_index.is_empty() && seam.lock_clause_index.is_empty(),
+            "from_graph_unindexed must not build the eager derived maps"
+        );
+        assert!(
+            !seam.node_key_index.is_empty(),
+            "the linear indexes are not the seam's business"
+        );
+        seam.attach_graph_indexes(None).unwrap();
+        assert_eq!(
+            seam.sql_fingerprint_index, reference.sql_fingerprint_index,
+            "attach must reproduce the fingerprint map entry-for-entry"
+        );
+        assert_eq!(
+            seam.lock_clause_index, reference.lock_clause_index,
+            "attach must reproduce the lock map entry-for-entry"
+        );
+        seam.attach_graph_indexes(None).unwrap();
+        assert_eq!(
+            seam.sql_fingerprint_index, reference.sql_fingerprint_index,
+            "re-attach replaces, never appends duplicates"
+        );
+        assert_eq!(
+            seam.lock_clause_index, reference.lock_clause_index,
+            "re-attach replaces, never appends duplicates"
+        );
+
+        // Seam path, spilled: attach(Some) must read through the same provider the
+        // constructor uses, landing on the spilled constructor twin.
+        let dir_a = TempDir::new().unwrap();
+        let mut ctx_ctor = GraphBuildContext::new();
+        GraphBuilder::enable_build_spill(&mut ctx_ctor, &dir_a.path().join("store.bincode"))
+            .unwrap();
+        seed(&mut ctx_ctor.graph);
+        GraphBuilder::spill_body_sql(&mut ctx_ctor).unwrap();
+        let spill_ctor = ctx_ctor.build_spill.clone().unwrap();
+        let via_ctor =
+            GraphStore::from_graph_with_spill("seam", ctx_ctor.graph, Some(&spill_ctor)).unwrap();
+
+        let dir_b = TempDir::new().unwrap();
+        let mut ctx_spill = GraphBuildContext::new();
+        GraphBuilder::enable_build_spill(&mut ctx_spill, &dir_b.path().join("store.bincode"))
+            .unwrap();
+        seed(&mut ctx_spill.graph);
+        GraphBuilder::spill_body_sql(&mut ctx_spill).unwrap();
+        let spill_seam = ctx_spill.build_spill.clone().unwrap();
+        let mut via_seam = GraphStore::from_graph_unindexed("seam", ctx_spill.graph);
+        via_seam.attach_graph_indexes(Some(&spill_seam)).unwrap();
+
+        assert_eq!(
+            via_seam.sql_fingerprint_index, via_ctor.sql_fingerprint_index,
+            "the spilled attach twin must equal the spilled constructor"
+        );
+        assert_eq!(
+            via_seam.lock_clause_index, via_ctor.lock_clause_index,
+            "the spilled attach twin must see every lock kind through the spill"
+        );
+        assert_eq!(
+            via_seam.sql_fingerprint_index, reference.sql_fingerprint_index,
+            "and through either route the inline reference still holds"
+        );
     }
 }
