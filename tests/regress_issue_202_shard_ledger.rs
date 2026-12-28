@@ -338,3 +338,53 @@ fn should_expose_flushed_blocks_and_symbol_runs_matching_the_store() {
         );
     }
 }
+
+/// 5a-3 integration: with `shard_build` on, the resolve post-pass runs on
+/// disk-resident sorted runs. The saved graph must be byte-identical (root
+/// normalized) to the RAM-map run, the `stage=shard_resolve mode=runs` bill
+/// must appear exactly once with no fallback, and every transient run file
+/// must be gone when the process is done.
+#[test]
+fn run_backed_resolve_matches_maps_and_bills_the_ledger() {
+    let off = TempDir::new().unwrap();
+    let log_off = analyze_patched(&off, 40, None, false);
+    assert!(
+        !log_off.contains("stage=shard_resolve "),
+        "shard_build off must not touch the runs path"
+    );
+
+    let on = TempDir::new().unwrap();
+    let log_on = analyze_patched(&on, 40, None, true);
+    let bills: Vec<&str> = log_on
+        .lines()
+        .filter(|l| l.contains("stage=shard_resolve "))
+        .collect();
+    assert_eq!(bills.len(), 1, "exactly one resolve bill: {bills:?}");
+    let bill = bills[0];
+    assert!(bill.contains("mode=runs"), "{bill}");
+    for field in ["records=", "spill_runs=", "cap="] {
+        assert!(bill.contains(field), "resolve bill lacks {field}: {bill}");
+    }
+    assert!(
+        !log_on.contains("mode=maps_fallback"),
+        "runs backend must not fall back on a healthy fs"
+    );
+
+    assert_eq!(
+        graph_bytes(&off),
+        graph_bytes(&on),
+        "run-backed resolve must be store-identical to the RAM maps"
+    );
+
+    let runs_dir = on.path().join(".codeweb");
+    let leftovers: Vec<String> = fs::read_dir(&runs_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".store.cwebruns."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "transient run files survived the run: {leftovers:?}"
+    );
+}
