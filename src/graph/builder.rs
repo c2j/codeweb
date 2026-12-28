@@ -11840,4 +11840,290 @@ WHERE a.status = 'ACTIVE';
             "deleted explicit sequence must demote to implicit"
         );
     }
+
+    /// Review note 3 (T5) teeth: the `spill_column_analysis` convertibility predicate must
+    /// mirror `flush_records`' `Inline` branch exactly — a pre-#147 `TableAccess` with
+    /// `read_tables: None` stays `Inline`, a carrier converts to a full-analysis record with
+    /// `read_tables` cleared, and `DependsOn` always converts to a bare-mappings record.
+    /// Widening the gate to "always" (or flipping the two arms) turns this test red.
+    #[test]
+    fn should_spill_only_convertible_slots_into_build_spill() {
+        use crate::graph::sidecar::RecordKind;
+        use crate::graph::{AccessMode, ColumnDataSlot, DataFlowKind, SourceLocation};
+        use crate::parser::{ColumnAnalysis, ColumnMapping, MappingKind};
+        use bincode::Options;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut ctx = crate::graph::builder::GraphBuildContext::new();
+        GraphBuilder::enable_build_spill(&mut ctx, &dir.path().join("store.bincode")).unwrap();
+
+        let file = std::sync::Arc::new(PathBuf::from("t.sql"));
+        let unresolved = |name: &str| Node::Unresolved {
+            raw_expr: Box::new(name.to_string()),
+            context: Box::new("test".to_string()),
+        };
+        let proc = ctx.graph.add_node(unresolved("p"));
+        let tbl = ctx.graph.add_node(unresolved("t"));
+        let loc = |line: usize| SourceLocation {
+            file: file.clone(),
+            line,
+        };
+        let mapping = |col: &str| ColumnMapping {
+            target_table: Some("t".to_string()),
+            target_column: col.to_string(),
+            sources: vec![],
+            kind: MappingKind::Direct,
+            expression: None,
+            position: Some(0),
+        };
+
+        // Edge 0: pre-#147 TableAccess (`read_tables: None`) — not spillable.
+        ctx.graph.add_edge(
+            proc,
+            tbl,
+            Edge::TableAccess {
+                modes: AccessMode::Read,
+                write_kinds: Default::default(),
+                flow_kind: DataFlowKind::DmlAccess,
+                location: loc(1),
+                column_analysis: ColumnDataSlot::Inline(Box::new(ColumnAnalysis {
+                    column_mappings: vec![mapping("a")],
+                    read_tables: None,
+                    ..ColumnAnalysis::default()
+                })),
+            },
+        );
+        // Edge 1: carrier TableAccess — converts, slot keeps the inline read set.
+        ctx.graph.add_edge(
+            proc,
+            tbl,
+            Edge::TableAccess {
+                modes: AccessMode::Write,
+                write_kinds: Default::default(),
+                flow_kind: DataFlowKind::DmlAccess,
+                location: loc(2),
+                column_analysis: ColumnDataSlot::Inline(Box::new(ColumnAnalysis {
+                    column_mappings: vec![mapping("b")],
+                    read_tables: Some(vec!["s".to_string()]),
+                    ..ColumnAnalysis::default()
+                })),
+            },
+        );
+        // Edge 2: DependsOn — always converts, even with `read_tables: None`.
+        ctx.graph.add_edge(
+            proc,
+            tbl,
+            Edge::DependsOn {
+                location: loc(3),
+                column_analysis: ColumnDataSlot::Inline(Box::new(ColumnAnalysis {
+                    column_mappings: vec![mapping("c")],
+                    read_tables: None,
+                    ..ColumnAnalysis::default()
+                })),
+            },
+        );
+
+        GraphBuilder::spill_column_analysis(&mut ctx).unwrap();
+        let spill = ctx.build_spill.clone().unwrap();
+        assert_eq!(
+            spill.record_count(),
+            2,
+            "exactly the carrier TableAccess and the DependsOn append records"
+        );
+
+        let slot_of = |i: usize| match &ctx.graph[petgraph::graph::EdgeIndex::new(i)] {
+            Edge::TableAccess {
+                column_analysis, ..
+            }
+            | Edge::DependsOn {
+                column_analysis, ..
+            } => column_analysis,
+            other => panic!("unexpected edge kind {other:?}"),
+        };
+        assert!(
+            matches!(slot_of(0), ColumnDataSlot::Inline(a) if a.read_tables.is_none()),
+            "non-carrier TableAccess must stay Inline across the spill pass"
+        );
+        let ColumnDataSlot::Stored {
+            sidecar,
+            read_tables,
+            ..
+        } = slot_of(1)
+        else {
+            panic!("carrier TableAccess must convert to Stored")
+        };
+        assert_eq!(
+            read_tables.iter().map(|t| t.as_ref()).collect::<Vec<_>>(),
+            vec!["s"],
+            "the slot keeps the inline read set for the graft"
+        );
+        let (kind, payload) = spill.read_raw(sidecar).unwrap();
+        assert_ne!(
+            kind,
+            RecordKind::ColumnMappings,
+            "tag-10 records store the full analysis"
+        );
+        let stored_ca: ColumnAnalysis = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(payload.len() as u64)
+            .deserialize(&payload)
+            .unwrap();
+        assert!(
+            stored_ca.read_tables.is_none(),
+            "canonical TableAccess payload clears read_tables"
+        );
+
+        let ColumnDataSlot::Stored { sidecar, .. } = slot_of(2) else {
+            panic!("DependsOn must always convert to Stored")
+        };
+        let (kind, payload) = spill.read_raw(sidecar).unwrap();
+        assert_eq!(kind, RecordKind::ColumnMappings);
+        let maps: Vec<ColumnMapping> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(payload.len() as u64)
+            .deserialize(&payload)
+            .unwrap();
+        assert_eq!(maps, vec![mapping("c")]);
+    }
+
+    /// Review note 2 (T2) teeth: the "serialize failed → hydrate a clone" branch of
+    /// `drop_identical_duplicate_edges` is the dedup path for spilled builds. Two
+    /// byte-identical `DependsOn` edges with `Stored` slots must collapse to one — exactly
+    /// the decision the all-`Inline` twin makes — while a same-group pair with distinct
+    /// payloads must survive in both. Corpus-level duplicate construction is impossible
+    /// (extractor `add_access` dedups by `(schema, name)`), so the pairs are synthesized.
+    #[test]
+    fn should_dedup_identical_stored_edges_via_hydration_in_drop_pass() {
+        use crate::graph::sidecar::SidecarRef;
+        use crate::graph::{CodeGraph, ColumnDataSlot, SourceLocation};
+        use crate::parser::{ColumnAnalysis, ColumnMapping, MappingKind};
+
+        let mapping = |col: &str| ColumnMapping {
+            target_table: None,
+            target_column: col.to_string(),
+            sources: vec![],
+            kind: MappingKind::Direct,
+            expression: None,
+            position: Some(0),
+        };
+        let dup = || ColumnAnalysis {
+            column_mappings: vec![mapping("d")],
+            ..ColumnAnalysis::default()
+        };
+        let diff_x = || ColumnAnalysis {
+            column_mappings: vec![mapping("x")],
+            ..ColumnAnalysis::default()
+        };
+        let diff_y = || ColumnAnalysis {
+            column_mappings: vec![mapping("y")],
+            ..ColumnAnalysis::default()
+        };
+
+        // offset -> canonical bare payload, mirroring `slot_hydrator` for tag 11.
+        let mut map: HashMap<u64, ColumnAnalysis> = HashMap::new();
+        let mut build = |stored: bool| -> CodeGraph {
+            let file = std::sync::Arc::new(PathBuf::from("v.sql"));
+            let mut graph = CodeGraph::new();
+            let proc = graph.add_node(Node::Unresolved {
+                raw_expr: Box::new("v".to_string()),
+                context: Box::new("test".to_string()),
+            });
+            let t1 = graph.add_node(Node::Unresolved {
+                raw_expr: Box::new("t1".to_string()),
+                context: Box::new("test".to_string()),
+            });
+            let t2 = graph.add_node(Node::Unresolved {
+                raw_expr: Box::new("t2".to_string()),
+                context: Box::new("test".to_string()),
+            });
+            // (line, dst, analysis, spill offset or None)
+            let edges = [
+                (7usize, t1, dup(), 100u64),
+                (7, t1, dup(), 101),
+                (9, t2, diff_x(), 200),
+                (9, t2, diff_y(), 201),
+            ];
+            for (line, dst, ca, offset) in edges {
+                let slot = if stored {
+                    map.insert(
+                        offset,
+                        ColumnAnalysis {
+                            column_mappings: ca.column_mappings.clone(),
+                            ..ColumnAnalysis::default()
+                        },
+                    );
+                    ColumnDataSlot::stored_from_inline(SidecarRef { offset, len: 1 }, &ca, 11)
+                } else {
+                    ColumnDataSlot::Inline(Box::new(ca))
+                };
+                graph.add_edge(
+                    proc,
+                    dst,
+                    Edge::DependsOn {
+                        location: SourceLocation {
+                            file: file.clone(),
+                            line,
+                        },
+                        column_analysis: slot,
+                    },
+                );
+            }
+            graph
+        };
+
+        let mut g_inline = build(false);
+        let mut g_stored = build(true);
+        let provider = |slot: &ColumnDataSlot| -> Option<ColumnAnalysis> {
+            let ColumnDataSlot::Stored {
+                sidecar,
+                read_tables,
+                ..
+            } = slot
+            else {
+                return None;
+            };
+            let mut ca = map.get(&sidecar.offset)?.clone();
+            ca.read_tables = Some(read_tables.iter().map(|t| t.to_string()).collect());
+            Some(ca)
+        };
+        GraphBuilder::drop_identical_duplicate_edges(&mut g_inline, &provider);
+        GraphBuilder::drop_identical_duplicate_edges(&mut g_stored, &provider);
+
+        let count_to = |g: &CodeGraph, dst: petgraph::graph::NodeIndex| -> usize {
+            g.edge_indices()
+                .filter(|&e| g.edge_endpoints(e).unwrap().1 == dst)
+                .count()
+        };
+        let (dup_idx, diff_idx) = {
+            let dup = g_inline
+                .node_indices()
+                .find(|&i| matches!(&g_inline[i], Node::Unresolved { raw_expr, .. } if &**raw_expr == "t1"))
+                .unwrap();
+            let diff = g_inline
+                .node_indices()
+                .find(|&i| matches!(&g_inline[i], Node::Unresolved { raw_expr, .. } if &**raw_expr == "t2"))
+                .unwrap();
+            (dup, diff)
+        };
+        assert_eq!(
+            count_to(&g_inline, dup_idx),
+            1,
+            "inline twin: identical DependsOn pair collapses"
+        );
+        assert_eq!(
+            count_to(&g_inline, diff_idx),
+            2,
+            "inline twin: distinct payloads survive"
+        );
+        assert_eq!(
+            count_to(&g_stored, dup_idx),
+            1,
+            "spilled build: identical Stored pair must collapse via the hydrate branch"
+        );
+        assert_eq!(
+            count_to(&g_stored, diff_idx),
+            2,
+            "spilled build: distinct Stored payloads must survive"
+        );
+    }
 }

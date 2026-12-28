@@ -62,8 +62,10 @@ const STORE_MAGIC: [u8; 9] = *b"CWEBSTORE";
 /// v19: `Edge::TableAccess`/`Edge::DependsOn` carry `column_analysis` as a
 /// `ColumnDataSlot` instead of `Option<Box<ColumnAnalysis>>` (issue #202 Tier 4 4c-1).
 /// The bincode variant encoding changes the graph segment's byte layout, so v18 stores
-/// are rejected (re-analyze to rebuild). In 4c-1 the slot is still always `Inline`, so
-/// the payload moves to the records container only in a later stage.
+/// are rejected (re-analyze to rebuild). 4c-2 keeps this layout: a chunked
+/// `Project::analyze` build spills payloads into a transient temp container during the
+/// build and `flush_records` re-writes them into the records container, while a one-shot
+/// `build()` still serializes the `Inline` slots at save time.
 pub const STORE_VERSION: u32 = 19;
 /// Age a `.codeweb/*.tmp` must exceed before `save_bincode` sweeps it. Generous on
 /// purpose: a save of the 14.6k-file corpus takes seconds, and deleting a tmp that is
