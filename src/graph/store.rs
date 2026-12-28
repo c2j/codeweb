@@ -119,6 +119,17 @@ pub struct IncrementalSnapshot {
     pub expanded_evict_paths: HashSet<PathBuf>,
 }
 
+/// The non-graph inputs of the incremental store constructors (4c-3b), bundled so the
+/// spill-aware variant stays within clippy's arity limit. `IncrementalSnapshot` plus the
+/// caller's freshly re-parsed file set.
+pub struct IncrementalBuildInputs<'a> {
+    pub preserved_indexes: PreservedSqlIndexes,
+    pub reindexed_files: &'a HashSet<PathBuf>,
+    pub procedure_predicates: HashMap<String, Vec<crate::parser::PlPredicate>>,
+    pub routine_parameters: HashMap<String, Vec<crate::parser::RoutineParameter>>,
+    pub manifest: HashMap<PathBuf, FileRecord>,
+}
+
 /// Pre-computed lightweight summary of a graph node for fast listing/filtering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeSummary {
@@ -339,10 +350,45 @@ impl GraphStore {
     }
 
     pub fn from_graph(project_name: &str, graph: CodeGraph) -> Self {
-        let now = timestamp_ms();
         let sql_fingerprint_index = Self::build_sql_fingerprint_index(&graph);
         let lock_clause_index = Self::build_lock_clause_index(&graph);
+        Self::new_indexed(
+            project_name,
+            graph,
+            sql_fingerprint_index,
+            lock_clause_index,
+        )
+    }
 
+    /// 4c-3b (issue #202): full-build store constructor for graphs whose bodies were
+    /// already externalized into the build spill by `GraphBuilder::spill_body_sql`. The
+    /// eager indexes read the spilled payloads per node (one fragment list alive at a
+    /// time) instead of the inline slots; a `None` spill is the old resident path.
+    pub fn from_graph_with_spill(
+        project_name: &str,
+        graph: CodeGraph,
+        build_spill: Option<&std::sync::Arc<sidecar::BuildColumnSpill>>,
+    ) -> crate::error::Result<Self> {
+        let Some(spill) = build_spill else {
+            return Ok(Self::from_graph(project_name, graph));
+        };
+        let sql_fingerprint_index = Self::build_sql_fingerprint_index_from_spill(&graph, spill)?;
+        let lock_clause_index = Self::build_lock_clause_index_from_spill(&graph, spill)?;
+        Ok(Self::new_indexed(
+            project_name,
+            graph,
+            sql_fingerprint_index,
+            lock_clause_index,
+        ))
+    }
+
+    fn new_indexed(
+        project_name: &str,
+        graph: CodeGraph,
+        sql_fingerprint_index: HashMap<String, Vec<(NodeIndex, String)>>,
+        lock_clause_index: HashMap<String, Vec<(NodeIndex, String)>>,
+    ) -> Self {
+        let now = timestamp_ms();
         let mut store = Self {
             version: STORE_VERSION,
             project_name: project_name.to_string(),
@@ -560,6 +606,55 @@ impl GraphStore {
             Self::index_lock_clause_for_node(graph, idx, &mut index, None);
         }
         index
+    }
+
+    /// The one body reader for the 4c-3b indexing seam: a `Stored` slot tagged into the
+    /// build spill is decoded here so the per-node indexers keep receiving their fragments
+    /// through the existing `streamed` argument. Untagged `Stored` (carried from a previous
+    /// save) and `Inline` slots return `None` and keep their established paths — the
+    /// carried nodes are covered by the preserved-index remap, never by a rebuild.
+    fn spilled_body_fragments(
+        spill: &sidecar::BuildColumnSpill,
+        graph: &CodeGraph,
+        idx: NodeIndex,
+    ) -> crate::error::Result<Option<Vec<ProcedureBodySql>>> {
+        match &graph[idx] {
+            Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => match body_sql {
+                BodySqlSlot::Stored { sidecar, .. } if sidecar::BuildColumnSpill::owns(sidecar) => {
+                    spill.read::<Vec<ProcedureBodySql>>(sidecar).map(Some)
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// Streaming twins of the `build_*_index` wrappers: one spilled body is decoded,
+    /// consumed, and dropped per node, so the index pass adds a single record to the peak
+    /// instead of re-materializing every body (§4.2's insert order is untouched because the
+    /// walk stays in `node_indices` order).
+    fn build_sql_fingerprint_index_from_spill(
+        graph: &CodeGraph,
+        spill: &sidecar::BuildColumnSpill,
+    ) -> crate::error::Result<HashMap<String, Vec<(NodeIndex, String)>>> {
+        let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
+        for idx in graph.node_indices() {
+            let streamed = Self::spilled_body_fragments(spill, graph, idx)?;
+            Self::index_sql_fingerprint_for_node(graph, idx, &mut index, streamed.as_ref());
+        }
+        Ok(index)
+    }
+
+    fn build_lock_clause_index_from_spill(
+        graph: &CodeGraph,
+        spill: &sidecar::BuildColumnSpill,
+    ) -> crate::error::Result<HashMap<String, Vec<(NodeIndex, String)>>> {
+        let mut index: HashMap<String, Vec<(NodeIndex, String)>> = HashMap::new();
+        for idx in graph.node_indices() {
+            let streamed = Self::spilled_body_fragments(spill, graph, idx)?;
+            Self::index_lock_clause_for_node(graph, idx, &mut index, streamed.as_ref());
+        }
+        Ok(index)
     }
 
     fn index_lock_clause_for_node(
@@ -832,6 +927,82 @@ impl GraphStore {
         routine_parameters: HashMap<String, Vec<crate::parser::RoutineParameter>>,
         manifest: HashMap<PathBuf, FileRecord>,
     ) -> Self {
+        let inputs = IncrementalBuildInputs {
+            preserved_indexes,
+            reindexed_files,
+            procedure_predicates,
+            routine_parameters,
+            manifest,
+        };
+        Self::from_incremental_graph_impl(project_name, graph, inputs, &HashMap::new())
+    }
+
+    /// 4c-3b (issue #202): incremental twin of [`Self::from_graph_with_spill`]. The delta
+    /// re-index normally reads the freshly-parsed nodes' bodies from their inline slots;
+    /// when `spill_body_sql` has already externalized them, their payloads are preloaded
+    /// per node here. The preload is bounded by the edited-file slice — surviving nodes ride
+    /// the preserved-index remap and are never re-read — so the incremental peak stays
+    /// chunk-sized.
+    pub fn from_incremental_graph_with_spill(
+        project_name: &str,
+        graph: CodeGraph,
+        inputs: IncrementalBuildInputs<'_>,
+        build_spill: Option<&std::sync::Arc<sidecar::BuildColumnSpill>>,
+    ) -> crate::error::Result<Self> {
+        let spilled = match build_spill {
+            None => HashMap::new(),
+            Some(spill) => {
+                let mut map = HashMap::new();
+                for i in Self::reindexed_node_set(&graph, inputs.reindexed_files) {
+                    let idx = NodeIndex::new(i);
+                    if let Some(fragments) = Self::spilled_body_fragments(spill, &graph, idx)? {
+                        map.insert(i, fragments);
+                    }
+                }
+                map
+            }
+        };
+        Ok(Self::from_incremental_graph_impl(
+            project_name,
+            graph,
+            inputs,
+            &spilled,
+        ))
+    }
+
+    /// The nodes of a re-parsed file, via the same exact/canonical path double-match the
+    /// delta re-index applies — shared with the spilled-body preload so both agree.
+    fn reindexed_node_set(graph: &CodeGraph, reindexed_files: &HashSet<PathBuf>) -> HashSet<usize> {
+        let reindexed_canon: HashSet<PathBuf> = reindexed_files
+            .iter()
+            .map(|p| crate::parser::fingerprint::canonical_key(p))
+            .collect();
+        let mut set = HashSet::new();
+        for idx in graph.node_indices() {
+            if let Some(file) = node_source_file(&graph[idx]) {
+                if reindexed_files.contains(&file)
+                    || reindexed_canon.contains(&crate::parser::fingerprint::canonical_key(&file))
+                {
+                    set.insert(idx.index());
+                }
+            }
+        }
+        set
+    }
+
+    fn from_incremental_graph_impl(
+        project_name: &str,
+        graph: CodeGraph,
+        inputs: IncrementalBuildInputs<'_>,
+        spilled: &HashMap<usize, Vec<ProcedureBodySql>>,
+    ) -> Self {
+        let IncrementalBuildInputs {
+            preserved_indexes,
+            reindexed_files,
+            procedure_predicates,
+            routine_parameters,
+            manifest,
+        } = inputs;
         let now = timestamp_ms();
         let carried_records = preserved_indexes.carried_records;
         let (sidecar, records, records_path) = match carried_records {
@@ -893,30 +1064,23 @@ impl GraphStore {
         }
 
         if !reindexed_files.is_empty() {
-            let reindexed_canon: HashSet<PathBuf> = reindexed_files
-                .iter()
-                .map(|p| crate::parser::fingerprint::canonical_key(p))
-                .collect();
+            let targets = Self::reindexed_node_set(&store.graph, reindexed_files);
             for idx in store.graph.node_indices() {
-                if let Some(file) = node_source_file(&store.graph[idx]) {
-                    if reindexed_files.contains(&file)
-                        || reindexed_canon
-                            .contains(&crate::parser::fingerprint::canonical_key(&file))
-                    {
-                        Self::index_sql_fingerprint_for_node(
-                            &store.graph,
-                            idx,
-                            &mut store.sql_fingerprint_index,
-                            None,
-                        );
-                        Self::index_lock_clause_for_node(
-                            &store.graph,
-                            idx,
-                            &mut store.lock_clause_index,
-                            None,
-                        );
-                    }
+                if !targets.contains(&idx.index()) {
+                    continue;
                 }
+                Self::index_sql_fingerprint_for_node(
+                    &store.graph,
+                    idx,
+                    &mut store.sql_fingerprint_index,
+                    spilled.get(&idx.index()),
+                );
+                Self::index_lock_clause_for_node(
+                    &store.graph,
+                    idx,
+                    &mut store.lock_clause_index,
+                    spilled.get(&idx.index()),
+                );
             }
         }
 
@@ -2281,10 +2445,20 @@ impl GraphStore {
                     total_bytes,
                 }) => {
                     let (sidecar_ref, count, bytes) = (*sidecar, *fragment_count, *total_bytes);
-                    let reader = previous
-                        .as_deref()
-                        .ok_or_else(|| self.records_missing_error(idx))?;
-                    let (kind, payload) = reader.read_raw(&sidecar_ref)?;
+                    // A tagged ref points into the still-open build spill (4c-3b); an
+                    // untagged one into the previous canonical container. Both carry the
+                    // identical record framing, so the re-pack is the same call either way.
+                    let (kind, payload) = if sidecar::BuildColumnSpill::owns(&sidecar_ref) {
+                        let spill = build_spill
+                            .as_deref()
+                            .ok_or_else(|| self.records_missing_error(idx))?;
+                        spill.read_raw(&sidecar_ref)?
+                    } else {
+                        let reader = previous
+                            .as_deref()
+                            .ok_or_else(|| self.records_missing_error(idx))?;
+                        reader.read_raw(&sidecar_ref)?
+                    };
                     if kind != sidecar::RecordKind::BodySql {
                         return Err(self.records_kind_error(sidecar_ref.offset, kind));
                     }
@@ -11014,5 +11188,284 @@ mod tests {
             json.to_string().contains("records sidecar"),
             "the error names the fix: {json}"
         );
+    }
+
+    /// 4c-3b Red 2 (issue #202): the eager `sql_fingerprint_index` / `lock_clause_index`
+    /// must not notice that `spill_body_sql` already moved the bodies out of the graph.
+    /// `from_graph_with_spill` on a spilled graph has to reproduce the inline twin's
+    /// indexes exactly — same keys, same per-key insert order — or the save window
+    /// silently shrinks the index instead of only its resident payload.
+    #[test]
+    fn should_index_spilled_bodies_exactly_like_inline_twins() {
+        use crate::graph::builder::{GraphBuildContext, GraphBuilder};
+        use crate::graph::{Node, RoutineId, RoutineKind, SourceLocation};
+
+        fn frag(sql_text: &str, line: usize) -> ProcedureBodySql {
+            ProcedureBodySql {
+                sql_text: sql_text.to_string(),
+                kind: "select".to_string(),
+                line: Some(line),
+            }
+        }
+        fn seed(graph: &mut CodeGraph) {
+            let loc = SourceLocation {
+                file: Arc::new(std::path::PathBuf::from("b.sql")),
+                line: 1,
+            };
+            graph.add_node(Node::Procedure {
+                id: RoutineId {
+                    schema: Some("app".to_string()),
+                    package: None,
+                    name: "p_a".to_string(),
+                    kind: RoutineKind::Procedure,
+                },
+                location: loc.clone(),
+                partial: false,
+                body_sql: BodySqlSlot::Inline(vec![
+                    frag("select x from t1 for update", 1),
+                    frag("select 1", 2),
+                ]),
+            });
+            graph.add_node(Node::Function {
+                id: RoutineId {
+                    schema: Some("app".to_string()),
+                    package: None,
+                    name: "p_b".to_string(),
+                    kind: RoutineKind::Function,
+                },
+                location: loc,
+                partial: false,
+                body_sql: BodySqlSlot::Inline(vec![frag("select y from t2 for update nowait", 1)]),
+            });
+        }
+
+        // Inline twin: no spill at all, indexes built straight from the slots.
+        let mut ctx_a = GraphBuildContext::new();
+        seed(&mut ctx_a.graph);
+        let inline = GraphStore::from_graph("twin", ctx_a.graph);
+        assert!(
+            !inline.sql_fingerprint_index.is_empty() && !inline.lock_clause_index.is_empty(),
+            "fixture sanity: both indexes must have entries to compare"
+        );
+
+        // Spilled twin: same graph shape, bodies externalized before the store exists.
+        let dir = TempDir::new().unwrap();
+        let store_path = dir.path().join("store.bincode");
+        let mut ctx_b = GraphBuildContext::new();
+        GraphBuilder::enable_build_spill(&mut ctx_b, &store_path).unwrap();
+        seed(&mut ctx_b.graph);
+        GraphBuilder::spill_body_sql(&mut ctx_b).unwrap();
+        let spill = ctx_b.build_spill.clone().unwrap();
+        assert_eq!(spill.record_count(), 2, "both non-empty bodies spilled");
+        let spilled = GraphStore::from_graph_with_spill("twin", ctx_b.graph, Some(&spill)).unwrap();
+
+        assert_eq!(
+            spilled.sql_fingerprint_index, inline.sql_fingerprint_index,
+            "fingerprint index must be byte-for-byte the same despite the spilled bodies"
+        );
+        assert_eq!(
+            spilled.lock_clause_index, inline.lock_clause_index,
+            "lock clause index must see the FOR UPDATE texts through the spill"
+        );
+    }
+
+    /// 4c-3b Red 2b (issue #202): when `spill_body_sql` has already externalized the
+    /// re-parsed file's nodes, the delta re-index inside `from_incremental_graph` must still
+    /// read their bodies — the spilled incremental store has to match the un-spilled
+    /// incremental twin index-for-index, including the changed file's new lock kinds.
+    #[test]
+    fn should_reindex_spilled_delta_nodes_like_inline_twins() {
+        use crate::graph::builder::{GraphBuildContext, GraphBuilder};
+        use crate::graph::{RoutineId, RoutineKind, SourceLocation};
+
+        fn proc(name: &str, file: &str, sql: &str) -> Node {
+            Node::Procedure {
+                id: RoutineId {
+                    schema: Some("app".to_string()),
+                    package: None,
+                    name: name.to_string(),
+                    kind: RoutineKind::Procedure,
+                },
+                location: SourceLocation {
+                    file: Arc::new(std::path::PathBuf::from(file)),
+                    line: 1,
+                },
+                partial: false,
+                body_sql: BodySqlSlot::from(vec![ProcedureBodySql {
+                    sql_text: sql.to_string(),
+                    kind: "SELECT".to_string(),
+                    line: Some(1),
+                }]),
+            }
+        }
+
+        let dirty: HashSet<std::path::PathBuf> =
+            [std::path::PathBuf::from("edit.sql")].into_iter().collect();
+
+        // --- inline twin: today's incremental shape ---
+        let mut base_a = CodeGraph::new();
+        base_a.add_node(proc("p_keep", "keep.sql", "select a from t1 for update"));
+        base_a.add_node(proc("p_edit", "edit.sql", "select old from t2 for share"));
+        let store_a = GraphStore::from_graph("inc", base_a);
+        let snap_a = store_a.prepare_incremental_update(&dirty);
+        let mut graph_a = snap_a.graph;
+        graph_a.add_node(proc(
+            "p_edit",
+            "edit.sql",
+            "select new from t2 for no key update",
+        ));
+        let rebuilt_a = GraphStore::from_incremental_graph(
+            "inc",
+            graph_a,
+            snap_a.preserved_indexes,
+            &dirty,
+            snap_a.procedure_predicates,
+            snap_a.routine_parameters,
+            snap_a.manifest,
+        );
+        // Fixture sanity: the three index fates (kept / evicted / re-indexed) are distinct.
+        assert!(rebuilt_a.lock_clause_index().contains_key("for_update"));
+        assert!(!rebuilt_a.lock_clause_index().contains_key("for_share"));
+        assert!(rebuilt_a
+            .lock_clause_index()
+            .contains_key("for_no_key_update"));
+
+        // --- spilled twin: same rebuild, bodies externalized before the constructor ---
+        let mut base_b = CodeGraph::new();
+        base_b.add_node(proc("p_keep", "keep.sql", "select a from t1 for update"));
+        base_b.add_node(proc("p_edit", "edit.sql", "select old from t2 for share"));
+        let store_b = GraphStore::from_graph("inc", base_b);
+        let snap_b = store_b.prepare_incremental_update(&dirty);
+        let dir = TempDir::new().unwrap();
+        let mut ctx = GraphBuildContext::new();
+        GraphBuilder::enable_build_spill(&mut ctx, &dir.path().join("store.bincode")).unwrap();
+        ctx.graph = snap_b.graph;
+        ctx.graph.add_node(proc(
+            "p_edit",
+            "edit.sql",
+            "select new from t2 for no key update",
+        ));
+        GraphBuilder::spill_body_sql(&mut ctx).unwrap();
+        let spill = ctx.build_spill.clone().unwrap();
+        assert_eq!(
+            spill.record_count(),
+            2,
+            "kept and re-parsed bodies both spilled"
+        );
+        let rebuilt_b = GraphStore::from_incremental_graph_with_spill(
+            "inc",
+            ctx.graph,
+            IncrementalBuildInputs {
+                preserved_indexes: snap_b.preserved_indexes,
+                reindexed_files: &dirty,
+                procedure_predicates: snap_b.procedure_predicates,
+                routine_parameters: snap_b.routine_parameters,
+                manifest: snap_b.manifest,
+            },
+            Some(&spill),
+        )
+        .unwrap();
+
+        assert_eq!(
+            rebuilt_b.sql_fingerprint_index(),
+            rebuilt_a.sql_fingerprint_index(),
+            "the delta re-index must read spilled bodies through the provider"
+        );
+        assert_eq!(
+            rebuilt_b.lock_clause_index(),
+            rebuilt_a.lock_clause_index(),
+            "the changed file's lock kinds must survive the spill"
+        );
+    }
+
+    /// 4c-3b Red 3: the first save of a spilled build must re-pack the tagged payloads into
+    /// the canonical container **byte-identically** to the inline twin's save — the zero-
+    /// semantic-change claim of 4c-3b (§4.3). Today's `Stored` branch reads the *previous*
+    /// container only, so a tagged ref without one fails the save outright.
+    #[test]
+    fn should_flush_spilled_bodies_into_byte_identical_records_container() {
+        use crate::graph::builder::{GraphBuildContext, GraphBuilder};
+        use crate::graph::{RoutineId, RoutineKind, SourceLocation};
+
+        fn proc(name: &str, sqls: &[&str]) -> Node {
+            Node::Procedure {
+                id: RoutineId {
+                    schema: Some("app".to_string()),
+                    package: None,
+                    name: name.to_string(),
+                    kind: RoutineKind::Procedure,
+                },
+                location: SourceLocation {
+                    file: Arc::new(std::path::PathBuf::from("x.sql")),
+                    line: 1,
+                },
+                partial: false,
+                body_sql: BodySqlSlot::from(
+                    sqls.iter()
+                        .enumerate()
+                        .map(|(i, sql)| ProcedureBodySql {
+                            sql_text: sql.to_string(),
+                            kind: "SELECT".to_string(),
+                            line: Some(i + 1),
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            }
+        }
+        fn seed(graph: &mut CodeGraph) {
+            graph.add_node(proc(
+                "p_a",
+                &["select 1 from t", "select 2 from t for update"],
+            ));
+            graph.add_node(proc("p_empty", &[]));
+            graph.add_node(proc("p_b", &["select 'payload keeps exact bytes' from u"]));
+        }
+
+        // Inline twin → canonical container from `Inline` fragments.
+        let dir_a = TempDir::new().unwrap();
+        let path_a = dir_a.path().join("store.bincode");
+        let mut ctx_a = GraphBuildContext::new();
+        seed(&mut ctx_a.graph);
+        let mut store_a = GraphStore::from_graph("eq", ctx_a.graph);
+        store_a.created_at = 0;
+        store_a.updated_at = 0;
+        store_a.save_bincode(&path_a).unwrap();
+
+        // Spilled twin → same container re-packed from the tagged payloads.
+        let dir_b = TempDir::new().unwrap();
+        let path_b = dir_b.path().join("store.bincode");
+        let mut ctx_b = GraphBuildContext::new();
+        GraphBuilder::enable_build_spill(&mut ctx_b, &path_b).unwrap();
+        seed(&mut ctx_b.graph);
+        GraphBuilder::spill_body_sql(&mut ctx_b).unwrap();
+        let spill = ctx_b.build_spill.clone();
+        let mut store_b =
+            GraphStore::from_graph_with_spill("eq", ctx_b.graph, spill.as_ref()).unwrap();
+        store_b.attach_build_spill(ctx_b.build_spill.take());
+        store_b.created_at = 0;
+        store_b.updated_at = 0;
+        store_b.save_bincode(&path_b).unwrap();
+
+        let rec_a = std::fs::read(sidecar::records_sidecar_path(&path_a)).unwrap();
+        let rec_b = std::fs::read(sidecar::records_sidecar_path(&path_b)).unwrap();
+        assert_eq!(
+            rec_a, rec_b,
+            "the canonical records container must not change shape when bodies arrive via spill"
+        );
+        // The main store cannot be compared byte-wise across two maps (serde emits HashMap
+        // iteration order, which is per-instance), so pin what the flush observably emits:
+        // same container binding and same canonical slot pointers.
+        assert_eq!(store_a.sidecar, store_b.sidecar, "same generation + digest");
+        assert_eq!(
+            store_a.sidecar_body_records, store_b.sidecar_body_records,
+            "same census count"
+        );
+        for i in 0..3 {
+            assert_eq!(
+                store_a.body_sql_slot(NodeIndex::new(i)),
+                store_b.body_sql_slot(NodeIndex::new(i)),
+                "carrier slot {i} must hold the identical canonical ref"
+            );
+        }
     }
 }
