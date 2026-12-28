@@ -36,7 +36,7 @@
   - **默认阈值 = W（2026-12-28 水位口径，取代原「物理内存 ~75%」）**：`min(2048 MB, ⌊物理内存 × 25%⌋)`，16 GB 机 → **2,048 MB**，与 §11.2 的 W **同源推导**（单一推导函数）。语义从"贴着 OOM 线兜底（留 25% 给页缓存，防逼进 swap 后由 OOM killer 收尾）"改为"水位封顶，宁可提前优雅终止换平坦度"——旧 75% 论证仅在**用户显式给 `CODEWEB_RSS_LIMIT_MB`** 时保留其含义：显式值原样生效，不叠加任何百分比。
   - **需要一个物理内存探测点**（仓内目前只有 RSS 探测、没有总内存探测，已核实 `src/` 无 `MemTotal`/`hw.memsize` 引用）：Linux 读 `/proc/meminfo` 的 `MemTotal`，macOS 走 `sysctl -n hw.memsize`。macOS 用 `std::process::Command` 与既有 `current_rss_bytes()` 在 mac 上 `ps -o rss= -p <pid>`（`src/project/runtime.rs:100-111`）同口径 —— **零新增依赖、零 `unsafe`**，也不需要新 feature flag。取不到总内存时退回固定 2048 MB 并在文案里说明"未能探测物理内存"。
   - **覆盖面含 `mcp` / `serve`**，不只是 `analyze`：验收表里 1,161 MB 那一行是 `mcp` 冷启动，4a 只在 analyze 生效等于没覆盖它。检查点放在既有 `log_stage_metrics` 的调用节奏上（analyze 各 stage）+ `mcp`/`serve` 加载 store 后的首次探测。
-  - 测试除 `should_terminate_with_advice_on_rss_limit` 外，**必须再加 `should_leave_store_intact_when_rss_limit_terminates`**：越限终止后 `.codeweb/` 里不得留下半成品（`.tmp` 文件、被截断的 store），且下次启动仍能正常加载或明确报版本不符。终止路径不得走 `panic!`/`unwrap`（AGENTS.md：库代码不用 panic 做控制流）——返回 `Err` 并由 CLI 统一 `ExitCode`。
+  - 测试除 `should_terminate_with_advice_on_rss_limit` 外，**必须再加 `should_leave_store_intact_when_rss_limit_terminates`**（落地时两目标合并为一条复合名顺序测试，见 §9.1 落地勘误）：越限终止后 `.codeweb/` 里不得留下半成品（`.tmp` 文件、被截断的 store），且下次启动仍能正常加载或明确报版本不符。终止路径不得走 `panic!`/`unwrap`（AGENTS.md：库代码不用 panic 做控制流）——返回 `Err` 并由 CLI 统一 `ExitCode`。
 - **4e** 是验收夹具（16 GB 机器 / ~80k `.sql` / 1.5 GB 源码跑通 init 且可 mcp 查询、进程退出码 0），不含新代码路径。
 
 ### 1.4 本文必须守住的硬约束
@@ -702,7 +702,7 @@ impl LoadProfile {
 | 4d-2 | `GRAPH_NODES` / `EDGE_SKELETON` / `EDGE_WEIGHTS` 三分 + 升序 replay 重建 + index 一致性断言 | `should_reconstruct_identical_graph_indices_from_skeleton_and_weights` | 600 | 4d-1 |
 | 4d-3 | `IndexTiers` 分层物化 + `needs_index_rebuild`/`ensure_consistency` tier-aware + `mcp`/`serve` 用 `query_serving()`。**除 §6.7 的三条守门测试外，评审点名再加一条回归**：`should_still_rebuild_indexes_after_inline_write_back` —— `Inline` slot 被写回（编辑/mark 路径）后重新加载，`needs_index_rebuild()` 仍须为 true 且索引真的重建。tier-aware 最容易漏的就是"惰性判定把脏 store 也当成干净"，那会让查询静默用旧索引 | `should_not_flag_lazy_store_as_needing_index_rebuild` | 350 | 4d-2 |
 | 4d-4（条件，**决策推迟**） | 仅当评审按"≤ 2× `store.bincode` 单算"判验收时追加：`node_summaries` 惰性物化 + box 掉 `Node::Table`/`Node::Index` 宽变体（触碰遍历代码，风险最高）。**评审采纳：不在设计期拍板**，改为 4d-3 合并、按 §9.3 参考口径实测出数后，用实测缺口决定做/不做/做到哪一半 | `should_keep_query_results_with_lazy_node_summaries` | 500 | 4d-3 |
-| （边界）4a | `CODEWEB_RSS_LIMIT_MB` 优雅终止（默认与 §11.2 的 W 同源推导，覆盖 analyze + mcp/serve，见 §1.3） | `should_terminate_with_advice_on_rss_limit`、`should_leave_store_intact_when_rss_limit_terminates` | 150 | 可与 4b 并行 |
+| （边界）4a | `CODEWEB_RSS_LIMIT_MB` 优雅终止（默认与 §11.2 的 W 同源推导，覆盖 analyze + mcp/serve，见 §1.3） | 落地为复合名 `should_terminate_with_advice_on_rss_limit_and_leave_store_intact_when_rss_limit_terminates` + `should_terminate_mcp_with_advice_on_rss_limit`（合并说明见 §9.1 落地勘误） | 150 | 可与 4b 并行 |
 | （边界）4e | 80k 文件验收夹具 + `examples/` 或 `tests/` harness | — | 200 | 4b/4c/4d 后 |
 
 **4b-2 交付补充（评审四条非阻塞建议的落点）**：
@@ -729,7 +729,9 @@ cargo build --release --features full
 CODEWEB_RSS_LIMIT_MB=6000 /usr/bin/time -l ./target/release/codeweb analyze -p /path/to/corpus; echo "exit=$?"
 ls /path/to/corpus/.codeweb/            # 不得留下 .tmp / 半成品
 ```
-期望：越限**非 0 退出并打印可执行建议**（缩小扫描范围 / `analysis.sql_chunk_size` / 分批构建，文案复用 `src/project/runtime.rs` 的 `rss_warning_message`），无"被内核静默杀掉"；且**终止后 `.codeweb/` 仍是上一次完整可用的状态**——不留 `.tmp`、store 不被截断、下次 `codeweb mcp` 能正常加载（由 `should_leave_store_intact_when_rss_limit_terminates` 锁定）。不设 `CODEWEB_RSS_LIMIT_MB` 时默认 = W（`min(2048 MB, ⌊物理内存 × 25%⌋)`，与 §11.2 同源；原「物理内存 ~75%」表述已随 2026-12-28 口径修订作废），`mcp`/`serve` 冷启动路径同样生效。
+期望：越限**非 0 退出并打印可执行建议**（缩小扫描范围 / `analysis.sql_chunk_size` / 分批构建，文案复用 `src/project/runtime.rs` 的 `rss_warning_message`），无"被内核静默杀掉"；且**终止后 `.codeweb/` 仍是上一次完整可用的状态**——不留 `.tmp`、store 不被截断、下次 `codeweb mcp` 能正常加载（由复合名测试 `should_terminate_with_advice_on_rss_limit_and_leave_store_intact_when_rss_limit_terminates` 锁定，见下方落地勘误）。不设 `CODEWEB_RSS_LIMIT_MB` 时默认 = W（`min(2048 MB, ⌊物理内存 × 25%⌋)`，与 §11.2 同源；原「物理内存 ~75%」表述已随 2026-12-28 口径修订作废），`mcp`/`serve` 冷启动路径同样生效。
+
+> **落地勘误（PR #213）**：本节与 §1.3、§8 表 (4a) 前置出的两个 Red 名在实现中合并为**一条顺序断言的集成测试** `should_terminate_with_advice_on_rss_limit_and_leave_store_intact_when_rss_limit_terminates`（"建议终止"与"终止后 store 完好"本是同一次 run 的连续断言；两个原始名各为该复合名的前缀/后缀子串，精确按名 grep 会落空，应以子串匹配）；另独立出 `should_terminate_mcp_with_advice_on_rss_limit` 覆盖 `mcp` 冷启动路径。测试位于 `tests/regress_issue_202_rss_limit.rs`。
 
 ### 9.2 常驻大头按需化（4b + 4c）
 
@@ -859,7 +861,7 @@ echo "rss/store=$(( peak * 1024 / STORE_KB ))  rss/(store+records)=$(( peak * 10
 
 | # | 条款 | 判定测量 |
 |---|---|---|
-| 1 | `CODEWEB_RSS_LIMIT_MB` 硬上限（默认按 W 推导），越限优雅终止 + 可操作建议，覆盖 analyze 与 mcp/serve | §9.1 命令 + `should_terminate_with_advice_on_rss_limit` 等既有 Red 名 |
+| 1 | `CODEWEB_RSS_LIMIT_MB` 硬上限（默认按 W 推导），越限优雅终止 + 可操作建议，覆盖 analyze 与 mcp/serve | §9.1 命令 + 落地测试（复合名见 §9.1 落地勘误） |
 | 2 | 任意语料规模下 init/analyze 峰值 ≤ W | §11.7/5e 夹具矩阵逐档 `/usr/bin/time -l` |
 | 3 | 曲线平坦度：语料 ×3 时 init 峰值增量 ≤ 20%·W（不设语料规模上限声明） | S2 vs 3× 夹具同法对拍 |
 | 4 | mcp/serve 稳态 RSS ≤ W（同语料） | §9.3 采样法，分母换为 W |

@@ -4,7 +4,8 @@
 //!
 //! Design doc §9.1: after a limit-induced stop there must be no `.tmp` debris,
 //! the store must not be truncated, and a later `codeweb stats` must still load
-//! it (`should_leave_store_intact_when_rss_limit_terminates` below).
+//! it (pinned inside `should_terminate_with_advice_on_rss_limit_and_leave_store_intact_when_rss_limit_terminates`
+//! below — the two design-doc Red names landed as this one compound test).
 //!
 //! Serve-side manual acceptance (CI skips `test_serve_*` by convention, so the
 //! `serve_load` probe has no automated guard — re-run this by hand whenever the
@@ -131,6 +132,38 @@ fn should_terminate_with_advice_on_rss_limit_and_leave_store_intact_when_rss_lim
         stats.status.success(),
         "store must still load afterwards: {}",
         stderr_of(&stats)
+    );
+}
+
+/// A mistyped `CODEWEB_RSS_LIMIT_MB` must not be swallowed silently: the run
+/// proceeds on the derived default, but parse.log carries one WARN line naming
+/// the var and the offending value (PR #213 review note 5).
+#[test]
+fn should_echo_unusable_rss_limit_env_value_in_parse_log() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("proj");
+    write_corpus(&root);
+    let root_arg = root.to_str().unwrap().to_string();
+
+    let init = run_cwd(
+        &root,
+        &["init", "proj", "--root", &root_arg, "--force"],
+        Some("2G"),
+    );
+    assert!(
+        init.status.success(),
+        "an unusable limit value must fall back, not fail: {}",
+        stderr_of(&init)
+    );
+    let log = std::fs::read_to_string(root.join(".codeweb").join("parse.log"))
+        .expect("parse.log should exist");
+    let warned = log
+        .lines()
+        .filter(|l| l.starts_with("[WARN]") && l.contains("CODEWEB_RSS_LIMIT_MB=\"2G\""))
+        .count();
+    assert_eq!(
+        warned, 1,
+        "parse.log must echo the unusable override exactly once, got:\n{log}"
     );
 }
 

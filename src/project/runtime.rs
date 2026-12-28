@@ -117,7 +117,27 @@ pub fn resolve_rss_limit_bytes(
 /// detected physical memory.
 pub fn configured_rss_limit() -> RssLimit {
     let env_val = std::env::var(RSS_LIMIT_ENV_VAR).ok();
+    if let Some(warn) = rss_limit_env_parse_warning(env_val.as_deref()) {
+        crate::parse_log::warn("memory", &warn);
+    }
     resolve_rss_limit_bytes(env_val.as_deref(), detect_total_memory_bytes())
+}
+
+/// One-time echo (PR #213 review note 5) when `CODEWEB_RSS_LIMIT_MB` is set to
+/// something `resolve_rss_limit_bytes` will ignore: without it, a typo like
+/// `2G` only surfaces at termination, where the user believes their own number
+/// was in force. Unset / empty stays silent; usable values never warn.
+pub fn rss_limit_env_parse_warning(raw: Option<&str>) -> Option<String> {
+    let raw = raw.filter(|s| !s.trim().is_empty())?;
+    let usable = matches!(raw.trim().parse::<u64>(), Ok(v) if v > 0);
+    if usable {
+        return None;
+    }
+    Some(format!(
+        "{RSS_LIMIT_ENV_VAR}=\"{raw}\" is not a positive integer MB value; ignoring it — \
+         the waterline falls back to the derived default \
+         (min({RSS_LIMIT_CAP_MB} MB, physical / 4))"
+    ))
 }
 
 /// Parse `MemTotal:` (in kB) from Linux `/proc/meminfo` contents into bytes.
@@ -290,6 +310,14 @@ pub fn log_stage_metrics(stage: &str, elapsed_ms: u128, rss_warn_threshold: u64)
     }
 }
 
+/// INFO-only bill line for Phase 6 sub-stages (issue #202 4c-3a): the ledger
+/// must not add warn-threshold side effects on top of the aggregate `save`
+/// line, so these boundaries report RSS without re-checking the threshold.
+pub fn log_substage_metrics(stage: &str, elapsed_ms: u128) {
+    let rss = current_rss_bytes();
+    crate::parse_log::info("analyze", &format_stage_metrics(stage, elapsed_ms, rss));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +394,25 @@ mod tests {
     fn should_read_nonzero_current_rss_on_unix() {
         let rss = current_rss_bytes().expect("current_rss_bytes should succeed on Linux/macOS");
         assert!(rss > 0, "process RSS must be > 0 bytes");
+    }
+
+    #[test]
+    fn should_warn_when_explicit_rss_limit_value_is_unusable() {
+        // unset / empty: silent (the derived default is what the user asked for)
+        assert_eq!(rss_limit_env_parse_warning(None), None);
+        assert_eq!(rss_limit_env_parse_warning(Some("")), None);
+        // usable values never warn, including the ones resolve() clamps
+        assert_eq!(rss_limit_env_parse_warning(Some("1024")), None);
+        assert_eq!(rss_limit_env_parse_warning(Some(" 42 ")), None);
+        // unusable values must echo the var name and the offending text
+        for bad in ["2G", "0", "-5", "not-a-number"] {
+            let warn = rss_limit_env_parse_warning(Some(bad))
+                .unwrap_or_else(|| panic!("\"{bad}\" must produce a warning"));
+            assert!(
+                warn.contains(bad) && warn.contains(RSS_LIMIT_ENV_VAR),
+                "warning must name the var and the value: {warn}"
+            );
+        }
     }
 
     #[test]
