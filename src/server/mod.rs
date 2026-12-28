@@ -33,6 +33,13 @@ pub fn run(project_path: &Path, addr: &str, open_browser: bool, log_level: &str)
     pb.set_message("Preparing server (checking indexes)...");
     let state = state::AppState::new(proj);
 
+    // Issue #202 clause 1: same waterline as analyze/mcp — stop before binding
+    // the port when the loaded store already crossed it.
+    codeweb::project::runtime::check_rss_limit(
+        "serve_load",
+        &codeweb::project::runtime::configured_rss_limit(),
+    )?;
+
     let node_count = state.store().graph().node_count();
     let edge_count = state.store().graph().edge_count();
     pb.finish_with_message(format!("Loaded {} nodes, {} edges", node_count, edge_count));
