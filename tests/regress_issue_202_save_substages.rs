@@ -9,6 +9,7 @@
 //! warn side effects), and the ledger feeds the 5a window budget + the
 //! flatness numeric line (#202 clause 3).
 
+use codeweb::parse_log;
 use codeweb::project::Project;
 use std::fs;
 use std::sync::Mutex;
@@ -36,7 +37,9 @@ $$ LANGUAGE plpgsql;
 }
 
 /// One analyze must bill exactly one INFO line per Phase 6 substage, in
-/// execution order, with the aggregate `save` line preserved unchanged.
+/// execution order, with the aggregate `save` line preserved unchanged, and the
+/// whole run must stay warn-free (`parse_log::init` zeroes the counters per
+/// run, so `summary()` is a run-scoped guard — review note 2).
 #[test]
 fn should_bill_phase6_substages_in_order_on_full_build() {
     let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -44,6 +47,12 @@ fn should_bill_phase6_substages_in_order_on_full_build() {
     let src_dir = tmp.path().join("sql");
     fs::create_dir_all(&src_dir).unwrap();
     write_corpus(&src_dir);
+
+    // Neutralize outer overrides so "zero warns this run" stays deterministic:
+    // a leaked CODEWEB_RSS_LIMIT_MB would legitimately warn via the note-5
+    // echo, a leaked CODEWEB_RSS_WARN_MB could trip the aggregate rss warning.
+    std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
+    std::env::remove_var("CODEWEB_RSS_WARN_MB");
 
     let mut project = Project::init_at(tmp.path(), &[src_dir], "substage-ledger").unwrap();
     project.analyze().unwrap();
@@ -99,6 +108,14 @@ fn should_bill_phase6_substages_in_order_on_full_build() {
             );
         }
     }
+    // Run-scoped counter guard catches any warn this run emitted, including
+    // messages that avoid naming the substages (the token scan above cannot).
+    let (warnings, _errors) = parse_log::summary();
+    assert_eq!(
+        warnings, 0,
+        "the substage ledger must add zero warn side effects to a full build, \
+         got parse.log:\n{log}"
+    );
     // Aggregate preserved and last: the ledger must stay additive.
     let agg = log
         .find("stage=save elapsed_ms=")
@@ -120,6 +137,9 @@ fn should_bill_phase6_substages_on_incremental_refresh_too() {
     let src_dir = tmp.path().join("sql");
     fs::create_dir_all(&src_dir).unwrap();
     write_corpus(&src_dir);
+
+    std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
+    std::env::remove_var("CODEWEB_RSS_WARN_MB");
 
     let mut project = Project::init_at(tmp.path(), &[src_dir.clone()], "substage-inc").unwrap();
     project.analyze().unwrap();
@@ -150,4 +170,11 @@ fn should_bill_phase6_substages_on_incremental_refresh_too() {
             "the incremental analyze must re-bill {stage} in its own log, got:\n{log}"
         );
     }
+    // Same run-scoped warn-free guard; the counters were re-zeroed by this
+    // second analyze's `parse_log::init`, so they bill the incremental run.
+    let (warnings, _errors) = parse_log::summary();
+    assert_eq!(
+        warnings, 0,
+        "the incremental ledger must also add zero warn side effects, got:\n{log}"
+    );
 }
