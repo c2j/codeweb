@@ -4,7 +4,8 @@
 //!
 //! Design doc §9.1: after a limit-induced stop there must be no `.tmp` debris,
 //! the store must not be truncated, and a later `codeweb stats` must still load
-//! it (`should_leave_store_intact_when_rss_limit_terminates` below).
+//! it (pinned inside `should_terminate_with_advice_on_rss_limit_and_leave_store_intact_when_rss_limit_terminates`
+//! below — the two design-doc Red names landed as this one compound test).
 //!
 //! Serve-side manual acceptance (CI skips `test_serve_*` by convention, so the
 //! `serve_load` probe has no automated guard — re-run this by hand whenever the

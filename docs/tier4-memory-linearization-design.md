@@ -729,7 +729,7 @@ cargo build --release --features full
 CODEWEB_RSS_LIMIT_MB=6000 /usr/bin/time -l ./target/release/codeweb analyze -p /path/to/corpus; echo "exit=$?"
 ls /path/to/corpus/.codeweb/            # 不得留下 .tmp / 半成品
 ```
-期望：越限**非 0 退出并打印可执行建议**（缩小扫描范围 / `analysis.sql_chunk_size` / 分批构建，文案复用 `src/project/runtime.rs` 的 `rss_warning_message`），无"被内核静默杀掉"；且**终止后 `.codeweb/` 仍是上一次完整可用的状态**——不留 `.tmp`、store 不被截断、下次 `codeweb mcp` 能正常加载（由 `should_leave_store_intact_when_rss_limit_terminates` 锁定）。不设 `CODEWEB_RSS_LIMIT_MB` 时默认 = W（`min(2048 MB, ⌊物理内存 × 25%⌋)`，与 §11.2 同源；原「物理内存 ~75%」表述已随 2026-12-28 口径修订作废），`mcp`/`serve` 冷启动路径同样生效。
+期望：越限**非 0 退出并打印可执行建议**（缩小扫描范围 / `analysis.sql_chunk_size` / 分批构建，文案复用 `src/project/runtime.rs` 的 `rss_warning_message`），无"被内核静默杀掉"；且**终止后 `.codeweb/` 仍是上一次完整可用的状态**——不留 `.tmp`、store 不被截断、下次 `codeweb mcp` 能正常加载（由复合名测试 `should_terminate_with_advice_on_rss_limit_and_leave_store_intact_when_rss_limit_terminates` 锁定，见下方落地勘误）。不设 `CODEWEB_RSS_LIMIT_MB` 时默认 = W（`min(2048 MB, ⌊物理内存 × 25%⌋)`，与 §11.2 同源；原「物理内存 ~75%」表述已随 2026-12-28 口径修订作废），`mcp`/`serve` 冷启动路径同样生效。
 
 > **落地勘误（PR #213）**：本节与 §1.3、§8 表 (4a) 前置出的两个 Red 名在实现中合并为**一条顺序断言的集成测试** `should_terminate_with_advice_on_rss_limit_and_leave_store_intact_when_rss_limit_terminates`（"建议终止"与"终止后 store 完好"本是同一次 run 的连续断言；两个原始名各为该复合名的前缀/后缀子串，精确按名 grep 会落空，应以子串匹配）；另独立出 `should_terminate_mcp_with_advice_on_rss_limit` 覆盖 `mcp` 冷启动路径。测试位于 `tests/regress_issue_202_rss_limit.rs`。
 
