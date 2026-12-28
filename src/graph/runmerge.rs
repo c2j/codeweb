@@ -637,13 +637,23 @@ mod tests {
 
         // Intact magic and count, but the last offset entry overruns the footer.
         let overrun = dir.path().join("o.crun");
-        let mut bytes = good;
+        let mut bytes = good.clone();
         let n = bytes.len();
         bytes[n - 24..n - 16].copy_from_slice(&u64::MAX.to_le_bytes());
         fs::write(&overrun, &bytes).unwrap();
         assert!(
             DiskRunIndex::open(&overrun).is_err(),
             "offset table bounds must be enforced"
+        );
+
+        // Well-formed v1 file claiming a future version must be refused.
+        let future = dir.path().join("v.crun");
+        bytes = good;
+        bytes[8..12].copy_from_slice(&(RUN_VERSION + 1).to_le_bytes());
+        fs::write(&future, &bytes).unwrap();
+        assert!(
+            DiskRunIndex::open(&future).is_err(),
+            "version must be checked, not trusted"
         );
     }
 
