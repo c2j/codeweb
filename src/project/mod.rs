@@ -668,7 +668,7 @@ impl Project {
         );
         runtime::check_rss_limit("parse_build", &rss_limit)?;
 
-        // 5a-2 (issue #202 §11.4-1): opt-in flush of the parse-phase skeleton
+        // 5a-2 (issue #202 §11.4-1): `shard_build`-gated flush of the parse-phase skeleton
         // and sorted symbol runs to a transient shard container next to the
         // store. The RAM graph stays untouched — finalize and the save path
         // ignore the container, and the twin test pins byte-identical stores
@@ -690,7 +690,7 @@ impl Project {
             runtime::log_shard_flush(&container_path, &meta);
         }
 
-        // 5a-3: on opt-in builds the resolve post-pass answers routine lookups
+        // 5a-3: on default-on `shard_build` runs the resolve post-pass answers
         // from disk-resident sorted runs instead of the four RAM indexes. The
         // temp run files live next to the store and delete themselves on drop.
         if self.config.analysis.shard_build {
@@ -717,7 +717,7 @@ impl Project {
         );
         // Last stop before Phase 6 rewrites `.codeweb/store.bincode`: terminating
         // here leaves the previous store untouched (design §9.1 "store intact"
-        // requirement). Phase 5's opt-in writes (shard container, resolve runs)
+        // requirement). Phase 5's shard_build writes (container, resolve runs)
         // land beside it as transient artifacts, never on the store itself.
         runtime::check_rss_limit("finalize", &rss_limit)?;
 

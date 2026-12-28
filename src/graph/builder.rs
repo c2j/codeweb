@@ -172,10 +172,11 @@ pub struct GraphBuildContext {
     /// [`Self::spill_cursor`]: routine nodes are removed only inside `finalize_graph`,
     /// after the last spill pass.
     pub body_spill_cursor: usize,
-    /// 5a-3 (issue #202 Tier 4): when set (opt-in `shard_build`), the resolve
-    /// post-pass answers routine lookups from disk-resident sorted runs built
-    /// on this temp-file base path instead of the four RAM indexes.
-    /// `Project::analyze` wires it; one-shot `build()` callers leave it `None`.
+    /// 5a-3 (issue #202 Tier 4): when set (`shard_build` is default-on since
+    /// 5a-3), the resolve post-pass answers routine lookups from disk-resident
+    /// sorted runs built on this temp-file base path instead of the four RAM
+    /// indexes. `Project::analyze` wires it; one-shot `build()` callers leave
+    /// it `None`.
     pub resolve_runs_base: Option<PathBuf>,
 }
 
@@ -798,7 +799,7 @@ impl GraphBuilder {
         apply_deferred_column_comments(ctx);
         let hydrate = Self::slot_hydrator(ctx.build_spill.clone(), ctx.carried_records.clone());
         Self::merge_table_access_edges(&mut ctx.graph, &hydrate);
-        // 5a-3: with `resolve_runs_base` wired (opt-in `shard_build`), answer
+        // 5a-3: with `resolve_runs_base` wired (`shard_build` default-on), answer
         // lookups from disk-resident sorted runs; any IO failure falls back to
         // the RAM maps so the resolve pass itself can never fail the build.
         if let Some(base) = ctx.resolve_runs_base.clone() {

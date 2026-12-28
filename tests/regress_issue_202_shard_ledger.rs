@@ -33,16 +33,18 @@ $$ LANGUAGE plpgsql;
 }
 
 fn analyze_with_window(tmp: &TempDir, files: usize, window: Option<usize>) -> String {
-    analyze_patched(tmp, files, window, false)
+    analyze_patched(tmp, files, window, Some(false))
 }
 
 /// Analyze `files` procedures with the 5a-2 knobs patched into the template.
-/// The caller keeps `tmp` alive and inspects the artifacts afterwards.
+/// `shard_build`: `None` leaves the template's commented default-on line alone,
+/// `Some(b)` writes it explicitly. The caller keeps `tmp` alive and inspects
+/// the artifacts afterwards.
 fn analyze_patched(
     tmp: &TempDir,
     files: usize,
     window: Option<usize>,
-    shard_build: bool,
+    shard_build: Option<bool>,
 ) -> String {
     let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tmp.path();
@@ -63,8 +65,11 @@ fn analyze_patched(
             &format!("build_shard_files = {window}"),
         );
     }
-    if shard_build {
-        toml = toml.replace("# shard_build = false", "shard_build = true");
+    if let Some(shard_build) = shard_build {
+        toml = toml.replace(
+            "# shard_build = true",
+            &format!("shard_build = {shard_build}"),
+        );
     }
     fs::write(&toml_path, toml).unwrap();
     let mut project = Project::open_exact(root).unwrap();
@@ -246,12 +251,12 @@ fn should_clamp_a_configured_zero_window_to_one_file_per_shard() {
 fn should_keep_store_bytes_identical_between_monolithic_and_sharded_flush() {
     let mono = TempDir::new().unwrap();
     let sharded = TempDir::new().unwrap();
-    let log_mono = analyze_patched(&mono, 5, Some(2), false);
-    let log_sharded = analyze_patched(&sharded, 5, Some(2), true);
+    let log_mono = analyze_patched(&mono, 5, Some(2), Some(false));
+    let log_sharded = analyze_patched(&sharded, 5, Some(2), Some(true));
 
     assert!(
         !log_mono.contains("stage=shard_flush "),
-        "opt-in means opt-in: the default path flushes nothing"
+        "explicit false means opt-out: that path flushes nothing"
     );
     assert!(
         !mono
@@ -296,7 +301,7 @@ fn should_keep_store_bytes_identical_between_monolithic_and_sharded_flush() {
 #[test]
 fn should_expose_flushed_blocks_and_symbol_runs_matching_the_store() {
     let sharded = TempDir::new().unwrap();
-    analyze_patched(&sharded, 5, Some(2), true);
+    analyze_patched(&sharded, 5, Some(2), Some(true));
     let container_path = sharded.path().join(".codeweb").join("store.cwebshard");
     let container = codeweb::graph::shard::ShardContainer::open(&container_path)
         .expect("flushed container opens");
@@ -347,14 +352,14 @@ fn should_expose_flushed_blocks_and_symbol_runs_matching_the_store() {
 #[test]
 fn run_backed_resolve_matches_maps_and_bills_the_ledger() {
     let off = TempDir::new().unwrap();
-    let log_off = analyze_patched(&off, 40, None, false);
+    let log_off = analyze_patched(&off, 40, None, Some(false));
     assert!(
         !log_off.contains("stage=shard_resolve "),
         "shard_build off must not touch the runs path"
     );
 
     let on = TempDir::new().unwrap();
-    let log_on = analyze_patched(&on, 40, None, true);
+    let log_on = analyze_patched(&on, 40, None, Some(true));
     let bills: Vec<&str> = log_on
         .lines()
         .filter(|l| l.contains("stage=shard_resolve "))
@@ -387,4 +392,31 @@ fn run_backed_resolve_matches_maps_and_bills_the_ledger() {
         leftovers.is_empty(),
         "transient run files survived the run: {leftovers:?}"
     );
+}
+
+/// R4 (5a-3 decision): the knob ships default-on. A run that never mentions
+/// `shard_build` must flush the container, resolve from runs, and stay
+/// store-identical to the explicit-false pure-RAM arm — and explicit false
+/// must still switch both mechanisms off.
+#[test]
+fn shard_build_is_default_on_and_matches_the_pure_ram_arm() {
+    let dflt = TempDir::new().unwrap();
+    let log_dflt = analyze_patched(&dflt, 5, Some(2), None);
+    assert!(
+        log_dflt.contains("stage=shard_flush "),
+        "untouched template flushes"
+    );
+    let bill = log_dflt
+        .lines()
+        .find(|l| l.contains("stage=shard_resolve "))
+        .expect("untouched template resolves from runs");
+    assert!(bill.contains("mode=runs"), "{bill}");
+    assert!(!log_dflt.contains("WARN"), "warn-free:\n{log_dflt}");
+
+    let off = TempDir::new().unwrap();
+    let log_off = analyze_patched(&off, 5, Some(2), Some(false));
+    assert!(!log_off.contains("stage=shard_flush "));
+    assert!(!log_off.contains("stage=shard_resolve "));
+
+    assert_eq!(graph_bytes(&dflt), graph_bytes(&off));
 }
