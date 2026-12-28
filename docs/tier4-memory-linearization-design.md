@@ -1,7 +1,9 @@
 # codeweb Tier 4：内存线性占有（路径 B）线性化设计
 
 > 对象：issue `c2j/codeweb#202` 路径 B。当前基线 `main` = `2fc2b9a`（Tier 3 P2），`v0.9.13`，`STORE_VERSION = 17`（`src/graph/store.rs:56`）。
+> **进度补记（2026-12-28）**：上句为成文日期快照。§4/§5（4b 全链 + 4c-1/4c-2）均已落地 main，`STORE_VERSION = 19`，4c-2 实测见 §9.2c；§6（4d）尚未开工。
 > 本文只设计 **4b / 4c / 4d**。4a（硬上限守卫）与 4e（大项目验收夹具）仅在 §1.3 与 §9 作为范围边界出现。
+> **2026-12-28 口径修订**：#202 的关闭条件已从「线性低常数」改为「有界水位」（见 issue 正文修订节与本文 §11）。§9.2/§9.3 的线性绝对线（≤1,052 MB、≤60 MB/千文件、≤ store×2）**降级为阶段性中间门禁**，不再是路径 B 的关闭判据；Tier 5（5a/5b）才是关闭条件。
 > 命名遵循 `docs/plans/` 既有惯例（中文正文 + 英文标识符原样保留）。
 
 ## 1. 背景与验收映射
@@ -31,7 +33,7 @@
 ### 1.3 范围边界
 
 - **4a** 是独立小 PR：新增 `CODEWEB_RSS_LIMIT_MB`（默认由物理内存推导），越限时**主动优雅终止并输出可执行建议**，消除"无 panic、无日志、被内核杀掉"。只加 warn-only 的 `CODEWEB_RSS_WARN_MB` 不满足验收——该开关已存在（`src/project/runtime.rs:16-17`，`DEFAULT_RSS_WARN_THRESHOLD_MB = 2048` 是**固定值、不随物理内存缩放**），它的提示文案（`rss_warning_message` `src/project/runtime.rs:127-142`）已包含"缩小扫描范围 / `analysis.sql_chunk_size` / 拆分语料"三条建议，可直接复用为 4a 的终止文案。
-  - **默认阈值 = 物理内存的 ~75%**（评审采纳）：16 GB 机 → 12,288 MB。留出 25% 给页缓存、内核与桌面，避免"自己把自己逼进 swap 后由 OOM killer 收尾"。用户显式给 `CODEWEB_RSS_LIMIT_MB` 时不叠加百分比。
+  - **默认阈值 = W（2026-12-28 水位口径，取代原「物理内存 ~75%」）**：`min(2048 MB, ⌊物理内存 × 25%⌋)`，16 GB 机 → **2,048 MB**，与 §11.2 的 W **同源推导**（单一推导函数）。语义从"贴着 OOM 线兜底（留 25% 给页缓存，防逼进 swap 后由 OOM killer 收尾）"改为"水位封顶，宁可提前优雅终止换平坦度"——旧 75% 论证仅在**用户显式给 `CODEWEB_RSS_LIMIT_MB`** 时保留其含义：显式值原样生效，不叠加任何百分比。
   - **需要一个物理内存探测点**（仓内目前只有 RSS 探测、没有总内存探测，已核实 `src/` 无 `MemTotal`/`hw.memsize` 引用）：Linux 读 `/proc/meminfo` 的 `MemTotal`，macOS 走 `sysctl -n hw.memsize`。macOS 用 `std::process::Command` 与既有 `current_rss_bytes()` 在 mac 上 `ps -o rss= -p <pid>`（`src/project/runtime.rs:100-111`）同口径 —— **零新增依赖、零 `unsafe`**，也不需要新 feature flag。取不到总内存时退回固定 2048 MB 并在文案里说明"未能探测物理内存"。
   - **覆盖面含 `mcp` / `serve`**，不只是 `analyze`：验收表里 1,161 MB 那一行是 `mcp` 冷启动，4a 只在 analyze 生效等于没覆盖它。检查点放在既有 `log_stage_metrics` 的调用节奏上（analyze 各 stage）+ `mcp`/`serve` 加载 store 后的首次探测。
   - 测试除 `should_terminate_with_advice_on_rss_limit` 外，**必须再加 `should_leave_store_intact_when_rss_limit_terminates`**：越限终止后 `.codeweb/` 里不得留下半成品（`.tmp` 文件、被截断的 store），且下次启动仍能正常加载或明确报版本不符。终止路径不得走 `panic!`/`unwrap`（AGENTS.md：库代码不用 panic 做控制流）——返回 `Err` 并由 CLI 统一 `ExitCode`。
@@ -700,7 +702,7 @@ impl LoadProfile {
 | 4d-2 | `GRAPH_NODES` / `EDGE_SKELETON` / `EDGE_WEIGHTS` 三分 + 升序 replay 重建 + index 一致性断言 | `should_reconstruct_identical_graph_indices_from_skeleton_and_weights` | 600 | 4d-1 |
 | 4d-3 | `IndexTiers` 分层物化 + `needs_index_rebuild`/`ensure_consistency` tier-aware + `mcp`/`serve` 用 `query_serving()`。**除 §6.7 的三条守门测试外，评审点名再加一条回归**：`should_still_rebuild_indexes_after_inline_write_back` —— `Inline` slot 被写回（编辑/mark 路径）后重新加载，`needs_index_rebuild()` 仍须为 true 且索引真的重建。tier-aware 最容易漏的就是"惰性判定把脏 store 也当成干净"，那会让查询静默用旧索引 | `should_not_flag_lazy_store_as_needing_index_rebuild` | 350 | 4d-2 |
 | 4d-4（条件，**决策推迟**） | 仅当评审按"≤ 2× `store.bincode` 单算"判验收时追加：`node_summaries` 惰性物化 + box 掉 `Node::Table`/`Node::Index` 宽变体（触碰遍历代码，风险最高）。**评审采纳：不在设计期拍板**，改为 4d-3 合并、按 §9.3 参考口径实测出数后，用实测缺口决定做/不做/做到哪一半 | `should_keep_query_results_with_lazy_node_summaries` | 500 | 4d-3 |
-| （边界）4a | `CODEWEB_RSS_LIMIT_MB` 优雅终止（默认物理内存 ~75%，覆盖 analyze + mcp/serve，见 §1.3） | `should_terminate_with_advice_on_rss_limit`、`should_leave_store_intact_when_rss_limit_terminates` | 150 | 可与 4b 并行 |
+| （边界）4a | `CODEWEB_RSS_LIMIT_MB` 优雅终止（默认与 §11.2 的 W 同源推导，覆盖 analyze + mcp/serve，见 §1.3） | `should_terminate_with_advice_on_rss_limit`、`should_leave_store_intact_when_rss_limit_terminates` | 150 | 可与 4b 并行 |
 | （边界）4e | 80k 文件验收夹具 + `examples/` 或 `tests/` harness | — | 200 | 4b/4c/4d 后 |
 
 **4b-2 交付补充（评审四条非阻塞建议的落点）**：
@@ -712,7 +714,11 @@ impl LoadProfile {
 
 CI 门（每个 PR）：`cargo fmt --all -- --check`、`cargo clippy --features full -- -D warnings`、`cargo test --features full -- --skip test_path_mapping_applied --skip test_serve_`。**不得新增 `#[allow]` 或关闭 lint**（AGENTS.md Ask first）；不得自行 push/merge。
 
+**2026-12-28 批次补充**：独立 4a 小 PR **先行**（§11.8 为权威执行序），4c-3 批次（save 子阶段账遥测 → L1 body 构建期 spill → L2 `from_graph` 索引按需化 + L3 驻留窗口 → L4 分配器决策点）随后，均保留为**中间批次**，用于压常数并给 Tier 5 定窗口；路径 B 的关闭依赖 §11 的 Tier 5（5a/5b）。推演见 §11.3。
+
 ## 9. 验收清单
+
+> **2026-12-28 口径修订注**：本节各绝对线（§9.2 的 ≤1,052 MB / ≤60 MB/千文件 / 增量 ≤300 MB、§9.3 的 ≤ store×2 双口径）已按 issue #202 正文修订节降级为**阶段性中间门禁**——保留全部测量命令与判据用于回归与 Tier 5 预算推导，但达标不再构成 #202 关闭；关闭条件见 §11.2。
 
 四小节标题即评审原文的 Tier 4 硬性验收短语。所有命令假定在 `lib/codeweb/` 下执行，`/path/to/corpus` 为占位（**不得**指向 `AbsoluteDONTUpload*` 或交付语料本体）。`/usr/bin/time -l` 的 `maximum resident set size` 即峰值 RSS（字节）。
 
@@ -723,7 +729,7 @@ cargo build --release --features full
 CODEWEB_RSS_LIMIT_MB=6000 /usr/bin/time -l ./target/release/codeweb analyze -p /path/to/corpus; echo "exit=$?"
 ls /path/to/corpus/.codeweb/            # 不得留下 .tmp / 半成品
 ```
-期望：越限**非 0 退出并打印可执行建议**（缩小扫描范围 / `analysis.sql_chunk_size` / 分批构建，文案复用 `src/project/runtime.rs` 的 `rss_warning_message`），无"被内核静默杀掉"；且**终止后 `.codeweb/` 仍是上一次完整可用的状态**——不留 `.tmp`、store 不被截断、下次 `codeweb mcp` 能正常加载（由 `should_leave_store_intact_when_rss_limit_terminates` 锁定）。不设 `CODEWEB_RSS_LIMIT_MB` 时默认取物理内存 ~75%，`mcp`/`serve` 冷启动路径同样生效。
+期望：越限**非 0 退出并打印可执行建议**（缩小扫描范围 / `analysis.sql_chunk_size` / 分批构建，文案复用 `src/project/runtime.rs` 的 `rss_warning_message`），无"被内核静默杀掉"；且**终止后 `.codeweb/` 仍是上一次完整可用的状态**——不留 `.tmp`、store 不被截断、下次 `codeweb mcp` 能正常加载（由 `should_leave_store_intact_when_rss_limit_terminates` 锁定）。不设 `CODEWEB_RSS_LIMIT_MB` 时默认 = W（`min(2048 MB, ⌊物理内存 × 25%⌋)`，与 §11.2 同源；原「物理内存 ~75%」表述已随 2026-12-28 口径修订作废），`mcp`/`serve` 冷启动路径同样生效。
 
 ### 9.2 常驻大头按需化（4b + 4c）
 
@@ -840,3 +846,89 @@ echo "rss/store=$(( peak * 1024 / STORE_KB ))  rss/(store+records)=$(( peak * 10
 6. **不新增运行时 feature flag**（AGENTS.md Ask first）：加载剖面是运行时 `LoadProfile` 参数，不是 `Cargo.toml` feature；`jsp`/`search-sql-v2`/`analyze` 等现有 feature 集合不变，且 sidecar 相关字段一律无 `cfg`（§1.4-1、§3.8）。
 7. **不做 store 跨版本自动迁移**：v18/v19/v20 一律拒绝旧 store + 提示重跑 `codeweb analyze -p`（沿用 v15→v16、v16→v17 的既定策略）。
 8. **不改导出协议**：NDJSON 记录形状不变（本来就不含这两个 payload）；`export/json.rs` 的 `column_analysis` 字段名与结构不变；serve HTTP 的 `"body_sql"` 字段名不变。
+
+## 11. Tier 5：有界水位架构（2026-12-28 口径修订新增）
+
+### 11.1 为什么要改口径
+
+§9.2 的线性线即使全部达标（≤1,052 MB 或更严的 ≈877 MB），内存仍随语料线性增长：80k 文件按当前 ~98 MB/千文件线性投影 ≈ 7.8 GB，语料再翻几倍必然超出任何物理内存。**终态目标是水位封顶**——内存开销上限与语料规模解耦，内存受限设备也能跑完大规模 SQL 分析，允许时间换空间。据此 #202 关闭条件修订（正文 2026-12-28），本文 §9 各线转为本节的地基与回归带。
+
+### 11.2 关闭条款与实现相关定义
+
+**水位定义**：`W := min(2048 MB, ⌊物理内存 × 25%⌋)`。实现要求：W 与 4a `CODEWEB_RSS_LIMIT_MB` 的默认值**同源**（代码里单一推导函数，两个常数可配），避免出现"告警线、上限线、验收线三套数字"。本节默认值**取代 §1.3 / §8 / §9.1 中历史的「物理内存 ~75%」表述**（2026-12-28 口径修订，三处已同步改写）。既有 `DEFAULT_RSS_WARN_THRESHOLD_MB = 2048`（`src/project/runtime.rs:16`）恰与 W 的帽值同值，4a 落地时同源推导可直接点名复用。
+
+| # | 条款 | 判定测量 |
+|---|---|---|
+| 1 | `CODEWEB_RSS_LIMIT_MB` 硬上限（默认按 W 推导），越限优雅终止 + 可操作建议，覆盖 analyze 与 mcp/serve | §9.1 命令 + `should_terminate_with_advice_on_rss_limit` 等既有 Red 名 |
+| 2 | 任意语料规模下 init/analyze 峰值 ≤ W | §11.7/5e 夹具矩阵逐档 `/usr/bin/time -l` |
+| 3 | 曲线平坦度：语料 ×3 时 init 峰值增量 ≤ 20%·W（不设语料规模上限声明） | S2 vs 3× 夹具同法对拍 |
+| 4 | mcp/serve 稳态 RSS ≤ W（同语料） | §9.3 采样法，分母换为 W |
+| 5 | 时间换空间预算：analyze 墙钟 ≤ 当前 ~3×；磁盘足迹回退 ≤ +25% | §11.7/5e 夹具矩阵同时记录 wall 与 `du` |
+| 6 | 16 GB 机 80k 真实 `.sql` init + mcp exit 0（作为推论验收点） | §9.4 命令原样 |
+
+**平坦度夹具的坑（必须先说）**：3× 夹具不能用同名目录直接复制——跨目录同名节点按 `NodeKey` 合并且无命名空间隔离，S2 的 ×2 同名复制实测仅 1,949 MB 就是假低数字。正确做法是每份副本重命名根目录前缀（或注入 per-copy 的 schema 前缀），确保节点/边集合真的 ×3。具体数值线（20%·W）待 4c-3a 账本实测后在 issue 评论里定死为硬门禁；本节先固定口径性质。
+
+### 11.3 Tier 4 剩余批次（定位调整：压常数 + 铺分片地基，不再是关闭线）
+
+行序即执行序，以 §11.8 为准（**4a 先行**——条款 1 的兜底不依赖任何常数优化）：
+
+| 步骤 | 内容 | 预期 init 峰值（S2 中位） | 对 Tier 5 的意义 | 置信 |
+|---|---|---|---|---|
+| 4a（独立小 PR，先行） | 硬上限 + 优雅终止（默认 = W，§11.2） | 不降峰值 | 条款 1，"内存受限设备跑不完也不被 SIGKILL"的兜底 | — |
+| 4c-3a | save 拆 4 子 stage 遥测（fingerprint/lock 索引、variant_map、manifest、flush_records） | 0（零行为变更） | 出 init 峰值逐段账单——账本唯一权威基准取 4c-3a 实测（§9.2c 中位 ~1,440 MB 与 #211 复核采样中位 1,426 MB 同阶，后续引用不再混用），定量 5a 的窗口预算 | — |
+| 4c-3b (L1) | `body_sql` 构建期 spill（复用 `BuildColumnSpill` 框架） | ~1,180–1,290 | 验证 spill 框架对第二类 payload 的可迁移性 | 中高 |
+| 4c-3c (L2+L3) | `from_graph` 索引按需化 + variant_map/predicates 驻留窗口收窄 | ~1,000–1,150 | 5a 的 shard flush 不能带着 eager 索引逐 shard 重建，先砍掉 | 中 |
+| 4c-3d (L4，决策点) | 分配器（mimalloc 或回收策略）+ 噪声带收敛 | ~900–1,050 | 平坦度测量要求噪声 ≪ 预算，否则判不了条款 3 | 中低（新依赖 Ask-first，双平台验证） |
+| 4d（既有） | 分节信封 / 惰性索引 | 不降 init | 5b 的 v20 地基；5b 落地后「≤ store×2」口径作废 | — |
+
+增量 ≤300 MB 线（当前 368/369）预期由 L4 + 4d 收口，同样按中间门禁对待。
+
+### 11.4 5a：构建侧分片管线
+
+目标：构建侧常驻 = 滑动窗口常数（与语料解耦），条款 2 在任意规模成立。
+
+**必须出账的 O(N) 驻留项**（五步收不掉的）：图骨架（nodes/edges Vec + 邻接索引，全程驻留）、符号/调用解析表（`resolve_unresolved_nodes` 的 name→node 索引）、body SQL 字符串（L1 只挪 payload，内存内 String 在 flush 前仍驻留）、fingerprint/lock 索引 + variant_map（save 期全量 RAM）、查询侧整库水合（5b 处理）。
+
+**机制草案**：
+
+1. **shard 化构建**：按文件分组切 shard（分组参数即新的窗口配置，复用 `sql_chunk_size` 语义），每 shard 独立 build → payload 沿用 §5.4 spill/flush 框架落 shard 容器 → 图骨架按 shard 顺序 append 到磁盘容器后立即释放。
+2. **符号摘要索引落盘**：name→(shard, offset) 索引改为磁盘常驻的有序 run——沿用 `SidecarReader` 同款的 pread 定位直读，之上叠加有序 run 二分（二分是新索引结构才有的属性，`SidecarReader` 本身是 O(1) 定址读；零新依赖、零 `unsafe`），替代 RAM HashMap。这是条款 3 平坦度的主要剩余增长项，须实测其每千文件斜率。
+3. **跨 shard 解析 = 外部归并**：unresolved 边导出为 `(key, src, attrs)` 顺序 dump，有界内存的排序 run + 顺序 merge 两趟，再一遍回填。`nearest_routine_candidates` 类诊断路径不进 merge 关键路（保留熔断）。
+4. **确定性红线**：`canonical_graph_signature`（#175 / Tier 3 P2）与既有等价性纪律要求分片切法、merge 趟次、shard 顺序不得改变输出多重集——5a 每个 PR 必带 twin 等价测（分片路径 vs 非分片路径逐字节对拍），等价测试形态沿用 4c-2 的 A/B 方法。
+5. **STORE_VERSION**：shard 容器布局属存储布局变更，按惯例每 PR 只 bump 一类、拒绝旧 store + 提示重分析（§3.8 策略延续，预计 19→20 与 4d-1 合并评估先后）。
+
+**时间/磁盘预算**：预期 wall 1.5–2.5×（顺序 I/O 主导，~百 MB/s）；shard 容器 + merge 临时文件 ≈ 今日 store+records ×（1+归并开销），条款 5 的 +25% 封边。
+
+### 11.5 5b：查询侧惰性水合
+
+目标：mcp/serve 稳态 RSS ≤ W（条款 4），store 体积增长不再带动常驻。
+
+1. **常驻两层索引**：符号摘要（name/schema/kind → shard+offset）+ 邻接摘要（度数与 in/out 边槽位目录）。常驻大小 = 11.4-2 实测的索引斜率，须显著小于 payload 足迹。
+2. **命中水合 + LRU 封顶**：查询触达的 shard 段按需 pread 水合；缓存沿用 §5.3-1 双封顶（字节帽 + 条数帽）思想扩展到 shard 级，保证长会话不漂移爬升。
+3. **写回路径**：Inline 写回/编辑路径重载后的索引脏化判定沿用 §9.3 的 `should_still_rebuild_indexes_after_inline_write_back` 纪律。
+4. **口径替换**：5b 落地验收时，§9.3 的「≤ store×2」正式作废（store 随规模涨、RSS 不跟），改为「稳态 RSS ≤ W 且 ×3 语料时增量 ≤ 20%·W」。
+
+### 11.6 与 §10 的张力（决策点，Ask-first）
+
+- §10-5 承诺「不 mmap、不自建 arena、无 `unsafe`」。5a/5b 的默认路线是 **pread + 自建窗口/有序 run**（与 `SidecarReader` 同族，无新依赖）；若实测性能不足需要 mmap，属于放宽 §10-5 + 新增 `unsafe`，须人工裁决。
+- 嵌入式 KV（redb/rocksdb 等）作为 5a/5b 底坐属**新增运行时依赖**，仅列为备选方案供裁决，本设计默认不走。
+- 不新增 feature flag（§10-6 不变）：窗口尺寸、merge 预算均为运行时配置项。
+
+### 11.7 PR 切分草案（开工前按 TDD 逐 PR 细化 Red 名）
+
+| PR | 范围 | 依赖 |
+|---|---|---|
+| 5a-1 | 窗口/分片配置 + 分片前导遥测（每 shard 驻留报表），零行为变更 | 4c-3a 账本 |
+| 5a-2 | shard 容器 + per-shard flush（图骨架落盘、符号摘要索引落盘） | 5a-1, 4c-3c |
+| 5a-3 | 跨 shard 外部归并解析 + 确定性 twin 等价测 | 5a-2 |
+| 5b-1 | 两层常驻索引产出与加载（构建侧随 5a 产物 emit） | 4d-1, 5a-3 |
+| 5b-2 | mcp/serve 惰性水合 + shard 级 LRU 封顶 | 5b-1 |
+| 5e | 水位验收夹具（改名 3× S2 + 80k 锚点）+ 测量 harness 入库 `docs/` 或 `tests/` | 5a-3, 5b-2 |
+
+LOC 与版本 bump 次序待 4c-3a 账本后补；每 PR 仍走既有门禁三件套与 twin 等价测纪律。
+
+### 11.8 排序与关闭语义
+
+1. **4a 独立小 PR 先行**（条款 1，立刻消灭"静默 SIGKILL"原始症状）→ 2. 4c-3 批次（压常数 + 噪声收敛）→ 3. 5a → 4. 5b → 5. 5e 夹具逐档验收条款 2–5 → #202 关闭。
+- 若 5a 后平坦度不达标：回本节把剩余 O(N) 项补进账本继续削，**不接受**以"再降一档线性线"替代关闭。
+- 本文 §9.2/§9.3 保留为回归带：每步合入仍按旧命令复测，防常数回退。
