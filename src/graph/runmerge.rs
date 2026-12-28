@@ -614,6 +614,40 @@ mod tests {
     }
 
     #[test]
+    fn should_reject_corrupt_tail_magic_and_overrunning_offset_tables() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().join("c.crun");
+        let mut b = DiskRunBuilder::create(&base, RunMode::KeepAll, 8).unwrap();
+        push(&mut b, &[("aa", 1), ("bb", 2), ("cc", 3)]);
+        let idx = b.finish().unwrap();
+        let good = fs::read(&base).unwrap();
+        drop(idx);
+
+        // Identical file except the 8-byte tail magic: only the tail probe can
+        // reject this (a plain truncation would trip the other bounds checks).
+        let no_magic = dir.path().join("m.crun");
+        let mut bytes = good.clone();
+        let n = bytes.len();
+        bytes[n - 8..].copy_from_slice(b"XXXXXXXX");
+        fs::write(&no_magic, &bytes).unwrap();
+        assert!(
+            DiskRunIndex::open(&no_magic).is_err(),
+            "tail magic must be verified"
+        );
+
+        // Intact magic and count, but the last offset entry overruns the footer.
+        let overrun = dir.path().join("o.crun");
+        let mut bytes = good;
+        let n = bytes.len();
+        bytes[n - 24..n - 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&overrun, &bytes).unwrap();
+        assert!(
+            DiskRunIndex::open(&overrun).is_err(),
+            "offset table bounds must be enforced"
+        );
+    }
+
+    #[test]
     fn should_delete_the_merged_run_when_the_index_drops() {
         let dir = tempfile::TempDir::new().unwrap();
         let base = dir.path().join("d.crun");
