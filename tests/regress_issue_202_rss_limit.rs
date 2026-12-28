@@ -5,6 +5,12 @@
 //! Design doc §9.1: after a limit-induced stop there must be no `.tmp` debris,
 //! the store must not be truncated, and a later `codeweb stats` must still load
 //! it (`should_leave_store_intact_when_rss_limit_terminates` below).
+//!
+//! Serve-side manual acceptance (CI skips `test_serve_*` by convention, so the
+//! `serve_load` probe has no automated guard — re-run this by hand whenever the
+//! probe moves): `CODEWEB_RSS_LIMIT_MB=1 codeweb serve -p <built project>
+//! --addr 127.0.0.1:<port>` must exit non-zero with `stage=serve_load` advice
+//! and must never bind the port.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -91,6 +97,11 @@ fn should_terminate_with_advice_on_rss_limit_and_leave_store_intact_when_rss_lim
     );
     let err = stderr_of(&killed);
     assert!(
+        err.contains("stage=scan"),
+        "scan must be the checkpoint that terminates first, otherwise the \
+         store-intact-after-stop guarantee rests on later checkpoints only:\n{err}"
+    );
+    assert!(
         err.contains("CODEWEB_RSS_LIMIT_MB"),
         "advice must name the override:\n{err}"
     );
@@ -160,6 +171,10 @@ fn should_terminate_mcp_with_advice_on_rss_limit() {
         out.status
     );
     let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        err.contains("stage=mcp_load"),
+        "termination must come from the mcp load-time probe:\n{err}"
+    );
     assert!(
         err.contains("CODEWEB_RSS_LIMIT_MB"),
         "mcp advice must name the override:\n{err}"
