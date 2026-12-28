@@ -321,6 +321,21 @@ impl Project {
                 (GraphBuildContext::new(), None)
             };
 
+        // 4c-2 (issue #202): chunked builds move each chunk's column analyses into a
+        // transient spill container so one AST batch's heap is freed before the next
+        // lands. `finalize_graph` re-reads whatever it needs; the save re-packs the
+        // survivors into the canonical container. Incremental builds additionally keep
+        // the base container readable, so carried `Stored` slots hydrate instead of
+        // silently dropping out of the merge (PR #210 review note #4).
+        GraphBuilder::enable_build_spill(&mut ctx, &self.store_path())?;
+        if let Some(carry) = incremental_carry.as_ref() {
+            ctx.carried_records = carry
+                .preserved_indexes
+                .carried_records
+                .as_ref()
+                .map(|records| records.reader.clone());
+        }
+
         #[cfg(feature = "jsp")]
         let total =
             all_sql_paths.len() + all_java_paths.len() + all_xml_paths.len() + all_jsp_paths.len();
@@ -387,6 +402,7 @@ impl Project {
             }
 
             GraphBuilder::build_sql_chunk(&mut ctx, &parsed);
+            GraphBuilder::spill_column_analysis(&mut ctx)?;
             // parsed dropped here — AST memory freed
         }
 
@@ -481,6 +497,7 @@ impl Project {
                     &mut ctx.proc_index,
                     &ctx.mapper_index,
                 );
+                GraphBuilder::spill_column_analysis(&mut ctx)?;
                 // jf_chunk + jmr_chunk dropped here
             }
         }
@@ -546,6 +563,7 @@ impl Project {
                     &ctx.mapper_index,
                     &mut variant_map,
                 );
+                GraphBuilder::spill_column_analysis(&mut ctx)?;
                 // flat_chunk + structured_chunk dropped here
             }
         }
@@ -580,6 +598,7 @@ impl Project {
                         &page_indices,
                         &simple_to_fqn,
                     );
+                    GraphBuilder::spill_column_analysis(&mut ctx)?;
                     // results dropped here
                 }
             }
@@ -628,6 +647,7 @@ impl Project {
         let save_start = std::time::Instant::now();
         let procedure_predicates = std::mem::take(&mut ctx.procedure_predicates);
         let routine_parameters = std::mem::take(&mut ctx.routine_parameters);
+        let build_spill = ctx.build_spill.take();
         let mut new_store = if let Some(carry) = incremental_carry {
             GraphStore::from_incremental_graph(
                 &self.config.project.name,
@@ -644,6 +664,7 @@ impl Project {
             store.set_routine_parameters(routine_parameters);
             store
         };
+        new_store.attach_build_spill(build_spill);
         new_store.enrich_fingerprint_index_with_variants(&variant_map);
 
         // Build manifest from collected hashes (no re-reading files)

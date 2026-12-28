@@ -710,10 +710,11 @@ impl ColumnDataSlot {
         matches!(self, Self::Stored { .. })
     }
 
-    /// The inline analysis as an owned `Option<Box<ColumnAnalysis>>`, for export DTOs and
-    /// merge accumulators still shaped that way. `Empty` yields `None`; a `Stored` slot
-    /// also yields `None` because its bytes are not in the graph — callers on a persisted
-    /// store hydrate through `GraphStore` first (4c-1 keeps every slot `Inline`).
+    /// The inline analysis as an owned `Option<Box<ColumnAnalysis>>`, for export DTOs still
+    /// shaped that way. `Empty` yields `None`; a `Stored` slot also yields `None` because its
+    /// bytes are not in the graph — callers hydrate first: a persisted store through
+    /// `GraphStore::edge_column_analysis`, and the build-time merge through its injected
+    /// hydrate provider (4c-2 spills `Inline` → `Stored` during chunked builds).
     pub fn to_owned_option(&self) -> Option<Box<ColumnAnalysis>> {
         self.as_inline().map(|analysis| Box::new(analysis.clone()))
     }
