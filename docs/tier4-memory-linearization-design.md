@@ -1,7 +1,7 @@
 # codeweb Tier 4：内存线性占有（路径 B）线性化设计
 
 > 对象：issue `c2j/codeweb#202` 路径 B。当前基线 `main` = `2fc2b9a`（Tier 3 P2），`v0.9.13`，`STORE_VERSION = 17`（`src/graph/store.rs:56`）。
-> **进度补记（2026-12-28）**：上句为成文日期快照。§4/§5（4b 全链 + 4c-1/4c-2）均已落地 main，`STORE_VERSION = 19`，4c-2 实测见 §9.2c；§6（4d）尚未开工。
+> **进度补记（2026-12-28）**：上句为成文日期快照。§4/§5（4b 全链 + 4c-1/4c-2）与 4a（#213）、4c-3a（#214）均已落地 main，`STORE_VERSION = 19`，4c-2 实测见 §9.2c；4c-3b 已提交 PR #215（落地勘误见 §11.3）；§6（4d）尚未开工。
 > 本文只设计 **4b / 4c / 4d**。4a（硬上限守卫）与 4e（大项目验收夹具）仅在 §1.3 与 §9 作为范围边界出现。
 > **2026-12-28 口径修订**：#202 的关闭条件已从「线性低常数」改为「有界水位」（见 issue 正文修订节与本文 §11）。§9.2/§9.3 的线性绝对线（≤1,052 MB、≤60 MB/千文件、≤ store×2）**降级为阶段性中间门禁**，不再是路径 B 的关闭判据；Tier 5（5a/5b）才是关闭条件。
 > 命名遵循 `docs/plans/` 既有惯例（中文正文 + 英文标识符原样保留）。
@@ -884,6 +884,8 @@ echo "rss/store=$(( peak * 1024 / STORE_KB ))  rss/(store+records)=$(( peak * 10
 | 4d（既有） | 分节信封 / 惰性索引 | 不降 init | 5b 的 v20 地基；5b 落地后「≤ store×2」口径作废 | — |
 
 增量 ≤300 MB 线（当前 368/369）预期由 L4 + 4d 收口，同样按中间门禁对待。
+
+> **落地勘误（PR #215）**：4c-3b 落在 4c-2 已有的 `BuildColumnSpill` temp 容器上——不引入新容器格式，`SPILL_TAG` 位只存在于构建期、从不落盘，故 `STORE_VERSION` 保持 19。实现为四处接缝：① `GraphBuilder::spill_body_sql` + `body_spill_cursor`（chunk 边界把非空 Inline body `mem::take` 进井、槽位改写为 tagged `Stored`；未启用 spill 时纯 no-op）；② eager 索引经逐节点 provider 穿井（`from_graph_with_spill`，与 inline 孪生逐键等值）；③ 增量侧只预载 reindexed 文件的 delta body（`from_incremental_graph_with_spill` + `IncrementalBuildInputs`，驻留有界）；④ `flush_records` tagged 槽位从 temp 容器原字节搬运重打包——**零语义变更由 records 容器字节等价单测直接钉死**。两处与成文预期的偏差：其一，实现比 §11.4「L1 只挪 payload，内存内 String 在 flush 前仍驻留」一句更彻底——body 字符串堆在 chunk 边界即释放，索引与 flush 期间单条驻留；其二，接线牙齿不在测试里——删掉 chunk 循环的 `spill_body_sql` 调用后所有等价性测试仍绿（保存容器不变，仅峰值不降），上表 ~1,180–1,290 MB 是否成立以合并后对权威基准 1× = 1,348 MB @ `6f9b5ee`（#214 账本，已贴 #202）的语料 A/B 为准。
 
 ### 11.4 5a：构建侧分片管线
 
