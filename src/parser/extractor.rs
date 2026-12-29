@@ -237,10 +237,18 @@ fn literal_strings(expr: &Expr, var_values: &HashMap<String, HashSet<String>>) -
         } => {
             let mut result = Vec::new();
             for wc in whens {
-                result.extend(literal_strings(&wc.result, var_values));
+                let branch = literal_strings(&wc.result, var_values);
+                if result.len().saturating_add(branch.len()) > MAX_VALUE_SET {
+                    return vec![];
+                }
+                result.extend(branch);
             }
             if let Some(else_expr) = else_expr {
-                result.extend(literal_strings(else_expr, var_values));
+                let branch = literal_strings(else_expr, var_values);
+                if result.len().saturating_add(branch.len()) > MAX_VALUE_SET {
+                    return vec![];
+                }
+                result.extend(branch);
             }
             result
         }
@@ -938,6 +946,12 @@ impl TypeSequenceRefExtractor {
             sequence_refs: Vec::new(),
             current_context: String::new(),
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.type_refs.clear();
+        self.sequence_refs.clear();
+        self.current_context.clear();
     }
 
     fn is_known_type(&self, name: &str) -> bool {
@@ -8143,5 +8157,54 @@ mod procedure_sql_extraction {
             nestloop_edges[0].builtin_meta.as_ref().unwrap().category,
             "Hint"
         );
+    }
+
+    #[test]
+    fn should_cap_case_branch_expansion_at_max_value_set() {
+        let mut whens = String::new();
+        for i in 0..(MAX_VALUE_SET + 10) {
+            whens.push_str(&format!(" WHEN x = {i} THEN 'v_{i}'"));
+        }
+        let sql = format!("SELECT CASE{whens} ELSE 'fallback' END FROM dual");
+        let (stmts, errors) = ogsql_parser::Parser::parse_sql(&sql);
+        assert!(errors.is_empty(), "parse errors: {:?}", errors);
+        let expr = match &stmts[0].statement {
+            Statement::Select(s) => match &s.node.targets[0] {
+                SelectTarget::Expr(expr, _) => expr,
+                other => panic!("expected SelectTarget::Expr, got {:?}", other),
+            },
+            other => panic!("expected Select, got {:?}", other),
+        };
+
+        let values = literal_strings(expr, &HashMap::new());
+        assert!(
+            values.is_empty(),
+            "CASE with > MAX_VALUE_SET ({}) branches should bail out to empty vec, got {} values",
+            MAX_VALUE_SET,
+            values.len()
+        );
+    }
+
+    #[test]
+    fn should_reset_type_sequence_ref_extractor_preserving_known_types() {
+        let mut known = HashSet::new();
+        known.insert("app.my_type".to_string());
+        let mut extractor = TypeSequenceRefExtractor::new(known);
+        extractor.current_context = "proc_a".to_string();
+        extractor.type_refs.push(TypeRef {
+            type_name: "app.my_type".to_string(),
+            context: "proc_a".to_string(),
+        });
+        extractor.sequence_refs.push(SequenceRef {
+            sequence_name: "seq_a".to_string(),
+            via: SequenceRefVia::Nextval,
+        });
+
+        extractor.reset();
+
+        assert!(extractor.type_refs.is_empty());
+        assert!(extractor.sequence_refs.is_empty());
+        assert!(extractor.current_context.is_empty());
+        assert!(extractor.known_types.contains("app.my_type"));
     }
 }

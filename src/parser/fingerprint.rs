@@ -112,7 +112,7 @@ impl FileChangeSet {
 /// Only the parent directory is canonicalized: symlinked ancestors (macOS
 /// `/var` vs `/private/var`) still compare equal, while a symlinked leaf
 /// file keeps its own key instead of collapsing into its target.
-fn canonical_key(path: &Path) -> PathBuf {
+pub(crate) fn canonical_key(path: &Path) -> PathBuf {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         if let Ok(canon) = std::fs::canonicalize(parent) {
             return canon.join(name);

@@ -1,9 +1,10 @@
 #[allow(unused_imports)]
 use crate::graph::key::NodeKey;
+use crate::graph::runmerge::{DiskRunBuilder, DiskRunIndex, RunMode};
 use crate::graph::store::GraphStore;
 use crate::graph::{
-    determine_call_scope, extract_routine_id, AccessMode, CallScope, CodeGraph, DataFlowKind, Edge,
-    Node, RoutineId, RoutineKind, SourceLocation,
+    determine_call_scope, extract_routine_id, AccessMode, BodySqlSlot, CallScope, CodeGraph,
+    ColumnDataSlot, DataFlowKind, Edge, Node, RoutineId, RoutineKind, SourceLocation,
 };
 use crate::graph::{ColumnSummary, DistributeInfo, IndexConstraint, PartitionInfo};
 use crate::parser::{
@@ -155,6 +156,28 @@ pub struct GraphBuildContext {
     /// Collected during `create_sql_nodes` and applied in `finalize_graph`
     /// after all table columns are populated.
     pub deferred_column_comments: Vec<DeferredColumnComment>,
+    /// Transient build-time column-analysis container (issue #202 Tier 4 §5.4, 4c-2).
+    /// `Project::analyze` enables it so each chunk's `Inline` analyses spill to disk before
+    /// the next AST batch lands; one-shot `build()` callers leave it `None`.
+    pub build_spill: Option<std::sync::Arc<crate::graph::sidecar::BuildColumnSpill>>,
+    /// Reader over the previous (base) records container on an incremental build: surviving
+    /// `Stored` slots reference it with canonical (untagged) offsets, and `finalize_graph`
+    /// must be able to hydrate them (PR #210 review note #4).
+    pub carried_records: Option<std::sync::Arc<crate::graph::sidecar::SidecarReader>>,
+    /// Next edge index to examine for spilling. The chunk loop is append-only — edges are
+    /// removed only inside `finalize_graph`, after the last spill pass — so every edge below
+    /// the cursor has already been visited.
+    pub spill_cursor: usize,
+    /// Next node index to examine for body spilling (4c-3b). Same append-only window as
+    /// [`Self::spill_cursor`]: routine nodes are removed only inside `finalize_graph`,
+    /// after the last spill pass.
+    pub body_spill_cursor: usize,
+    /// 5a-3 (issue #202 Tier 4): when set (`shard_build` is default-on since
+    /// 5a-3), the resolve post-pass answers routine lookups from disk-resident
+    /// sorted runs built on this temp-file base path instead of the four RAM
+    /// indexes. `Project::analyze` wires it; one-shot `build()` callers leave
+    /// it `None`.
+    pub resolve_runs_base: Option<PathBuf>,
 }
 
 impl Default for GraphBuildContext {
@@ -177,7 +200,137 @@ impl GraphBuildContext {
             procedure_predicates: HashMap::new(),
             routine_parameters: HashMap::new(),
             deferred_column_comments: Vec::new(),
+            build_spill: None,
+            carried_records: None,
+            spill_cursor: 0,
+            body_spill_cursor: 0,
+            resolve_runs_base: None,
         }
+    }
+
+    /// Seed a `GraphBuildContext` from a surviving `CodeGraph` and routine
+    /// side-tables so dirty files can be parsed and merged incrementally.
+    pub fn from_existing(
+        graph: CodeGraph,
+        procedure_predicates: HashMap<String, Vec<crate::parser::PlPredicate>>,
+        routine_parameters: HashMap<String, Vec<crate::parser::RoutineParameter>>,
+    ) -> Self {
+        let mut ctx = Self {
+            graph,
+            proc_index: HashMap::new(),
+            package_index: HashMap::new(),
+            mapper_index: HashMap::new(),
+            table_index: HashMap::new(),
+            type_index: HashMap::new(),
+            sequence_index: HashMap::new(),
+            inferred_sequence_index: HashMap::new(),
+            builtin_index: HashMap::new(),
+            procedure_predicates,
+            routine_parameters,
+            deferred_column_comments: Vec::new(),
+            build_spill: None,
+            carried_records: None,
+            spill_cursor: 0,
+            body_spill_cursor: 0,
+            resolve_runs_base: None,
+        };
+
+        for idx in ctx.graph.node_indices() {
+            match &ctx.graph[idx] {
+                Node::Procedure { id, .. } | Node::Function { id, .. } => {
+                    ctx.proc_index.insert(id.normalized(), idx);
+                }
+                Node::Package { schema, name, .. } => {
+                    let key = normalize_object_key(schema.as_deref(), name);
+                    ctx.package_index.insert(key, idx);
+                }
+                Node::MappedStatement {
+                    namespace,
+                    statement_id,
+                    ..
+                } => {
+                    ctx.mapper_index
+                        .insert(format!("{}.{}", namespace, statement_id), idx);
+                }
+                Node::Table {
+                    schema,
+                    name,
+                    explicit,
+                    ..
+                } => {
+                    let full_key = normalize_table_key(schema.as_deref(), name);
+                    if *explicit {
+                        ctx.table_index.insert(full_key, idx);
+                    } else {
+                        ctx.table_index.entry(full_key).or_insert(idx);
+                    }
+                    if schema.is_some() {
+                        ctx.table_index.entry(name.to_lowercase()).or_insert(idx);
+                    }
+                }
+                Node::View {
+                    schema,
+                    name,
+                    explicit,
+                    ..
+                } => {
+                    let full_key = normalize_table_key(schema.as_deref(), name);
+                    if *explicit {
+                        ctx.table_index.insert(full_key, idx);
+                    } else {
+                        ctx.table_index.entry(full_key).or_insert(idx);
+                    }
+                    if schema.is_some() {
+                        ctx.table_index.entry(name.to_lowercase()).or_insert(idx);
+                    }
+                }
+                Node::MaterializedView { schema, name, .. } => {
+                    let full_key = normalize_table_key(schema.as_deref(), name);
+                    ctx.table_index.insert(full_key, idx);
+                    if schema.is_some() {
+                        ctx.table_index.entry(name.to_lowercase()).or_insert(idx);
+                    }
+                }
+                Node::Type { schema, name, .. } => {
+                    let short_key = normalize_object_key(None, name);
+                    let full_key = normalize_object_key(schema.as_deref(), name);
+                    ctx.type_index.entry(short_key).or_insert(idx);
+                    ctx.type_index.insert(full_key, idx);
+                }
+                Node::Sequence {
+                    schema,
+                    name,
+                    explicit,
+                    ..
+                } => {
+                    let short_key = normalize_object_key(None, name);
+                    let full_key = normalize_object_key(schema.as_deref(), name);
+                    if *explicit {
+                        ctx.sequence_index.entry(short_key).or_insert(idx);
+                        ctx.sequence_index.insert(full_key, idx);
+                    } else {
+                        ctx.inferred_sequence_index.insert(full_key, idx);
+                    }
+                }
+                Node::BuiltinFunction { name, .. } => {
+                    ctx.builtin_index.insert(name.to_lowercase(), idx);
+                }
+                // Seed `proc_index` with surviving Unresolved nodes so a reparse
+                // round that hits the same missing callee reuses the node instead
+                // of stacking a fresh Unresolved (issue #202 Tier 3 review P2).
+                // Key matches the `create_edges` lookup: Procedure-kind first,
+                // Function-kind fallback also registered.
+                Node::Unresolved { raw_expr, .. } => {
+                    let proc_id = RoutineId::from_qualified_name(raw_expr, RoutineKind::Procedure);
+                    ctx.proc_index.entry(proc_id.normalized()).or_insert(idx);
+                    let func_id = RoutineId::from_qualified_name(raw_expr, RoutineKind::Function);
+                    ctx.proc_index.entry(func_id.normalized()).or_insert(idx);
+                }
+                _ => {}
+            }
+        }
+
+        ctx
     }
 }
 
@@ -644,17 +797,440 @@ impl GraphBuilder {
     pub fn finalize_graph(ctx: &mut GraphBuildContext) {
         Self::dedup_table_view_nodes(&mut ctx.graph);
         apply_deferred_column_comments(ctx);
-        Self::merge_table_access_edges(&mut ctx.graph);
-        Self::resolve_unresolved_nodes(&mut ctx.graph);
+        let hydrate = Self::slot_hydrator(ctx.build_spill.clone(), ctx.carried_records.clone());
+        Self::merge_table_access_edges(&mut ctx.graph, &hydrate);
+        // 5a-3: with `resolve_runs_base` wired (`shard_build` default-on), answer
+        // lookups from disk-resident sorted runs; any IO failure falls back to
+        // the RAM maps so the resolve pass itself can never fail the build.
+        if let Some(base) = ctx.resolve_runs_base.clone() {
+            match Self::resolve_unresolved_nodes_runs(
+                &mut ctx.graph,
+                &base,
+                DEFAULT_RESOLVE_RUN_CAP,
+            ) {
+                Ok(stats) => crate::parse_log::info(
+                    "(post-pass)",
+                    &format!(
+                        "stage=shard_resolve mode=runs records={} spill_runs={} cap={}",
+                        stats.records, stats.spill_runs, DEFAULT_RESOLVE_RUN_CAP
+                    ),
+                ),
+                Err(e) => {
+                    crate::parse_log::warn(
+                        "(post-pass)",
+                        &format!("stage=shard_resolve mode=maps_fallback error={e}"),
+                    );
+                    Self::resolve_unresolved_nodes(&mut ctx.graph);
+                }
+            }
+        } else {
+            Self::resolve_unresolved_nodes(&mut ctx.graph);
+        }
         // Must run last: rewiring in the earlier passes can append a second copy
         // of an edge that already existed.
-        Self::drop_identical_duplicate_edges(&mut ctx.graph);
+        Self::drop_identical_duplicate_edges(&mut ctx.graph, &hydrate);
+    }
+
+    /// Enable the transient build-time spill container for a chunked build (4c-2). Only
+    /// `Project::analyze` calls this; one-shot `build()` paths keep every analysis
+    /// resident exactly as before. See [`Self::spill_column_analysis`].
+    pub fn enable_build_spill(
+        ctx: &mut GraphBuildContext,
+        store_path: &std::path::Path,
+    ) -> crate::error::Result<()> {
+        ctx.build_spill = Some(std::sync::Arc::new(
+            crate::graph::sidecar::BuildColumnSpill::create(store_path)?,
+        ));
+        Ok(())
+    }
+
+    /// Move the `Inline` column analyses added since the previous pass into the build-time
+    /// spill container, converting their slots to `Stored` (issue #202 Tier 4 §5.4, 4c-2).
+    ///
+    /// The convertibility predicate and the record payloads mirror the `Inline` branch of
+    /// `GraphStore::flush_records` exactly, so a saved store reads the same bytes either way:
+    /// a `TableAccess` converts only once `read_tables` is populated (the #147 tri-state stays
+    /// inline) and stores a full `ColumnAnalysis` with `read_tables` cleared; a `DependsOn`
+    /// always converts and stores just its `Vec<ColumnMapping>`.
+    ///
+    /// Without [`Self::enable_build_spill`] this is a no-op. An I/O error aborts the build
+    /// mid-edge; the caller (the chunk loop in `Project::analyze`) propagates it and discards
+    /// the graph, so the transiently `Empty` slot never reaches a save.
+    pub fn spill_column_analysis(ctx: &mut GraphBuildContext) -> crate::error::Result<()> {
+        let Some(spill) = ctx.build_spill.clone() else {
+            return Ok(());
+        };
+        // The chunk loop is append-only between passes, so edge indices below the next
+        // snapshot are exactly the ones this call has not examined yet.
+        let next_index = ctx.graph.edge_count();
+        while ctx.spill_cursor < next_index {
+            let idx = petgraph::graph::EdgeIndex::new(ctx.spill_cursor);
+            ctx.spill_cursor += 1;
+            let tag = ctx.graph[idx].kind_tag();
+            if tag != 10 && tag != 11 {
+                continue;
+            }
+            let slot = match Self::edge_column_slot_mut(&mut ctx.graph[idx]) {
+                Some(column_analysis) if matches!(*column_analysis, ColumnDataSlot::Inline(_)) => {
+                    std::mem::replace(column_analysis, ColumnDataSlot::Empty)
+                }
+                _ => continue,
+            };
+            let analysis = match slot {
+                ColumnDataSlot::Inline(analysis) => analysis,
+                other => {
+                    if let Some(column_analysis) = Self::edge_column_slot_mut(&mut ctx.graph[idx]) {
+                        *column_analysis = other;
+                    }
+                    continue;
+                }
+            };
+            let reference = match tag {
+                11 => Some(spill.append(&analysis.column_mappings)?),
+                _ if analysis.read_tables.is_some() => {
+                    let mut stored = (*analysis).clone();
+                    stored.read_tables = None;
+                    Some(spill.append(&stored)?)
+                }
+                _ => None,
+            };
+            let final_slot = match reference {
+                Some(reference) => ColumnDataSlot::stored_from_inline(reference, &analysis, tag),
+                None => ColumnDataSlot::Inline(analysis),
+            };
+            if let Some(column_analysis) = Self::edge_column_slot_mut(&mut ctx.graph[idx]) {
+                *column_analysis = final_slot;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the `Inline` routine bodies added since the previous pass into the build-time
+    /// spill container, converting their slots to tag-carrying `Stored` (issue #202 Tier 4
+    /// §11.3, 4c-3b L1).
+    ///
+    /// Convertibility and payload mirror the `Inline` branch of `GraphStore::flush_records`
+    /// exactly — non-empty bodies only, the whole `Vec<ProcedureBodySql>` as one
+    /// `RecordKind::BodySql` record, counts kept in the slot — so the save-time repack from
+    /// the spill produces the identical canonical container. Only `Procedure`/`Function`
+    /// slots move; every other node kind is skipped. Without [`Self::enable_build_spill`]
+    /// this is a no-op, and an I/O error aborts the build mid-node exactly like
+    /// [`Self::spill_column_analysis`] does mid-edge.
+    pub fn spill_body_sql(ctx: &mut GraphBuildContext) -> crate::error::Result<()> {
+        let Some(spill) = ctx.build_spill.clone() else {
+            return Ok(());
+        };
+        // Append-only between passes (see `body_spill_cursor`), so the cursor skips
+        // exactly the nodes a previous pass already examined.
+        let next_index = ctx.graph.node_count();
+        while ctx.body_spill_cursor < next_index {
+            let idx = petgraph::graph::NodeIndex::new(ctx.body_spill_cursor);
+            ctx.body_spill_cursor += 1;
+            let fragments = match &mut ctx.graph[idx] {
+                Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => {
+                    match body_sql {
+                        BodySqlSlot::Inline(fragments) if !fragments.is_empty() => {
+                            std::mem::take(fragments)
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let total_bytes = fragments
+                .iter()
+                .map(|f| f.sql_text.len())
+                .sum::<usize>()
+                .try_into()
+                .map_err(|_| crate::error::CodeWebError::ExportError {
+                    message: format!(
+                        "body_sql of node {} exceeds the 4 GiB sidecar size field",
+                        idx.index()
+                    ),
+                })?;
+            let fragment_count = fragments.len() as u32;
+            let reference = spill.append(&fragments)?;
+            if let Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } =
+                &mut ctx.graph[idx]
+            {
+                *body_sql = BodySqlSlot::Stored {
+                    sidecar: reference,
+                    fragment_count,
+                    total_bytes,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// The `ColumnDataSlot` of any edge-shaped payload that carries one (the two slots the
+    /// records container stores; every other edge kind is `None`).
+    fn edge_column_slot_mut(edge: &mut Edge) -> Option<&mut ColumnDataSlot> {
+        match edge {
+            Edge::TableAccess {
+                column_analysis, ..
+            }
+            | Edge::DependsOn {
+                column_analysis, ..
+            } => Some(column_analysis),
+            _ => None,
+        }
+    }
+
+    /// Build the provider `merge_table_access_edges` and `drop_identical_duplicate_edges` use
+    /// to reconstruct a `Stored` slot's analysis (4c-2).
+    ///
+    /// Tagged refs live in the still-open build spill; untagged refs belong to the base
+    /// container an incremental build preserved. A slot whose container is neither (e.g. a
+    /// one-shot `build()` over a loaded store graph) hydrates to `None` — the same degraded
+    /// union the pre-4c-2 `as_inline()` skip produced, now reached only when reading is truly
+    /// impossible rather than unconditionally.
+    fn slot_hydrator(
+        spill: Option<std::sync::Arc<crate::graph::sidecar::BuildColumnSpill>>,
+        carried: Option<std::sync::Arc<crate::graph::sidecar::SidecarReader>>,
+    ) -> impl Fn(&ColumnDataSlot) -> Option<crate::parser::ColumnAnalysis> {
+        move |slot| {
+            use crate::graph::sidecar::{BuildColumnSpill, RecordKind};
+            use crate::parser::{ColumnAnalysis, ColumnMapping};
+            let ColumnDataSlot::Stored {
+                sidecar,
+                read_tables,
+                ..
+            } = slot
+            else {
+                return None;
+            };
+            let read_raw = if BuildColumnSpill::owns(sidecar) {
+                match spill.as_deref() {
+                    Some(source) => source.read_raw(sidecar),
+                    None => return None,
+                }
+            } else {
+                match carried.as_deref() {
+                    Some(reader) => reader.read_raw(sidecar),
+                    None => return None,
+                }
+            };
+            let (kind, payload) = match read_raw {
+                Ok(record) => record,
+                Err(e) => {
+                    eprintln!("codeweb: column-analysis hydrate failed: {e}");
+                    return None;
+                }
+            };
+            use bincode::Options;
+            let options = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .with_limit(payload.len() as u64);
+            let mut analysis = match kind {
+                RecordKind::ColumnMappings => {
+                    match options.deserialize::<Vec<ColumnMapping>>(&payload) {
+                        Ok(column_mappings) => ColumnAnalysis {
+                            column_mappings,
+                            ..Default::default()
+                        },
+                        Err(e) => {
+                            eprintln!("codeweb: column-mappings hydrate failed: {e}");
+                            return None;
+                        }
+                    }
+                }
+                _ => match options.deserialize::<ColumnAnalysis>(&payload) {
+                    Ok(analysis) => analysis,
+                    Err(e) => {
+                        eprintln!("codeweb: column-analysis decode failed: {e}");
+                        return None;
+                    }
+                },
+            };
+            analysis.read_tables = Some(read_tables.iter().map(|t| t.to_string()).collect());
+            Some(analysis)
+        }
+    }
+
+    /// Re-attach incoming boundary edges stashed before incremental eviction.
+    ///
+    /// If the target symbol survived or was recreated during reparse, the edge
+    /// reconnects directly; if the target was deleted or renamed, routine calls
+    /// fall back to `Node::Unresolved` (so `finalize_graph` can re-resolve if
+    /// another schema defines it) and table/sequence references demote cleanly
+    /// to implicit nodes.
+    pub fn restore_stashed_boundary_edges(
+        ctx: &mut GraphBuildContext,
+        stashed: Vec<crate::graph::store::StashedBoundaryEdge>,
+    ) {
+        if stashed.is_empty() {
+            return;
+        }
+        let mut key_to_idx: HashMap<crate::graph::key::NodeKey, petgraph::graph::NodeIndex> = ctx
+            .graph
+            .node_indices()
+            .map(|idx| (crate::graph::key::NodeKey::from_node(&ctx.graph[idx]), idx))
+            .collect();
+        // Mirror the full-build `proc_index` reuse: one callee string maps to one
+        // Unresolved node so repeated incremental rounds never stack duplicates
+        // (issue #202 Tier 3 review P2).
+        let mut unresolved_by_expr: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
+        for idx in ctx.graph.node_indices() {
+            if let Node::Unresolved { raw_expr, .. } = &ctx.graph[idx] {
+                unresolved_by_expr
+                    .entry((**raw_expr).clone())
+                    .or_insert(idx);
+            }
+        }
+
+        for item in stashed {
+            let Some(&src_idx) = key_to_idx.get(&item.src_key) else {
+                continue;
+            };
+            if let Some(&dst_idx) = key_to_idx.get(&item.dst_key) {
+                ctx.graph.add_edge(src_idx, dst_idx, item.edge);
+                continue;
+            }
+
+            match (&item.dst_node, &item.edge) {
+                (
+                    Node::Procedure { id, .. } | Node::Function { id, .. },
+                    Edge::DirectCall { .. }
+                    | Edge::CallsProcedure { .. }
+                    | Edge::TriggersRoutine { .. }
+                    | Edge::DynamicCall { .. },
+                ) => {
+                    let raw_expr = match &item.edge {
+                        Edge::DynamicCall { raw_expr, .. } => raw_expr.clone(),
+                        _ => id.to_string(),
+                    };
+                    let unresolved_idx = if let Some(&idx) = unresolved_by_expr.get(&raw_expr) {
+                        idx
+                    } else {
+                        let context = match &ctx.graph[src_idx] {
+                            Node::Procedure { id, .. } | Node::Function { id, .. } => {
+                                id.to_string()
+                            }
+                            Node::MappedStatement {
+                                namespace,
+                                statement_id,
+                                ..
+                            } => format!("{namespace}.{statement_id}"),
+                            Node::Trigger { name, .. } => name.clone(),
+                            Node::JavaMethod { fqn, .. } => fqn.clone(),
+                            _ => item.src_key.to_string(),
+                        };
+                        let idx = ctx.graph.add_node(Node::Unresolved {
+                            raw_expr: Box::new(raw_expr.clone()),
+                            context: Box::new(context),
+                        });
+                        unresolved_by_expr.insert(raw_expr, idx);
+                        idx
+                    };
+                    ctx.graph.add_edge(src_idx, unresolved_idx, item.edge);
+                }
+                (
+                    Node::Table {
+                        schema,
+                        name,
+                        system,
+                        ..
+                    }
+                    | Node::View {
+                        schema,
+                        name,
+                        system,
+                        ..
+                    },
+                    Edge::TableAccess { .. }
+                    | Edge::DependsOn { .. }
+                    | Edge::AnchorsOn { .. }
+                    | Edge::IndexesTable { .. },
+                ) => {
+                    let table_key = normalize_table_key(schema.as_deref(), name);
+                    let dst_idx = *ctx.table_index.entry(table_key).or_insert_with(|| {
+                        let node = Node::Table {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            explicit: false,
+                            system: *system,
+                            location: None,
+                            columns: Box::new(Vec::new()),
+                            partition_by: None,
+                            distribute_by: None,
+                            tablespace: None,
+                            temporary: false,
+                            unlogged: false,
+                            ddl_source: None,
+                        };
+                        let key = crate::graph::key::NodeKey::from_node(&node);
+                        let idx = ctx.graph.add_node(node);
+                        key_to_idx.insert(key, idx);
+                        idx
+                    });
+                    ctx.graph.add_edge(src_idx, dst_idx, item.edge);
+                }
+                (
+                    Node::MaterializedView { schema, name, .. },
+                    Edge::TableAccess { .. }
+                    | Edge::DependsOn { .. }
+                    | Edge::AnchorsOn { .. }
+                    | Edge::IndexesTable { .. },
+                ) => {
+                    let table_key = normalize_table_key(schema.as_deref(), name);
+                    let dst_idx = *ctx.table_index.entry(table_key).or_insert_with(|| {
+                        let node = Node::Table {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            explicit: false,
+                            system: false,
+                            location: None,
+                            columns: Box::new(Vec::new()),
+                            partition_by: None,
+                            distribute_by: None,
+                            tablespace: None,
+                            temporary: false,
+                            unlogged: false,
+                            ddl_source: None,
+                        };
+                        let key = crate::graph::key::NodeKey::from_node(&node);
+                        let idx = ctx.graph.add_node(node);
+                        key_to_idx.insert(key, idx);
+                        idx
+                    });
+                    ctx.graph.add_edge(src_idx, dst_idx, item.edge);
+                }
+                (Node::Sequence { schema, name, .. }, Edge::UsesSequence { .. }) => {
+                    let seq_key = normalize_object_key(schema.as_deref(), name);
+                    let dst_idx = if let Some(&idx) = ctx
+                        .sequence_index
+                        .get(&seq_key)
+                        .or_else(|| ctx.inferred_sequence_index.get(&seq_key))
+                    {
+                        idx
+                    } else {
+                        let node = Node::Sequence {
+                            schema: schema.clone(),
+                            name: name.clone(),
+                            explicit: false,
+                            location: None,
+                        };
+                        let key = crate::graph::key::NodeKey::from_node(&node);
+                        let idx = ctx.graph.add_node(node);
+                        ctx.inferred_sequence_index.insert(seq_key, idx);
+                        key_to_idx.insert(key, idx);
+                        idx
+                    };
+                    ctx.graph.add_edge(src_idx, dst_idx, item.edge);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Drop edges that are indistinguishable from an earlier one: same endpoints,
     /// same type and same serialized payload. Edges that differ in any payload
     /// field survive, since the payload is part of the key.
-    fn drop_identical_duplicate_edges(graph: &mut CodeGraph) {
+    fn drop_identical_duplicate_edges(
+        graph: &mut CodeGraph,
+        hydrate: &dyn Fn(&ColumnDataSlot) -> Option<crate::parser::ColumnAnalysis>,
+    ) {
         // Group by endpoints *and edge variant* first: only a group with more
         // than one member can hold a duplicate, so payloads are serialized only
         // for those instead of once per edge.
@@ -706,8 +1282,22 @@ impl GraphBuilder {
             for &edge_idx in members {
                 // A failed serialization must not make unrelated edges compare
                 // equal, so the fallback key is unique per edge.
-                let payload = serde_json::to_string(&graph[edge_idx])
-                    .unwrap_or_else(|_| format!("\u{0}unserializable-{}", edge_idx.index()));
+                let payload = serde_json::to_string(&graph[edge_idx]).unwrap_or_else(|_| {
+                    // The refusal is expected for a spilled edge (the JSON bridge
+                    // rejects `Stored` slots, §5.3 row 9): hydrating a clone keeps the
+                    // key byte-equal to what the same edge produces on an all-Inline
+                    // build, so a spilled build's dedup decisions match its twin.
+                    let mut probe = graph[edge_idx].clone();
+                    if let Some(slot) = Self::edge_column_slot_mut(&mut probe) {
+                        if matches!(*slot, ColumnDataSlot::Stored { .. }) {
+                            if let Some(analysis) = hydrate(slot) {
+                                *slot = ColumnDataSlot::Inline(Box::new(analysis));
+                            }
+                        }
+                    }
+                    serde_json::to_string(&probe)
+                        .unwrap_or_else(|_| format!("\u{0}unserializable-{}", edge_idx.index()))
+                });
                 if !seen_payloads.insert(payload) {
                     to_remove.push(edge_idx);
                 }
@@ -747,7 +1337,7 @@ impl GraphBuilder {
                 match &info.statement {
                     Statement::CreateProcedure(p) => {
                         let id = RoutineId::from_object_name(&p.name, RoutineKind::Procedure);
-                        let body_sql = p
+                        let body_sql: BodySqlSlot = p
                             .block
                             .as_ref()
                             .map(|b| {
@@ -758,25 +1348,26 @@ impl GraphBuilder {
                                         kind: sql.kind,
                                         line: sql.line,
                                     })
-                                    .collect()
+                                    .collect::<Vec<crate::graph::ProcedureBodySql>>()
                             })
-                            .unwrap_or_default();
-                        proc_index.entry(id.normalized()).or_insert_with(|| {
-                            let node = Node::Procedure {
-                                id: id.normalized(),
+                            .unwrap_or_default()
+                            .into();
+                        let norm_id = id.normalized();
+                        Self::upsert_routine_node(graph, proc_index, norm_id.clone(), || {
+                            Node::Procedure {
+                                id: norm_id,
                                 location: SourceLocation {
                                     file: file_arc.clone(),
                                     line: info.start_line,
                                 },
                                 partial: false,
                                 body_sql,
-                            };
-                            graph.add_node(node)
+                            }
                         });
                     }
                     Statement::CreateFunction(f) => {
                         let id = RoutineId::from_object_name(&f.name, RoutineKind::Function);
-                        let body_sql = f
+                        let body_sql: BodySqlSlot = f
                             .block
                             .as_ref()
                             .map(|b| {
@@ -787,20 +1378,21 @@ impl GraphBuilder {
                                         kind: sql.kind,
                                         line: sql.line,
                                     })
-                                    .collect()
+                                    .collect::<Vec<crate::graph::ProcedureBodySql>>()
                             })
-                            .unwrap_or_default();
-                        proc_index.entry(id.normalized()).or_insert_with(|| {
-                            let node = Node::Function {
-                                id: id.normalized(),
+                            .unwrap_or_default()
+                            .into();
+                        let norm_id = id.normalized();
+                        Self::upsert_routine_node(graph, proc_index, norm_id.clone(), || {
+                            Node::Function {
+                                id: norm_id,
                                 location: SourceLocation {
                                     file: file_arc.clone(),
                                     line: info.start_line,
                                 },
                                 partial: false,
                                 body_sql,
-                            };
-                            graph.add_node(node)
+                            }
                         });
                     }
                     Statement::CreatePackage(pkg) => {
@@ -983,7 +1575,10 @@ impl GraphBuilder {
                         let view_column_analysis = if view_analysis.column_mappings.is_empty() {
                             None
                         } else {
-                            Some(Box::new(view_analysis))
+                            Some(Box::new(crate::parser::ColumnAnalysis {
+                                column_mappings: view_analysis.column_mappings,
+                                ..Default::default()
+                            }))
                         };
 
                         for access in &extractor.accesses {
@@ -1018,7 +1613,7 @@ impl GraphBuilder {
                                         file: file_arc.clone(),
                                         line: info.start_line,
                                     },
-                                    column_analysis: view_column_analysis.clone(),
+                                    column_analysis: view_column_analysis.clone().into(),
                                 },
                             );
                         }
@@ -1690,7 +2285,10 @@ impl GraphBuilder {
                         let view_column_analysis = if view_analysis.column_mappings.is_empty() {
                             None
                         } else {
-                            Some(Box::new(view_analysis))
+                            Some(Box::new(crate::parser::ColumnAnalysis {
+                                column_mappings: view_analysis.column_mappings,
+                                ..Default::default()
+                            }))
                         };
 
                         for access in &extractor.accesses {
@@ -1725,7 +2323,7 @@ impl GraphBuilder {
                                         file: file_arc.clone(),
                                         line: info.start_line,
                                     },
-                                    column_analysis: view_column_analysis.clone(),
+                                    column_analysis: view_column_analysis.clone().into(),
                                 },
                             );
                         }
@@ -1855,9 +2453,11 @@ impl GraphBuilder {
                         name: routine_name.clone(),
                         kind: *kind,
                     };
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        proc_index.entry(routine_id.normalized())
-                    {
+                    let norm_id = routine_id.normalized();
+                    let needs_insert = proc_index
+                        .get(&norm_id)
+                        .is_none_or(|&idx| matches!(graph[idx], Node::Unresolved { .. }));
+                    if needs_insert {
                         let file_str = file.path.to_string_lossy().to_string();
                         crate::parse_log::warn(
                             &file_str,
@@ -1868,26 +2468,26 @@ impl GraphBuilder {
                         );
                         let node = match kind {
                             RoutineKind::Procedure => Node::Procedure {
-                                id: routine_id.clone().normalized(),
+                                id: norm_id.clone(),
                                 location: SourceLocation {
                                     file: file_arc.clone(),
                                     line: 0,
                                 },
                                 partial: true,
-                                body_sql: Vec::new(),
+                                body_sql: crate::graph::BodySqlSlot::default(),
                             },
                             RoutineKind::Function => Node::Function {
-                                id: routine_id.clone().normalized(),
+                                id: norm_id.clone(),
                                 location: SourceLocation {
                                     file: file_arc.clone(),
                                     line: 0,
                                 },
                                 partial: true,
-                                body_sql: Vec::new(),
+                                body_sql: crate::graph::BodySqlSlot::default(),
                             },
                         };
                         let idx = graph.add_node(node);
-                        e.insert(idx);
+                        proc_index.insert(norm_id, idx);
 
                         if let Some(&pkg_idx) = package_index.get(pkg_name) {
                             graph.add_edge(pkg_idx, idx, Edge::ContainsRoutine);
@@ -1975,7 +2575,7 @@ impl GraphBuilder {
             let Some(_block) = block else {
                 continue;
             };
-            let body_sql = block
+            let body_sql: BodySqlSlot = block
                 .as_ref()
                 .map(|b| {
                     crate::parser::extract_body_sql(b)
@@ -1985,19 +2585,21 @@ impl GraphBuilder {
                             kind: sql.kind,
                             line: sql.line,
                         })
-                        .collect()
+                        .collect::<Vec<crate::graph::ProcedureBodySql>>()
                 })
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into();
             let proc_id = RoutineId {
                 schema: schema_part.clone(),
                 package: Some(pkg_name_part.clone()),
                 name: proc_name,
                 kind,
             };
-            let proc_idx = proc_index.entry(proc_id.normalized()).or_insert_with(|| {
-                let node = match kind {
+            let norm_id = proc_id.normalized();
+            let proc_idx =
+                Self::upsert_routine_node(graph, proc_index, norm_id.clone(), || match kind {
                     RoutineKind::Procedure => Node::Procedure {
-                        id: proc_id.clone().normalized(),
+                        id: norm_id,
                         location: SourceLocation {
                             file: file_path.clone(),
                             line: start_line,
@@ -2006,7 +2608,7 @@ impl GraphBuilder {
                         body_sql,
                     },
                     RoutineKind::Function => Node::Function {
-                        id: proc_id.clone().normalized(),
+                        id: norm_id,
                         location: SourceLocation {
                             file: file_path.clone(),
                             line: start_line,
@@ -2014,11 +2616,25 @@ impl GraphBuilder {
                         partial: false,
                         body_sql,
                     },
-                };
-                graph.add_node(node)
-            });
-            graph.add_edge(pkg_idx, *proc_idx, Edge::ContainsRoutine);
+                });
+            graph.add_edge(pkg_idx, proc_idx, Edge::ContainsRoutine);
         }
+    }
+
+    fn upsert_routine_node(
+        graph: &mut CodeGraph,
+        proc_index: &mut HashMap<RoutineId, petgraph::graph::NodeIndex>,
+        id: RoutineId,
+        make_node: impl FnOnce() -> Node,
+    ) -> petgraph::graph::NodeIndex {
+        if let Some(&existing) = proc_index.get(&id) {
+            if !matches!(graph[existing], Node::Unresolved { .. }) {
+                return existing;
+            }
+        }
+        let idx = graph.add_node(make_node());
+        proc_index.insert(id, idx);
+        idx
     }
 
     // ── Pass 2: Create all SQL edges + table access ─────────────
@@ -2327,11 +2943,13 @@ impl GraphBuilder {
             HashSet<(petgraph::graph::NodeIndex, AnchorDedupKey)>,
         > = HashMap::new();
 
+        let known_types: HashSet<String> = type_index.keys().cloned().collect();
+        let mut extractor = TypeSequenceRefExtractor::new(known_types);
+
         for file in files {
             let file_arc: Arc<PathBuf> = Arc::new(file.path.clone());
             for info in &file.statements {
-                let known_types: HashSet<String> = type_index.keys().cloned().collect();
-                let mut extractor = TypeSequenceRefExtractor::new(known_types);
+                extractor.reset();
 
                 match &info.statement {
                     Statement::CreateProcedure(p) => {
@@ -2565,6 +3183,7 @@ impl GraphBuilder {
             None
         };
         let known_types: HashSet<String> = type_index.keys().cloned().collect();
+        let mut extractor = TypeSequenceRefExtractor::new(known_types);
 
         // Package-level cursor names guard %ROWTYPE anchors for package-level
         // variables below, and are injected into every member routine's
@@ -2730,7 +3349,7 @@ impl GraphBuilder {
                 continue;
             };
 
-            let mut extractor = TypeSequenceRefExtractor::new(known_types.clone());
+            extractor.reset();
             extractor.current_context = proc_id.to_string();
             walk_pl_block(&mut extractor, block);
 
@@ -3292,14 +3911,12 @@ impl GraphBuilder {
     }
 
     #[cfg(feature = "jsp")]
-    pub(crate) fn add_ibatis_structured_variants(
+    pub(crate) fn append_ibatis_structured_variants(
         structured_files: &[crate::parser::ibatis_loader::IbatisStructuredFile],
         mapper_index: &HashMap<String, petgraph::graph::NodeIndex>,
-        _source_paths: &[PathBuf],
-    ) -> HashMap<String, Vec<String>> {
+        variant_map: &mut HashMap<String, Vec<String>>,
+    ) {
         use ogsql_parser::ibatis::{ExpandConfig, IfExpandStrategy, PlaceholderStrategy};
-
-        let mut variant_map: HashMap<String, Vec<String>> = HashMap::new();
 
         let config = ExpandConfig {
             max_depth: 8,
@@ -3335,8 +3952,6 @@ impl GraphBuilder {
                 }
             }
         }
-
-        variant_map
     }
 
     #[cfg(feature = "java")]
@@ -3688,7 +4303,7 @@ impl GraphBuilder {
                 None => crate::parser::ColumnAccessExtractor::new(),
             };
             walk_statement(&mut column_extractor, &info.statement);
-            let column_analysis = column_extractor.finish();
+            let mut column_analysis = column_extractor.finish();
             let has_column_data = !column_analysis.column_refs.is_empty()
                 || !column_analysis.join_conditions.is_empty()
                 || !column_analysis.hard_filters.is_empty()
@@ -3697,6 +4312,11 @@ impl GraphBuilder {
                 || !column_analysis.update_columns.is_empty()
                 || !column_analysis.select_into.is_empty()
                 || !column_analysis.column_mappings.is_empty();
+
+            // Strip fields that no graph consumer (`columns`, `lineage`, `mcp`, `serve`)
+            // reads from `Edge::TableAccess` before cloning across multi-table edges.
+            column_analysis.column_refs.clear();
+            column_analysis.alias_map.clear();
 
             // Tables the statement's column analysis resolves to (issue #147): the
             // cursor/FETCH chain and record variables feed this statement's values from
@@ -3717,6 +4337,8 @@ impl GraphBuilder {
                     }
                 }
             }
+
+            let mut read_only_template: Option<crate::parser::ColumnAnalysis> = None;
 
             for access in &extractor.accesses {
                 let key = if access.schema.is_none() && owner_schema.is_some() {
@@ -3779,19 +4401,30 @@ impl GraphBuilder {
                             line: info.start_line,
                         },
                         column_analysis: if has_column_data || !read_tables.is_empty() {
-                            // Column mappings describe how the *written* table's
-                            // columns are produced. Attaching them to every read edge
-                            // of the statement duplicates them (one per source table)
-                            // and bloats the store for no benefit; the lineage walk
-                            // only needs them on the write edge.
-                            let mut ca = column_analysis.clone();
-                            if !access.modes.contains(AccessMode::Write) {
-                                ca.column_mappings.clear();
-                            }
+                            // Column mappings, insert_columns, and update_columns describe
+                            // the *written* target table. Build a read-only template once
+                            // per statement so read edges omit write-only payloads while
+                            // retaining statement-level joins/filters/read_tables.
+                            let mut ca = if access.modes.contains(AccessMode::Write) {
+                                column_analysis.clone()
+                            } else {
+                                read_only_template
+                                    .get_or_insert_with(|| crate::parser::ColumnAnalysis {
+                                        join_conditions: column_analysis.join_conditions.clone(),
+                                        hard_filters: column_analysis.hard_filters.clone(),
+                                        enum_mappings: column_analysis.enum_mappings.clone(),
+                                        select_into: column_analysis.select_into.clone(),
+                                        cross_table_equalities: column_analysis
+                                            .cross_table_equalities
+                                            .clone(),
+                                        ..Default::default()
+                                    })
+                                    .clone()
+                            };
                             ca.read_tables = Some(read_tables);
-                            Some(Box::new(ca))
+                            crate::graph::ColumnDataSlot::Inline(Box::new(ca))
                         } else {
-                            None
+                            crate::graph::ColumnDataSlot::Empty
                         },
                     },
                 );
@@ -3805,9 +4438,10 @@ impl GraphBuilder {
     pub(crate) fn add_jsp_nodes_from_parsed(
         jsp_results: &[crate::parser::jsp_loader::JspFileResult],
         ctx: &mut GraphBuildContext,
-    ) {
+    ) -> Vec<petgraph::graph::NodeIndex> {
         use crate::parser::jsp_loader::infer_kind;
 
+        let mut page_indices = Vec::with_capacity(jsp_results.len());
         for file_result in jsp_results {
             let jsp_path: Arc<PathBuf> = Arc::new(file_result.file.clone());
 
@@ -3818,6 +4452,7 @@ impl GraphBuilder {
                 url_pattern: None,
             };
             let page_idx = ctx.graph.add_node(page_node);
+            page_indices.push(page_idx);
 
             let mut seen_sql: HashSet<String> = HashSet::new();
             for extraction in &file_result.extractions {
@@ -3937,6 +4572,7 @@ impl GraphBuilder {
                 );
             }
         }
+        page_indices
     }
 
     fn dedup_table_view_nodes(graph: &mut CodeGraph) {
@@ -4045,35 +4681,26 @@ impl GraphBuilder {
         // swap_remove semantics — removing a node invalidates any cached
         // NodeIndex that pointed to the old last slot. Doing all rewiring
         // first (without removals) keeps every index in `merges` valid.
+        use petgraph::visit::EdgeRef;
         for &(from_idx, into_idx) in &merges {
             // Skip if the target is no longer present (shouldn't happen
             // before removal, but guard defensively).
             if graph.node_weight(from_idx).is_none() || graph.node_weight(into_idx).is_none() {
                 continue;
             }
-            let sources: Vec<_> = graph
-                .neighbors_directed(from_idx, petgraph::Direction::Incoming)
+            let incoming: Vec<_> = graph
+                .edges_directed(from_idx, petgraph::Direction::Incoming)
+                .map(|e| (e.source(), e.weight().clone()))
                 .collect();
-            for src in sources {
-                let weights: Vec<_> = graph
-                    .edges_connecting(src, from_idx)
-                    .map(|e| e.weight().clone())
-                    .collect();
-                for weight in weights {
-                    graph.add_edge(src, into_idx, weight);
-                }
+            for (src, weight) in incoming {
+                graph.add_edge(src, into_idx, weight);
             }
-            let targets: Vec<_> = graph
-                .neighbors_directed(from_idx, petgraph::Direction::Outgoing)
+            let outgoing: Vec<_> = graph
+                .edges_directed(from_idx, petgraph::Direction::Outgoing)
+                .map(|e| (e.target(), e.weight().clone()))
                 .collect();
-            for dst in targets {
-                let weights: Vec<_> = graph
-                    .edges_connecting(from_idx, dst)
-                    .map(|e| e.weight().clone())
-                    .collect();
-                for weight in weights {
-                    graph.add_edge(into_idx, dst, weight);
-                }
+            for (dst, weight) in outgoing {
+                graph.add_edge(into_idx, dst, weight);
             }
         }
 
@@ -4095,19 +4722,73 @@ impl GraphBuilder {
         }
     }
 
-    /// Append items from `src` to `dst` that are not already present in `dst`
-    /// (order-preserving, `Hash + Eq` dedup), used by `merge_table_access_edges`
-    /// to union `ColumnAnalysis` diagnostic fields across merged edges (issue #165).
-    fn union_dedup_vec<T: Clone + std::hash::Hash + Eq>(dst: &mut Vec<T>, src: &[T]) {
-        let mut seen: std::collections::HashSet<T> = dst.iter().cloned().collect();
+    /// Append items from `src` to `dst` that are not already in `seen`
+    /// (order-preserving, O(1) amortized per item).
+    fn extend_unique_with_set<T: Clone + std::hash::Hash + Eq>(
+        dst: &mut Vec<T>,
+        seen: &mut HashSet<T>,
+        src: &[T],
+    ) {
         for item in src {
-            if seen.insert(item.clone()) {
+            if !seen.contains(item) {
+                seen.insert(item.clone());
                 dst.push(item.clone());
             }
         }
     }
 
-    fn merge_table_access_edges(graph: &mut CodeGraph) {
+    /// Union the per-statement `ColumnAnalysis` of duplicate `TableAccess` edges sharing a
+    /// `(src, dst, flow_kind)` key.
+    ///
+    /// `hydrate` reconstructs a `Stored` operand's full analysis from its slot (4c-2 build-time
+    /// spill), grafting `read_tables` back so the #147 tri-state survives. It takes the slot —
+    /// not an edge index — because the production provider reads the spill file and the carried
+    /// base container, both reachable from the slot's `SidecarRef`, while the caller holds
+    /// `&mut graph`. `Inline` operands never invoke it; a build that has not spilled yet passes
+    /// a provider returning `None` and the union reads the inline slots.
+    fn merge_table_access_edges(
+        graph: &mut CodeGraph,
+        hydrate: &dyn Fn(&ColumnDataSlot) -> Option<crate::parser::ColumnAnalysis>,
+    ) {
+        use crate::parser::{
+            ColumnAnalysis, ColumnMapping, ColumnRef, CrossTableEquality, EnumMapping, HardFilter,
+            InsertColumnInfo, JoinCondition, SelectIntoMapping, UpdateColumnInfo,
+        };
+        use std::borrow::Cow;
+
+        struct ColumnAnalysisMergeSets {
+            column_mappings: HashSet<ColumnMapping>,
+            read_tables: Option<HashSet<String>>,
+            join_conditions: HashSet<JoinCondition>,
+            cross_table_equalities: HashSet<CrossTableEquality>,
+            hard_filters: HashSet<HardFilter>,
+            enum_mappings: HashSet<EnumMapping>,
+            select_into: HashSet<SelectIntoMapping>,
+            insert_columns: HashSet<InsertColumnInfo>,
+            update_columns: HashSet<UpdateColumnInfo>,
+            column_refs: HashSet<ColumnRef>,
+        }
+
+        impl ColumnAnalysisMergeSets {
+            fn from_analysis(ca: &ColumnAnalysis) -> Self {
+                Self {
+                    column_mappings: ca.column_mappings.iter().cloned().collect(),
+                    read_tables: ca
+                        .read_tables
+                        .as_ref()
+                        .map(|rt| rt.iter().cloned().collect()),
+                    join_conditions: ca.join_conditions.iter().cloned().collect(),
+                    cross_table_equalities: ca.cross_table_equalities.iter().cloned().collect(),
+                    hard_filters: ca.hard_filters.iter().cloned().collect(),
+                    enum_mappings: ca.enum_mappings.iter().cloned().collect(),
+                    select_into: ca.select_into.iter().cloned().collect(),
+                    insert_columns: ca.insert_columns.iter().cloned().collect(),
+                    update_columns: ca.update_columns.iter().cloned().collect(),
+                    column_refs: ca.column_refs.iter().cloned().collect(),
+                }
+            }
+        }
+
         let mut merge_targets: HashMap<
             (
                 petgraph::graph::NodeIndex,
@@ -4138,10 +4819,21 @@ impl GraphBuilder {
                 ..
             } = &graph[keep]
             {
-                (*modes, write_kinds.clone(), column_analysis.clone())
+                (
+                    *modes,
+                    write_kinds.clone(),
+                    match column_analysis {
+                        ColumnDataSlot::Inline(a) => Some(Box::new((**a).clone())),
+                        ColumnDataSlot::Stored { .. } => hydrate(column_analysis).map(Box::new),
+                        ColumnDataSlot::Empty => None,
+                    },
+                )
             } else {
                 continue;
             };
+            // Lazily allocated once per merge group only when at least two edges
+            // carry a `ColumnAnalysis`, keeping multi-edge merges O(total items).
+            let mut merge_sets: Option<ColumnAnalysisMergeSets> = None;
             for &remove_idx in &edge_indices {
                 if let Edge::TableAccess {
                     modes,
@@ -4162,43 +4854,82 @@ impl GraphBuilder {
                     // alias_map extend (first-wins on key collision), so statements that
                     // write the same table with distinct filters/joins don't lose all but
                     // the first statement's diagnostics.
-                    if let Some(ca) = column_analysis {
+                    let ca = match column_analysis {
+                        ColumnDataSlot::Inline(a) => Some(Cow::Borrowed(&**a)),
+                        ColumnDataSlot::Stored { .. } => hydrate(column_analysis).map(Cow::Owned),
+                        ColumnDataSlot::Empty => None,
+                    };
+                    if let Some(ca) = ca {
                         match &mut merged_col {
                             Some(m) => {
-                                for mp in &ca.column_mappings {
-                                    if !m.column_mappings.contains(mp) {
-                                        m.column_mappings.push(mp.clone());
-                                    }
-                                }
+                                let sets = merge_sets.get_or_insert_with(|| {
+                                    ColumnAnalysisMergeSets::from_analysis(m)
+                                });
+                                Self::extend_unique_with_set(
+                                    &mut m.column_mappings,
+                                    &mut sets.column_mappings,
+                                    &ca.column_mappings,
+                                );
                                 match (&ca.read_tables, &mut m.read_tables) {
                                     (Some(rt), Some(m_rt)) => {
-                                        for t in rt {
-                                            if !m_rt.contains(t) {
-                                                m_rt.push(t.clone());
-                                            }
-                                        }
+                                        let seen_rt = sets
+                                            .read_tables
+                                            .get_or_insert_with(|| m_rt.iter().cloned().collect());
+                                        Self::extend_unique_with_set(m_rt, seen_rt, rt);
                                     }
-                                    (Some(rt), None) => m.read_tables = Some(rt.clone()),
+                                    (Some(rt), None) => {
+                                        sets.read_tables = Some(rt.iter().cloned().collect());
+                                        m.read_tables = Some(rt.clone());
+                                    }
                                     _ => {}
                                 }
-                                Self::union_dedup_vec(&mut m.join_conditions, &ca.join_conditions);
-                                Self::union_dedup_vec(
+                                Self::extend_unique_with_set(
+                                    &mut m.join_conditions,
+                                    &mut sets.join_conditions,
+                                    &ca.join_conditions,
+                                );
+                                Self::extend_unique_with_set(
                                     &mut m.cross_table_equalities,
+                                    &mut sets.cross_table_equalities,
                                     &ca.cross_table_equalities,
                                 );
-                                Self::union_dedup_vec(&mut m.hard_filters, &ca.hard_filters);
-                                Self::union_dedup_vec(&mut m.enum_mappings, &ca.enum_mappings);
-                                Self::union_dedup_vec(&mut m.select_into, &ca.select_into);
-                                Self::union_dedup_vec(&mut m.insert_columns, &ca.insert_columns);
-                                Self::union_dedup_vec(&mut m.update_columns, &ca.update_columns);
-                                Self::union_dedup_vec(&mut m.column_refs, &ca.column_refs);
+                                Self::extend_unique_with_set(
+                                    &mut m.hard_filters,
+                                    &mut sets.hard_filters,
+                                    &ca.hard_filters,
+                                );
+                                Self::extend_unique_with_set(
+                                    &mut m.enum_mappings,
+                                    &mut sets.enum_mappings,
+                                    &ca.enum_mappings,
+                                );
+                                Self::extend_unique_with_set(
+                                    &mut m.select_into,
+                                    &mut sets.select_into,
+                                    &ca.select_into,
+                                );
+                                Self::extend_unique_with_set(
+                                    &mut m.insert_columns,
+                                    &mut sets.insert_columns,
+                                    &ca.insert_columns,
+                                );
+                                Self::extend_unique_with_set(
+                                    &mut m.update_columns,
+                                    &mut sets.update_columns,
+                                    &ca.update_columns,
+                                );
+                                Self::extend_unique_with_set(
+                                    &mut m.column_refs,
+                                    &mut sets.column_refs,
+                                    &ca.column_refs,
+                                );
                                 for (alias, table) in &ca.alias_map {
                                     m.alias_map
                                         .entry(alias.clone())
                                         .or_insert_with(|| table.clone());
                                 }
                             }
-                            None => merged_col = Some(ca.clone()),
+                            None => merged_col = Some(Box::new(ca.into_owned())),
                         }
                     }
                 }
@@ -4212,7 +4943,7 @@ impl GraphBuilder {
             {
                 *modes = merged_modes;
                 *write_kinds = merged_kinds;
-                *column_analysis = merged_col;
+                *column_analysis = merged_col.into();
             }
             edges_to_remove.extend(edge_indices);
         }
@@ -4235,7 +4966,6 @@ impl GraphBuilder {
     /// (PlVariable, BinaryOp, FunctionCall, Literal) or a known non-routine pattern
     /// (SELF.xxx, collection methods .EXTEND/.TRIM/.DELETE, system packages).
     fn resolve_unresolved_nodes(graph: &mut CodeGraph) {
-        // ── Build comprehensive resolution indexes ──
         let mut lower_qualified: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
         let mut bare_name_lower: HashMap<String, Vec<petgraph::graph::NodeIndex>> = HashMap::new();
         let mut bare_name_schemas: HashMap<
@@ -4244,7 +4974,48 @@ impl GraphBuilder {
         > = HashMap::new();
         let mut pkg_member_lower: HashMap<(String, String), petgraph::graph::NodeIndex> =
             HashMap::new();
+        Self::index_routine_lookup_targets(
+            graph,
+            &mut lower_qualified,
+            &mut bare_name_lower,
+            &mut bare_name_schemas,
+            &mut pkg_member_lower,
+        );
+        Self::resolve_via(
+            graph,
+            &MapLookup {
+                lower_qualified: &lower_qualified,
+                bare_name_lower: &bare_name_lower,
+                bare_name_schemas: &bare_name_schemas,
+                pkg_member_lower: &pkg_member_lower,
+            },
+        );
+    }
 
+    /// 5a-3 (issue #202 Tier 4): the same resolve pass as
+    /// [`Self::resolve_unresolved_nodes`], but the four survivor indexes live in
+    /// disk-resident sorted runs built on `temp_base`
+    /// ([`crate::graph::runmerge`]) instead of four RAM hash maps. Returns the
+    /// build bill for the `stage=shard_resolve` ledger line; the run files are
+    /// removed when the internal `RunLookup` drops.
+    pub(crate) fn resolve_unresolved_nodes_runs(
+        graph: &mut CodeGraph,
+        temp_base: &std::path::Path,
+        run_cap: usize,
+    ) -> crate::error::Result<ResolveRunStats> {
+        let lookup = RunLookup::from_graph(graph, temp_base, run_cap)?;
+        let stats = lookup.stats();
+        Self::resolve_via(graph, &lookup);
+        Ok(stats)
+    }
+
+    fn index_routine_lookup_targets(
+        graph: &CodeGraph,
+        lower_qualified: &mut HashMap<String, petgraph::graph::NodeIndex>,
+        bare_name_lower: &mut HashMap<String, Vec<petgraph::graph::NodeIndex>>,
+        bare_name_schemas: &mut HashMap<String, Vec<(Option<String>, petgraph::graph::NodeIndex)>>,
+        pkg_member_lower: &mut HashMap<(String, String), petgraph::graph::NodeIndex>,
+    ) {
         for idx in graph.node_indices() {
             let routine_id = match &graph[idx] {
                 Node::Procedure { id, .. } | Node::Function { id, .. } => id,
@@ -4280,36 +5051,43 @@ impl GraphBuilder {
                 }
             }
         }
+    }
 
+    /// Shared resolve engine: identical decisions for every [`RoutineLookup`]
+    /// backend, so a twin run of the maps and runs backends must produce a
+    /// byte-identical graph (issue #202 5a-3 twin red-line).
+    fn resolve_via(graph: &mut CodeGraph, lookup: &dyn RoutineLookup) {
         // ── Collect unresolved nodes ──
-        let unresolved: Vec<(petgraph::graph::NodeIndex, String, String)> = graph
+        let unresolved: Vec<petgraph::graph::NodeIndex> = graph
             .node_indices()
-            .filter_map(|idx| match &graph[idx] {
-                Node::Unresolved { raw_expr, context } => {
-                    Some((idx, (**raw_expr).clone(), (**context).clone()))
-                }
-                _ => None,
-            })
+            .filter(|idx| matches!(&graph[*idx], Node::Unresolved { .. }))
             .collect();
 
         let mut to_remove: Vec<petgraph::graph::NodeIndex> = Vec::new();
         let mut resolved_count: usize = 0;
         let mut noise_count: usize = 0;
+        let mut candidate_index: Option<RoutineCandidateIndex> = None;
+        let mut survivor_nearest_emitted: usize = 0;
+        let mut survivor_nearest_omitted: usize = 0;
 
-        for (unres_idx, raw_expr, _context) in &unresolved {
-            if let Some(rule) = noise_rule(raw_expr) {
+        for &unres_idx in &unresolved {
+            let raw_expr: String = match &graph[unres_idx] {
+                Node::Unresolved { raw_expr, .. } => (**raw_expr).clone(),
+                _ => continue,
+            };
+            if let Some(rule) = noise_rule(&raw_expr) {
                 crate::parse_log::info(
                     "(post-pass)",
                     &format!("noise-filtered '{}' (rule: {})", raw_expr, rule),
                 );
                 noise_count += 1;
-                to_remove.push(*unres_idx);
+                to_remove.push(unres_idx);
                 continue;
             }
 
             // ── Collect caller schemas from incoming edges for disambiguation ──
             let caller_schemas: Vec<Option<String>> = graph
-                .neighbors_directed(*unres_idx, petgraph::Direction::Incoming)
+                .neighbors_directed(unres_idx, petgraph::Direction::Incoming)
                 .filter_map(|src| match &graph[src] {
                     Node::Procedure { id, .. } | Node::Function { id, .. } => {
                         Some(id.schema.as_ref().map(|s| s.to_lowercase()))
@@ -4319,30 +5097,24 @@ impl GraphBuilder {
                 .collect();
 
             // ── Try to resolve ──
-            match try_resolve_routine(
-                raw_expr,
-                &lower_qualified,
-                &bare_name_lower,
-                &bare_name_schemas,
-                &pkg_member_lower,
-                &caller_schemas,
-            ) {
+            match try_resolve_via(&raw_expr, lookup, &caller_schemas) {
                 ResolveOutcome::Resolved(target_idx, strategy) => {
-                    if target_idx == *unres_idx {
+                    if target_idx == unres_idx {
                         continue; // shouldn't happen, but guard
                     }
 
-                    // Collect source nodes with their schemas for per-edge logic.
-                    let sources: Vec<(petgraph::graph::NodeIndex, Option<String>)> = graph
-                        .neighbors_directed(*unres_idx, petgraph::Direction::Incoming)
-                        .map(|src| {
+                    use petgraph::visit::EdgeRef;
+                    let incoming: Vec<(petgraph::graph::NodeIndex, Option<String>, Edge)> = graph
+                        .edges_directed(unres_idx, petgraph::Direction::Incoming)
+                        .map(|e| {
+                            let src = e.source();
                             let schema = match &graph[src] {
                                 Node::Procedure { id, .. } | Node::Function { id, .. } => {
                                     id.schema.as_ref().map(|s| s.to_lowercase())
                                 }
                                 _ => None,
                             };
-                            (src, schema)
+                            (src, schema, e.weight().clone())
                         })
                         .collect();
 
@@ -4352,22 +5124,17 @@ impl GraphBuilder {
                     // same target (caller-independent strategies are correct for all).
                     // Only count non-None schemas (Proc/Function callers); non-Proc
                     // callers such as Trigger/Package bodies don't carry schema context.
-                    let distinct_schemas: std::collections::HashSet<&str> =
-                        sources.iter().filter_map(|(_, s)| s.as_deref()).collect();
+                    let distinct_schemas: std::collections::HashSet<&str> = incoming
+                        .iter()
+                        .filter_map(|(_, s, _)| s.as_deref())
+                        .collect();
                     let needs_per_edge =
                         strategy == ResolutionStrategy::CallerSchema && distinct_schemas.len() > 1;
 
-                    for (src, src_schema) in &sources {
+                    for (src, src_schema, weight) in incoming {
                         let edge_target = if needs_per_edge {
-                            let single_schema: Vec<Option<String>> = vec![src_schema.clone()];
-                            match try_resolve_routine(
-                                raw_expr,
-                                &lower_qualified,
-                                &bare_name_lower,
-                                &bare_name_schemas,
-                                &pkg_member_lower,
-                                &single_schema,
-                            ) {
+                            let single_schema: Vec<Option<String>> = vec![src_schema];
+                            match try_resolve_via(&raw_expr, lookup, &single_schema) {
                                 ResolveOutcome::Resolved(idx, _) => idx,
                                 ResolveOutcome::Miss(_) => target_idx,
                             }
@@ -4375,27 +5142,41 @@ impl GraphBuilder {
                             target_idx
                         };
 
-                        let weights: Vec<_> = graph
-                            .edges_connecting(*src, *unres_idx)
-                            .map(|e| e.weight().clone())
-                            .collect();
-                        for weight in weights {
-                            graph.add_edge(*src, edge_target, weight);
-                        }
+                        graph.add_edge(src, edge_target, weight);
                     }
-                    to_remove.push(*unres_idx);
+                    to_remove.push(unres_idx);
                     resolved_count += 1;
                 }
                 ResolveOutcome::Miss(trace) => {
-                    let nearest =
-                        nearest_routine_candidates(raw_expr, &lower_qualified, graph, 3, 3);
-                    let formatted = format_survivor_diagnostic(raw_expr, &trace, &nearest);
+                    let formatted = if survivor_nearest_emitted < MAX_SURVIVOR_NEAREST_DIAGNOSTICS {
+                        let index = candidate_index.get_or_insert_with(|| {
+                            RoutineCandidateIndex::build_from_targets(
+                                &lookup.qualified_targets(),
+                                graph,
+                            )
+                        });
+                        let nearest = index.nearest(&raw_expr, 3, 3);
+                        survivor_nearest_emitted += 1;
+                        format_survivor_diagnostic(&raw_expr, &trace, &nearest)
+                    } else {
+                        survivor_nearest_omitted += 1;
+                        format_survivor_diagnostic_without_nearest(&raw_expr, &trace)
+                    };
                     crate::parse_log::warn("(post-pass)", &formatted);
                 }
             }
         }
 
         let survivors = unresolved.len() - resolved_count - noise_count;
+        if survivor_nearest_omitted > 0 {
+            crate::parse_log::info(
+                "(post-pass)",
+                &format!(
+                    "nearest-candidate diagnostics capped at {} ({} additional survivors omitted)",
+                    MAX_SURVIVOR_NEAREST_DIAGNOSTICS, survivor_nearest_omitted
+                ),
+            );
+        }
         crate::parse_log::info(
             "(post-pass)",
             &format!(
@@ -4728,21 +5509,11 @@ impl GraphBuilder {
         jsp_files: &[crate::parser::jsp_loader::JspFileResult],
         simple_to_fqn: &HashMap<String, String>,
     ) {
-        let mut method_index: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
-        let mut class_index: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
-        for idx in graph.node_indices() {
-            match &graph[idx] {
-                Node::JavaMethod { ref fqn, .. } => {
-                    method_index.insert(fqn.clone(), idx);
-                }
-                Node::JavaClass { ref fqn, .. } => {
-                    class_index.insert(fqn.clone(), idx);
-                }
-                _ => {}
-            }
+        if jsp_files.is_empty() {
+            return;
         }
+        let bridge = JspJavaBridgeIndex::from_graph(graph);
 
-        // Map file path → JspPage node index
         let mut file_to_jsp: HashMap<PathBuf, petgraph::graph::NodeIndex> = HashMap::new();
         for idx in graph.node_indices() {
             if let Node::JspPage { ref path, .. } = graph[idx] {
@@ -4757,26 +5528,78 @@ impl GraphBuilder {
             let Some(&jsp_idx) = file_to_jsp.get(&jsp_file.file) else {
                 continue;
             };
-            for r in &jsp_file.java_refs {
-                let class_fqn = simple_to_fqn
-                    .get(&r.class_name)
-                    .cloned()
-                    .unwrap_or_else(|| r.class_name.clone());
-                let location = crate::graph::SourceLocation {
-                    file: Arc::new(PathBuf::new()),
-                    line: r.line,
-                };
-                if r.method_name == "<init>" {
-                    // Constructor → edge to JavaClass
-                    if let Some(&class_idx) = class_index.get(&class_fqn) {
-                        graph.add_edge(jsp_idx, class_idx, Edge::CallsJava { location });
-                    }
-                } else {
-                    // Static method call → edge to JavaMethod
-                    let method_fqn = format!("{}.{}", class_fqn, r.method_name);
-                    if let Some(&method_idx) = method_index.get(&method_fqn) {
-                        graph.add_edge(jsp_idx, method_idx, Edge::CallsJava { location });
-                    }
+            bridge.bridge_file(graph, jsp_idx, &jsp_file.java_refs, simple_to_fqn);
+        }
+    }
+}
+
+#[cfg(feature = "jsp")]
+pub(crate) struct JspJavaBridgeIndex {
+    method_index: HashMap<String, petgraph::graph::NodeIndex>,
+    class_index: HashMap<String, petgraph::graph::NodeIndex>,
+}
+
+#[cfg(feature = "jsp")]
+impl JspJavaBridgeIndex {
+    pub(crate) fn from_graph(graph: &CodeGraph) -> Self {
+        let mut method_index: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
+        let mut class_index: HashMap<String, petgraph::graph::NodeIndex> = HashMap::new();
+        for idx in graph.node_indices() {
+            match &graph[idx] {
+                Node::JavaMethod { ref fqn, .. } => {
+                    method_index.insert(fqn.clone(), idx);
+                }
+                Node::JavaClass { ref fqn, .. } => {
+                    class_index.insert(fqn.clone(), idx);
+                }
+                _ => {}
+            }
+        }
+        Self {
+            method_index,
+            class_index,
+        }
+    }
+
+    pub(crate) fn bridge_chunk(
+        &self,
+        graph: &mut CodeGraph,
+        jsp_files: &[crate::parser::jsp_loader::JspFileResult],
+        page_indices: &[petgraph::graph::NodeIndex],
+        simple_to_fqn: &HashMap<String, String>,
+    ) {
+        for (jsp_file, &jsp_idx) in jsp_files.iter().zip(page_indices.iter()) {
+            if jsp_file.java_refs.is_empty() {
+                continue;
+            }
+            self.bridge_file(graph, jsp_idx, &jsp_file.java_refs, simple_to_fqn);
+        }
+    }
+
+    fn bridge_file(
+        &self,
+        graph: &mut CodeGraph,
+        jsp_idx: petgraph::graph::NodeIndex,
+        java_refs: &[crate::parser::jsp_types::JspJavaRef],
+        simple_to_fqn: &HashMap<String, String>,
+    ) {
+        for r in java_refs {
+            let class_fqn = simple_to_fqn
+                .get(&r.class_name)
+                .cloned()
+                .unwrap_or_else(|| r.class_name.clone());
+            let location = crate::graph::SourceLocation {
+                file: Arc::new(PathBuf::new()),
+                line: r.line,
+            };
+            if r.method_name == "<init>" {
+                if let Some(&class_idx) = self.class_index.get(&class_fqn) {
+                    graph.add_edge(jsp_idx, class_idx, Edge::CallsJava { location });
+                }
+            } else {
+                let method_fqn = format!("{}.{}", class_fqn, r.method_name);
+                if let Some(&method_idx) = self.method_index.get(&method_fqn) {
+                    graph.add_edge(jsp_idx, method_idx, Edge::CallsJava { location });
                 }
             }
         }
@@ -4943,12 +5766,197 @@ pub(crate) struct StrategyTrace {
 /// 5. Ambiguous bare name → caller-schema disambiguation
 /// 6. Ambiguous bare name → schema=None (default-schema) preference
 /// 7. Ambiguous bare name → first candidate (best-effort)
+/// Test/compat wrapper over [`try_resolve_via`] with the RAM-map backend.
+#[cfg(test)]
 fn try_resolve_routine(
     raw_name: &str,
     lower_qualified: &HashMap<String, petgraph::graph::NodeIndex>,
     bare_name_lower: &HashMap<String, Vec<petgraph::graph::NodeIndex>>,
     bare_name_schemas: &HashMap<String, Vec<(Option<String>, petgraph::graph::NodeIndex)>>,
     pkg_member_lower: &HashMap<(String, String), petgraph::graph::NodeIndex>,
+    caller_schemas: &[Option<String>],
+) -> ResolveOutcome {
+    try_resolve_via(
+        raw_name,
+        &MapLookup {
+            lower_qualified,
+            bare_name_lower,
+            bare_name_schemas,
+            pkg_member_lower,
+        },
+        caller_schemas,
+    )
+}
+
+/// 5a-3 (issue #202 Tier 4): backend seam for the resolve post-pass. The five
+/// methods mirror the four RAM survivor indexes plus the diagnostic target
+/// list. All keys arrive already lowercased; all returned numbers are petgraph
+/// node indices.
+pub(crate) trait RoutineLookup {
+    /// Strategy 1 key: qualified display name → first-registered routine.
+    fn qualified(&self, key: &str) -> Option<u32>;
+    /// All routines sharing a bare name, ascending by node index (S2/S4 only
+    /// test `len == 1`, order matters solely for determinism).
+    fn bare(&self, key: &str) -> Option<Vec<u32>>;
+    /// `(schema, node)` pairs for a bare name, ascending by node index — S5–S7
+    /// pick the first match in this order, which replicates the RAM map's
+    /// insertion order because nodes are indexed in ascending order.
+    fn bare_schemas(&self, key: &str) -> Option<Vec<(Option<String>, u32)>>;
+    /// Strategy 3 key: `(package_or_schema, member)`, both parts lowercased.
+    fn pkg_member(&self, pkg: &str, name: &str) -> Option<u32>;
+    /// Distinct routine nodes backing nearest-candidate WARN diagnostics.
+    fn qualified_targets(&self) -> Vec<u32>;
+}
+
+/// The pre-5a-3 backend: four in-RAM hash indexes.
+struct MapLookup<'a> {
+    lower_qualified: &'a HashMap<String, petgraph::graph::NodeIndex>,
+    bare_name_lower: &'a HashMap<String, Vec<petgraph::graph::NodeIndex>>,
+    bare_name_schemas: &'a HashMap<String, Vec<(Option<String>, petgraph::graph::NodeIndex)>>,
+    pkg_member_lower: &'a HashMap<(String, String), petgraph::graph::NodeIndex>,
+}
+
+impl RoutineLookup for MapLookup<'_> {
+    fn qualified(&self, key: &str) -> Option<u32> {
+        self.lower_qualified.get(key).map(|i| i.index() as u32)
+    }
+    fn bare(&self, key: &str) -> Option<Vec<u32>> {
+        self.bare_name_lower
+            .get(key)
+            .map(|v| v.iter().map(|i| i.index() as u32).collect())
+    }
+    fn bare_schemas(&self, key: &str) -> Option<Vec<(Option<String>, u32)>> {
+        self.bare_name_schemas.get(key).map(|v| {
+            v.iter()
+                .map(|(s, i)| (s.clone(), i.index() as u32))
+                .collect()
+        })
+    }
+    fn pkg_member(&self, pkg: &str, name: &str) -> Option<u32> {
+        self.pkg_member_lower
+            .get(&(pkg.to_string(), name.to_string()))
+            .map(|i| i.index() as u32)
+    }
+    fn qualified_targets(&self) -> Vec<u32> {
+        self.lower_qualified
+            .values()
+            .map(|i| i.index() as u32)
+            .collect()
+    }
+}
+
+/// Composite key for the package-member run: `pkg \u{1} name`. U+0001 cannot
+/// appear in an identifier, so prefix/split is unambiguous.
+fn pkg_run_key(pkg: &str, name: &str) -> String {
+    format!("{pkg}\u{1}{name}")
+}
+
+/// Default per-run record cap for the run-backed resolve pass: keeps spill
+/// runs small while a real corpus still spills repeatedly, exercising the
+/// external merge.
+pub(crate) const DEFAULT_RESOLVE_RUN_CAP: usize = 4096;
+
+/// 5a-3 backend: the four survivor indexes as disk-resident sorted runs
+/// ([`crate::graph::runmerge`]). `qualified`/`pkg_member` fold duplicate keys
+/// to the smallest value (mirroring the RAM maps' `or_insert`
+/// first-registration-wins over ascending indices); `bare`/`bare_schemas`
+/// keep every entry, ascending by node index. The parent directory of
+/// `temp_base` must already exist; run files are deleted when each
+/// `DiskRunIndex` drops.
+pub(crate) struct RunLookup {
+    qualified: DiskRunIndex,
+    bare: DiskRunIndex,
+    bare_schemas: DiskRunIndex,
+    pkg_member: DiskRunIndex,
+}
+
+impl RunLookup {
+    pub(crate) fn from_graph(
+        graph: &CodeGraph,
+        temp_base: &std::path::Path,
+        run_cap: usize,
+    ) -> crate::error::Result<Self> {
+        let sub = |tag: &str| -> PathBuf {
+            let mut p = temp_base.as_os_str().to_os_string();
+            p.push(format!(".{tag}"));
+            PathBuf::from(p)
+        };
+        let mut qualified = DiskRunBuilder::create(&sub("q"), RunMode::FoldMin, run_cap)?;
+        let mut bare = DiskRunBuilder::create(&sub("b"), RunMode::KeepAll, run_cap)?;
+        let mut bare_schemas = DiskRunBuilder::create(&sub("bs"), RunMode::KeepAll, run_cap)?;
+        let mut pkg_member = DiskRunBuilder::create(&sub("p"), RunMode::FoldMin, run_cap)?;
+        for idx in graph.node_indices() {
+            let routine_id = match &graph[idx] {
+                Node::Procedure { id, .. } | Node::Function { id, .. } => id,
+                _ => continue,
+            };
+            let v = idx.index() as u32;
+            let name_lower = routine_id.name.to_lowercase();
+            qualified.push(routine_id.to_string().to_lowercase(), None, v)?;
+            bare.push(name_lower.clone(), None, v)?;
+            bare_schemas.push(
+                name_lower.clone(),
+                routine_id.schema.as_ref().map(|s| s.to_lowercase()),
+                v,
+            )?;
+            if let Some(ref pkg) = routine_id.package {
+                pkg_member.push(pkg_run_key(&pkg.to_lowercase(), &name_lower), None, v)?;
+            } else if let Some(ref schema) = routine_id.schema {
+                pkg_member.push(pkg_run_key(&schema.to_lowercase(), &name_lower), None, v)?;
+            }
+        }
+        Ok(Self {
+            qualified: qualified.finish()?,
+            bare: bare.finish()?,
+            bare_schemas: bare_schemas.finish()?,
+            pkg_member: pkg_member.finish()?,
+        })
+    }
+
+    pub(crate) fn stats(&self) -> ResolveRunStats {
+        ResolveRunStats {
+            records: self.qualified.records
+                + self.bare.records
+                + self.bare_schemas.records
+                + self.pkg_member.records,
+            spill_runs: self.qualified.runs
+                + self.bare.runs
+                + self.bare_schemas.runs
+                + self.pkg_member.runs,
+        }
+    }
+}
+
+/// Bill of the disk-run construction, for the `stage=shard_resolve` ledger line.
+#[derive(Debug)]
+pub(crate) struct ResolveRunStats {
+    pub records: u64,
+    pub spill_runs: usize,
+}
+
+impl RoutineLookup for RunLookup {
+    fn qualified(&self, key: &str) -> Option<u32> {
+        self.qualified.first(key)
+    }
+    fn bare(&self, key: &str) -> Option<Vec<u32>> {
+        let all = self.bare.all(key);
+        (!all.is_empty()).then(|| all.into_iter().map(|(_, v)| v).collect())
+    }
+    fn bare_schemas(&self, key: &str) -> Option<Vec<(Option<String>, u32)>> {
+        let all = self.bare_schemas.all(key);
+        (!all.is_empty()).then_some(all)
+    }
+    fn pkg_member(&self, pkg: &str, name: &str) -> Option<u32> {
+        self.pkg_member.first(&pkg_run_key(pkg, name))
+    }
+    fn qualified_targets(&self) -> Vec<u32> {
+        self.qualified.values()
+    }
+}
+
+fn try_resolve_via(
+    raw_name: &str,
+    lookup: &dyn RoutineLookup,
     caller_schemas: &[Option<String>],
 ) -> ResolveOutcome {
     let name_lower = raw_name.to_lowercase();
@@ -4971,22 +5979,25 @@ fn try_resolve_routine(
     };
 
     // Strategy 1: Case-insensitive exact match (handles Procedure↔Function implicitly
-    // because lower_qualified is keyed by display string which doesn't include kind)
-    if let Some(&idx) = lower_qualified.get(&name_lower) {
+    // because the qualified index is keyed by display string which doesn't include kind)
+    if let Some(target) = lookup.qualified(&name_lower) {
         trace.s1_hit = true;
-        return ResolveOutcome::Resolved(idx, ResolutionStrategy::ExactQualified);
+        return ResolveOutcome::Resolved(
+            petgraph::graph::NodeIndex::new(target as usize),
+            ResolutionStrategy::ExactQualified,
+        );
     }
 
-    // Strategy 2: If raw_name is "schema.name", try bare name in bare_name_lower
-    // (this handles cases where the schema prefix differs from what's stored)
+    // Strategy 2: If raw_name is "schema.name", try bare name (unique match)
     if let Some(dot_pos) = raw_name.rfind('.') {
         let bare = &raw_name[dot_pos + 1..];
         let bare_lower = bare.to_lowercase();
-
-        // Try case-insensitive bare name (single unambiguous match)
-        if let Some(matches) = bare_name_lower.get(&bare_lower) {
+        if let Some(matches) = lookup.bare(&bare_lower) {
             if matches.len() == 1 {
-                return ResolveOutcome::Resolved(matches[0], ResolutionStrategy::BareNameQualified);
+                return ResolveOutcome::Resolved(
+                    petgraph::graph::NodeIndex::new(matches[0] as usize),
+                    ResolutionStrategy::BareNameQualified,
+                );
             }
         }
     }
@@ -4998,49 +6009,61 @@ fn try_resolve_routine(
         let pkg_part_lower = pkg_part.to_lowercase();
         let name_part_lower = name_part.to_lowercase();
         trace.s3_lookup = Some((pkg_part_lower.clone(), name_part_lower.clone()));
-        if let Some(&idx) = pkg_member_lower.get(&(pkg_part_lower, name_part_lower)) {
+        if let Some(target) = lookup.pkg_member(&pkg_part_lower, &name_part_lower) {
             trace.s3_hit = true;
-            return ResolveOutcome::Resolved(idx, ResolutionStrategy::SchemaAsPackage);
+            return ResolveOutcome::Resolved(
+                petgraph::graph::NodeIndex::new(target as usize),
+                ResolutionStrategy::SchemaAsPackage,
+            );
         }
     }
 
     // Strategy 4: Unqualified bare name — single unambiguous match
     if !raw_name.contains('.') {
-        if let Some(matches) = bare_name_lower.get(&name_lower) {
+        if let Some(matches) = lookup.bare(&name_lower) {
             if matches.len() == 1 {
-                return ResolveOutcome::Resolved(matches[0], ResolutionStrategy::SingleBareName);
+                return ResolveOutcome::Resolved(
+                    petgraph::graph::NodeIndex::new(matches[0] as usize),
+                    ResolutionStrategy::SingleBareName,
+                );
             }
         }
     }
 
     // Strategy 5–7: Ambiguous bare-name disambiguation.
-    // Extract the bare name to search (handles both qualified and unqualified raw_name).
     let bare_lookup = raw_name
         .rsplit_once('.')
         .map(|(_, bare)| bare.to_lowercase())
         .unwrap_or_else(|| name_lower.clone());
 
-    if let Some(candidates) = bare_name_schemas.get(&bare_lookup) {
+    if let Some(candidates) = lookup.bare_schemas(&bare_lookup) {
         if candidates.len() > 1 {
             // Strategy 5: Prefer candidate in the caller's schema.
             for caller_schema in caller_schemas.iter().flatten() {
-                if let Some(&(_, idx)) = candidates
+                if let Some(&(_, target)) = candidates
                     .iter()
                     .find(|(s, _)| s.as_deref() == Some(caller_schema.as_str()))
                 {
-                    return ResolveOutcome::Resolved(idx, ResolutionStrategy::CallerSchema);
+                    return ResolveOutcome::Resolved(
+                        petgraph::graph::NodeIndex::new(target as usize),
+                        ResolutionStrategy::CallerSchema,
+                    );
                 }
             }
 
             // Strategy 6: No caller-schema match — prefer schema=None (default schema).
-            if let Some(&(_, idx)) = candidates.iter().find(|(s, _)| s.is_none()) {
-                return ResolveOutcome::Resolved(idx, ResolutionStrategy::DefaultSchema);
+            if let Some(&(_, target)) = candidates.iter().find(|(s, _)| s.is_none()) {
+                return ResolveOutcome::Resolved(
+                    petgraph::graph::NodeIndex::new(target as usize),
+                    ResolutionStrategy::DefaultSchema,
+                );
             }
 
             // Strategy 7: Truly ambiguous — best-effort: pick first candidate.
-            // For a static code graph this is better than leaving an Unresolved node,
-            // because the user gets a starting point for investigation.
-            return ResolveOutcome::Resolved(candidates[0].1, ResolutionStrategy::Ambiguous);
+            return ResolveOutcome::Resolved(
+                petgraph::graph::NodeIndex::new(candidates[0].1 as usize),
+                ResolutionStrategy::Ambiguous,
+            );
         }
     }
 
@@ -5050,6 +6073,7 @@ fn try_resolve_routine(
 /// Standard Levenshtein edit distance (case-sensitive).
 ///
 /// Uses O(min(m,n)) memory with a two-row DP table.
+#[cfg(test)]
 fn levenshtein(a: &str, b: &str) -> usize {
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
@@ -5103,11 +6127,141 @@ fn unresolved_creation_suffix(
     out
 }
 
+/// Cap per-run nearest-candidate edit-distance diagnostics in `resolve_unresolved_nodes`
+/// so large corpora with many external/missing targets stay bounded instead of spinning
+/// O(survivors * routines) on a single core (issue #202).
+const MAX_SURVIVOR_NEAREST_DIAGNOSTICS: usize = 100;
+
+/// Bounded Levenshtein edit distance reusing caller-owned DP buffers.
+/// Returns `None` early as soon as the edit distance is guaranteed to exceed `max_distance`.
+fn levenshtein_bounded(
+    a_chars: &[char],
+    b_chars: &[char],
+    max_distance: usize,
+    prev: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> Option<usize> {
+    let a_len = a_chars.len();
+    let b_len = b_chars.len();
+    if a_len.abs_diff(b_len) > max_distance {
+        return None;
+    }
+    if a_len == 0 {
+        return Some(b_len);
+    }
+    if b_len == 0 {
+        return Some(a_len);
+    }
+
+    prev.clear();
+    prev.extend(0..=b_len);
+    curr.clear();
+    curr.resize(b_len + 1, 0);
+
+    for i in 1..=a_len {
+        curr[0] = i;
+        let mut row_min = i;
+        let a_ch = a_chars[i - 1];
+        for j in 1..=b_len {
+            let cost = usize::from(a_ch != b_chars[j - 1]);
+            let val = (curr[j - 1] + 1).min(prev[j] + 1).min(prev[j - 1] + cost);
+            curr[j] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_distance {
+            return None;
+        }
+        std::mem::swap(prev, curr);
+    }
+
+    let dist = prev[b_len];
+    (dist <= max_distance).then_some(dist)
+}
+
+/// Pre-lowercased, length-bucketed index of routine bare names for fast
+/// bounded edit-distance candidate lookup.
+struct RoutineCandidateIndex {
+    by_len: HashMap<usize, Vec<(Vec<char>, RoutineId)>>,
+}
+
+impl RoutineCandidateIndex {
+    #[cfg(test)]
+    fn build(
+        lower_qualified: &HashMap<String, petgraph::graph::NodeIndex>,
+        graph: &CodeGraph,
+    ) -> Self {
+        let targets: Vec<u32> = lower_qualified.values().map(|i| i.index() as u32).collect();
+        Self::build_from_targets(&targets, graph)
+    }
+
+    fn build_from_targets(targets: &[u32], graph: &CodeGraph) -> Self {
+        let mut by_len: HashMap<usize, Vec<(Vec<char>, RoutineId)>> = HashMap::new();
+        for &target in targets {
+            let idx = petgraph::graph::NodeIndex::new(target as usize);
+            let routine_id = match &graph[idx] {
+                Node::Procedure { id, .. } | Node::Function { id, .. } => id,
+                _ => continue,
+            };
+            let chars: Vec<char> = routine_id.name.to_lowercase().chars().collect();
+            by_len
+                .entry(chars.len())
+                .or_default()
+                .push((chars, routine_id.clone()));
+        }
+        Self { by_len }
+    }
+
+    fn nearest(
+        &self,
+        raw_name: &str,
+        max_distance: usize,
+        limit: usize,
+    ) -> Vec<(usize, RoutineId)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let bare_chars: Vec<char> = raw_name
+            .rsplit_once('.')
+            .map(|(_, b)| b)
+            .unwrap_or(raw_name)
+            .to_lowercase()
+            .chars()
+            .collect();
+        let bare_len = bare_chars.len();
+        let min_len = bare_len.saturating_sub(max_distance);
+        let max_len = bare_len.saturating_add(max_distance);
+
+        let mut candidates: Vec<(usize, RoutineId)> = Vec::new();
+        let mut prev = Vec::with_capacity(max_len + 1);
+        let mut curr = Vec::with_capacity(max_len + 1);
+
+        for len in min_len..=max_len {
+            let Some(bucket) = self.by_len.get(&len) else {
+                continue;
+            };
+            for (name_chars, routine_id) in bucket {
+                if let Some(dist) =
+                    levenshtein_bounded(&bare_chars, name_chars, max_distance, &mut prev, &mut curr)
+                {
+                    candidates.push((dist, routine_id.clone()));
+                }
+            }
+        }
+
+        candidates.sort_by_key(|(dist, _)| *dist);
+        candidates.truncate(limit);
+        candidates
+    }
+}
+
 /// Find nearest routine candidates by Levenshtein distance on the bare name.
 ///
 /// Extracts the bare (unqualified) part of `raw_name` and compares it
 /// against each routine's `name` field (lowercased). Returns up to `limit`
 /// candidates within `max_distance`, sorted by ascending distance.
+#[cfg(test)]
 fn nearest_routine_candidates(
     raw_name: &str,
     lower_qualified: &HashMap<String, petgraph::graph::NodeIndex>,
@@ -5115,32 +6269,34 @@ fn nearest_routine_candidates(
     max_distance: usize,
     limit: usize,
 ) -> Vec<(usize, RoutineId)> {
-    let bare = raw_name
-        .rsplit_once('.')
-        .map(|(_, b)| b)
-        .unwrap_or(raw_name)
-        .to_lowercase();
+    RoutineCandidateIndex::build(lower_qualified, graph).nearest(raw_name, max_distance, limit)
+}
 
-    let mut candidates: Vec<(usize, RoutineId)> = lower_qualified
-        .iter()
-        .filter_map(|(_key, &idx)| {
-            let routine_id = match &graph[idx] {
-                Node::Procedure { id, .. } | Node::Function { id, .. } => id,
-                _ => return None,
-            };
-            let name_lower = routine_id.name.to_lowercase();
-            let dist = levenshtein(&bare, &name_lower);
-            if dist <= max_distance {
-                Some((dist, routine_id.clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
+fn format_survivor_trace_lines(raw_expr: &str, trace: &StrategyTrace) -> Vec<String> {
+    let mut lines = Vec::with_capacity(5);
+    lines.push(format!(
+        "unresolved(post-pass): '{}' survived resolution",
+        raw_expr
+    ));
+    lines.push(format!(
+        "  parsed = {{schema:{:?}, package:None, name:{:?}}}",
+        trace.parsed_schema, trace.parsed_name,
+    ));
+    lines.push(format!(
+        "  S1 lower_qualified['{}'] -> miss",
+        trace.s1_qualified_key
+    ));
+    if let Some((ref pkg, ref name)) = trace.s3_lookup {
+        lines.push(format!(
+            "  S3 pkg_member_lower[('{}','{}')] -> miss",
+            pkg, name
+        ));
+    }
+    lines
+}
 
-    candidates.sort_by_key(|(dist, _)| *dist);
-    candidates.truncate(limit);
-    candidates
+fn format_survivor_diagnostic_without_nearest(raw_expr: &str, trace: &StrategyTrace) -> String {
+    format_survivor_trace_lines(raw_expr, trace).join("\n")
 }
 
 /// Format a rich survivor diagnostic string for logging.
@@ -5152,33 +6308,7 @@ fn format_survivor_diagnostic(
     trace: &StrategyTrace,
     nearest: &[(usize, RoutineId)],
 ) -> String {
-    let mut lines = Vec::new();
-
-    // First line: header
-    lines.push(format!(
-        "unresolved(post-pass): '{}' survived resolution",
-        raw_expr
-    ));
-
-    // Parsed expression breakdown
-    lines.push(format!(
-        "  parsed = {{schema:{:?}, package:None, name:{:?}}}",
-        trace.parsed_schema, trace.parsed_name,
-    ));
-
-    // Strategy 1
-    lines.push(format!(
-        "  S1 lower_qualified['{}'] -> miss",
-        trace.s1_qualified_key
-    ));
-
-    // Strategy 3 (only when raw_name had a dot)
-    if let Some((ref pkg, ref name)) = trace.s3_lookup {
-        lines.push(format!(
-            "  S3 pkg_member_lower[('{}','{}')] -> miss",
-            pkg, name
-        ));
-    }
+    let mut lines = format_survivor_trace_lines(raw_expr, trace);
 
     // Nearest candidates by edit distance
     if nearest.is_empty() {
@@ -5575,7 +6705,7 @@ mod tests {
                     modes: AccessMode::Read,
                     write_kinds: HashSet::new(),
                     location: loc(i),
-                    column_analysis: None,
+                    column_analysis: crate::graph::ColumnDataSlot::Empty,
                 },
             );
         }
@@ -5588,13 +6718,13 @@ mod tests {
                     modes: AccessMode::Write,
                     write_kinds: HashSet::new(),
                     location: loc(100 + i),
-                    column_analysis: None,
+                    column_analysis: crate::graph::ColumnDataSlot::Empty,
                 },
             );
         }
         assert_eq!(graph.edge_count(), 16);
 
-        GraphBuilder::merge_table_access_edges(&mut graph);
+        GraphBuilder::merge_table_access_edges(&mut graph, &|_| None);
 
         let mut seen: HashSet<(petgraph::graph::NodeIndex, petgraph::graph::NodeIndex)> =
             HashSet::new();
@@ -5616,6 +6746,275 @@ mod tests {
             seen.len()
         );
         assert_eq!(graph.edge_count(), 8);
+    }
+
+    /// PR #210 review note #4: `merge_table_access_edges` read its operands through
+    /// `as_inline()`, so a `Stored` operand's analysis silently dropped out of the union.
+    /// The merge is now hydrate-aware — `Stored` operands reconstruct through the injected
+    /// provider — and every union result must equal the all-`Inline` twin's, field for
+    /// field, including the #147 `read_tables` tri-state and alias first-wins.
+    #[test]
+    fn should_merge_sidecar_backed_stored_operands() {
+        use crate::graph::sidecar::SidecarRef;
+        use crate::graph::{AccessMode, CodeGraph, ColumnDataSlot, DataFlowKind, SourceLocation};
+        use crate::parser::{ColumnAnalysis, FilterOperator, FilterValue, HardFilter, TableAlias};
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        fn filter(column: &str, value: i64) -> HardFilter {
+            HardFilter {
+                table: None,
+                column: column.to_string(),
+                operator: FilterOperator::Eq,
+                value: FilterValue::Integer(value),
+                transform: None,
+            }
+        }
+
+        fn analysis(
+            hard_filters: Vec<HardFilter>,
+            read_tables: Option<Vec<String>>,
+            aliases: &[(&str, &str)],
+        ) -> ColumnAnalysis {
+            let mut a = ColumnAnalysis {
+                hard_filters,
+                read_tables,
+                ..Default::default()
+            };
+            a.alias_map = aliases
+                .iter()
+                .map(|(alias, table)| {
+                    (
+                        alias.to_string(),
+                        TableAlias {
+                            schema: None,
+                            table: table.to_string(),
+                        },
+                    )
+                })
+                .collect();
+            a
+        }
+
+        let keep1 = analysis(
+            vec![filter("col", 1), filter("dup", 9)],
+            Some(vec!["s".into()]),
+            &[("x", "A")],
+        );
+        let rem1 = analysis(
+            vec![filter("col", 2), filter("dup", 9)],
+            Some(vec!["u".into()]),
+            &[("x", "B"), ("y", "C")],
+        );
+        // Pre-#147 shape: `read_tables: None` stays `Inline` even on a spilled store
+        // (only populated slots convert), so group 2 exercises mixed operands.
+        let keep2 = analysis(vec![filter("tri", 3)], None, &[]);
+        let rem2 = analysis(vec![], Some(vec![]), &[]);
+        let keep3 = analysis(vec![filter("a", 1)], Some(vec![]), &[]);
+        let rem3 = analysis(vec![filter("a", 1), filter("b", 2)], Some(vec![]), &[]);
+        let fixtures = [(keep1, rem1), (keep2, rem2), (keep3, rem3)];
+
+        fn build_graph(
+            fixtures: &[(ColumnAnalysis, ColumnAnalysis)],
+            stored: bool,
+        ) -> (
+            CodeGraph,
+            Vec<petgraph::graph::NodeIndex>,
+            HashMap<u64, ColumnAnalysis>,
+        ) {
+            let file = Arc::new(PathBuf::from("t.sql"));
+            let mut graph = CodeGraph::new();
+            let proc = graph.add_node(Node::Unresolved {
+                raw_expr: Box::new("p".to_string()),
+                context: Box::new("test".to_string()),
+            });
+            let mut dsts = Vec::new();
+            let mut provider_map = HashMap::new();
+            for (g, (keep, rem)) in fixtures.iter().enumerate() {
+                let dst = graph.add_node(Node::Unresolved {
+                    raw_expr: Box::new(format!("t{g}")),
+                    context: Box::new("test".to_string()),
+                });
+                dsts.push(dst);
+                for (ca, mode, line) in [
+                    (keep, AccessMode::Read, 2 * g),
+                    (rem, AccessMode::Write, 2 * g + 1),
+                ] {
+                    let spill = stored && ca.read_tables.is_some();
+                    let slot = if spill {
+                        ColumnDataSlot::stored_from_inline(
+                            SidecarRef {
+                                offset: line as u64,
+                                len: 1,
+                            },
+                            ca,
+                            10, // Edge::TableAccess kind tag
+                        )
+                    } else {
+                        ColumnDataSlot::Inline(Box::new(ca.clone()))
+                    };
+                    graph.add_edge(
+                        proc,
+                        dst,
+                        Edge::TableAccess {
+                            flow_kind: DataFlowKind::DmlAccess,
+                            modes: mode,
+                            write_kinds: HashSet::new(),
+                            location: SourceLocation {
+                                file: file.clone(),
+                                line,
+                            },
+                            column_analysis: slot,
+                        },
+                    );
+                    if spill {
+                        // Canonical record shape (store.rs `append_column_record`): the
+                        // sidecar payload carries `read_tables: None`; the slot keeps it.
+                        let mut canonical = ca.clone();
+                        canonical.read_tables = None;
+                        provider_map.insert(line as u64, canonical);
+                    }
+                }
+            }
+            (graph, dsts, provider_map)
+        }
+
+        let (mut graph_inline, dsts_inline, _) = build_graph(&fixtures, false);
+        let (mut graph_stored, dsts_stored, provider_map) = build_graph(&fixtures, true);
+        assert_eq!(
+            graph_stored.edge_count(),
+            6,
+            "fixture: three 2-edge groups per (proc, table, flow_kind) key"
+        );
+        assert_eq!(
+            provider_map.len(),
+            5,
+            "only analyses with populated read_tables spill; keep2 stays Inline"
+        );
+
+        GraphBuilder::merge_table_access_edges(&mut graph_inline, &|_| None);
+        // Mirrors the production provider shape: keyed by the slot's `SidecarRef`, returns the
+        // canonical (read_tables-cleared) payload, then grafts the slot's inline read_tables back.
+        GraphBuilder::merge_table_access_edges(&mut graph_stored, &|slot| {
+            let ColumnDataSlot::Stored {
+                sidecar,
+                read_tables,
+                ..
+            } = slot
+            else {
+                return None;
+            };
+            let mut ca = provider_map.get(&sidecar.offset)?.clone();
+            ca.read_tables = Some(read_tables.iter().map(|t| t.to_string()).collect());
+            Some(ca)
+        });
+
+        fn merged(graph: &CodeGraph, dst: petgraph::graph::NodeIndex) -> &ColumnAnalysis {
+            let mut found: Option<&ColumnAnalysis> = None;
+            for e in graph.edge_indices() {
+                let (_src, d) = graph.edge_endpoints(e).unwrap();
+                if d != dst {
+                    continue;
+                }
+                assert!(
+                    found.is_none(),
+                    "group to {dst:?} must collapse to exactly one edge"
+                );
+                match &graph[e] {
+                    Edge::TableAccess {
+                        modes,
+                        column_analysis,
+                        ..
+                    } => {
+                        assert!(
+                            modes.contains(AccessMode::Read) && modes.contains(AccessMode::Write),
+                            "modes must union across the merged group"
+                        );
+                        match column_analysis {
+                            ColumnDataSlot::Inline(a) => found = Some(a),
+                            other => {
+                                panic!("merge result must be materialized Inline, got {other:?}")
+                            }
+                        }
+                    }
+                    other => panic!("expected only TableAccess edges, got {other:?}"),
+                }
+            }
+            found.expect("surviving merged edge missing")
+        }
+
+        for (label, graph, dsts) in [
+            ("inline", &graph_inline, &dsts_inline),
+            ("stored", &graph_stored, &dsts_stored),
+        ] {
+            assert_eq!(
+                graph.edge_count(),
+                3,
+                "{label}: each group collapses to one edge"
+            );
+
+            let g1 = merged(graph, dsts[0]);
+            let filters1: HashSet<&HardFilter> = g1.hard_filters.iter().collect();
+            assert_eq!(
+                filters1.len(),
+                3,
+                "{label}: overlapping filters must dedup to {{col=1, col=2, dup=9}}, got {:?}",
+                g1.hard_filters
+            );
+            assert!(filters1.contains(&filter("col", 1)), "{label}: keep filter");
+            assert!(
+                filters1.contains(&filter("col", 2)),
+                "{label}: remove filter must not be dropped from {label} graph"
+            );
+            assert!(
+                filters1.contains(&filter("dup", 9)),
+                "{label}: shared filter"
+            );
+            assert_eq!(
+                g1.read_tables,
+                Some(vec!["s".to_string(), "u".to_string()]),
+                "{label}: read_tables union must be keep-then-remove order"
+            );
+            assert_eq!(
+                g1.alias_map.get("x"),
+                Some(&TableAlias {
+                    schema: None,
+                    table: "A".into()
+                }),
+                "{label}: alias_map must stay first-wins"
+            );
+            assert_eq!(
+                g1.alias_map.get("y"),
+                Some(&TableAlias {
+                    schema: None,
+                    table: "C".into()
+                }),
+                "{label}: the remove operand's aliases must survive the union"
+            );
+
+            let g2 = merged(graph, dsts[1]);
+            assert_eq!(
+                g2.hard_filters,
+                vec![filter("tri", 3)],
+                "{label}: keep's filter must survive the mixed merge"
+            );
+            assert_eq!(
+                g2.read_tables,
+                Some(vec![]),
+                "{label}: hydrated Some(empty) must not degrade to the pre-#147 None fallback"
+            );
+
+            let g3 = merged(graph, dsts[2]);
+            let filters3: HashSet<&HardFilter> = g3.hard_filters.iter().collect();
+            assert_eq!(
+                filters3.len(),
+                2,
+                "{label}: dedup across hydrated operands, got {:?}",
+                g3.hard_filters
+            );
+            assert!(filters3.contains(&filter("a", 1)), "{label}: shared filter");
+            assert!(filters3.contains(&filter("b", 2)), "{label}: extra filter");
+        }
     }
 
     /// 方案A (issue #165): merged TableAccess edges must UNION diagnostic fields,
@@ -5664,7 +7063,7 @@ mod tests {
 
         let ca = match &graph[write_edges[0]] {
             Edge::TableAccess {
-                column_analysis: Some(ca),
+                column_analysis: crate::graph::ColumnDataSlot::Inline(ca),
                 ..
             } => ca,
             other => panic!("expected TableAccess edge with column_analysis, got {other:?}"),
@@ -7695,7 +9094,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc(4),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         ctx.graph.add_edge(
@@ -7706,7 +9105,7 @@ mod tests {
                 modes: crate::graph::AccessMode::Read,
                 write_kinds: std::collections::HashSet::new(),
                 location: loc(4),
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -9622,7 +11021,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let (lower_qualified, bare_name_lower, bare_name_schemas, pkg_member_lower) =
@@ -9724,7 +11123,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let _idx_b = graph.add_node(crate::graph::Node::Procedure {
             id: RoutineId {
@@ -9738,7 +11137,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 2,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let (lower_qualified, bare_name_lower, bare_name_schemas, pkg_member_lower) =
@@ -9912,7 +11311,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let mut lower_qualified = HashMap::new();
@@ -9945,7 +11344,7 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
 
         let mut lower_qualified = HashMap::new();
@@ -10054,5 +11453,1311 @@ ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM products");
         } else {
             panic!("expected table node");
         }
+    }
+
+    #[test]
+    fn should_not_square_parallel_edges_when_deduping_table_view_nodes() {
+        use crate::graph::{
+            AccessMode, CodeGraph, DataFlowKind, Edge, Node, RoutineId, RoutineKind, SourceLocation,
+        };
+        use std::sync::Arc;
+
+        let mut graph = CodeGraph::new();
+        let file = Arc::new(PathBuf::from("pkg.sql"));
+        let proc_idx = graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("app".to_string()),
+                package: None,
+                name: "p_reader".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: SourceLocation {
+                file: file.clone(),
+                line: 1,
+            },
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::default(),
+        });
+        let bare_table = graph.add_node(Node::Table {
+            schema: None,
+            name: "orders".to_string(),
+            explicit: false,
+            system: false,
+            location: None,
+            columns: Box::default(),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        });
+        let qualified_table = graph.add_node(Node::Table {
+            schema: Some("app".to_string()),
+            name: "orders".to_string(),
+            explicit: true,
+            system: false,
+            location: Some(SourceLocation {
+                file: file.clone(),
+                line: 2,
+            }),
+            columns: Box::default(),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        });
+
+        for line in 10..15 {
+            graph.add_edge(
+                proc_idx,
+                bare_table,
+                Edge::TableAccess {
+                    flow_kind: DataFlowKind::DmlAccess,
+                    modes: AccessMode::Read,
+                    write_kinds: std::collections::HashSet::new(),
+                    location: SourceLocation {
+                        file: file.clone(),
+                        line,
+                    },
+                    column_analysis: crate::graph::ColumnDataSlot::Empty,
+                },
+            );
+        }
+
+        GraphBuilder::dedup_table_view_nodes(&mut graph);
+
+        assert!(
+            graph
+                .node_indices()
+                .any(|i| matches!(&graph[i], Node::Table { schema: Some(s), name, .. } if s == "app" && name == "orders")),
+            "qualified table node should survive dedup"
+        );
+        let _ = qualified_table;
+        assert_eq!(
+            graph.edge_count(),
+            5,
+            "rewiring 5 parallel edges should preserve 5 edges, not 5*5=25"
+        );
+    }
+
+    #[test]
+    fn should_not_square_parallel_edges_when_resolving_unresolved_nodes() {
+        use crate::graph::{CodeGraph, Edge, Node, RoutineId, RoutineKind, SourceLocation};
+        use std::sync::Arc;
+
+        let mut graph = CodeGraph::new();
+        let file = Arc::new(PathBuf::from("caller.sql"));
+        let caller_idx = graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("app".to_string()),
+                package: None,
+                name: "p_caller".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: SourceLocation {
+                file: file.clone(),
+                line: 1,
+            },
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::default(),
+        });
+        let target_idx = graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("app".to_string()),
+                package: None,
+                name: "p_target".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: SourceLocation {
+                file: file.clone(),
+                line: 20,
+            },
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::default(),
+        });
+        let unres_idx = graph.add_node(Node::Unresolved {
+            raw_expr: Box::new("app.p_target".to_string()),
+            context: Box::new("app.p_caller".to_string()),
+        });
+
+        for line in 5..9 {
+            graph.add_edge(
+                caller_idx,
+                unres_idx,
+                Edge::CallsProcedure {
+                    location: SourceLocation {
+                        file: file.clone(),
+                        line,
+                    },
+                },
+            );
+        }
+
+        GraphBuilder::resolve_unresolved_nodes(&mut graph);
+
+        assert!(
+            graph
+                .edges_connecting(caller_idx, target_idx)
+                .next()
+                .is_some(),
+            "unresolved target should resolve to app.p_target"
+        );
+        assert_eq!(
+            graph.edge_count(),
+            4,
+            "rewiring 4 parallel edges should preserve 4 edges, not 4*4=16"
+        );
+    }
+
+    #[test]
+    fn should_merge_many_table_access_edges_preserving_order_and_dedup() {
+        use crate::graph::{
+            AccessMode, CodeGraph, DataFlowKind, Edge, Node, RoutineId, RoutineKind, SourceLocation,
+        };
+        use crate::parser::{
+            ColumnAnalysis, ColumnContext, ColumnMapping, ColumnRef, MappingKind, TableAlias,
+        };
+        use std::collections::{BTreeMap, HashSet};
+        use std::sync::Arc;
+
+        let mut graph = CodeGraph::new();
+        let file = Arc::new(PathBuf::from("merge_many.sql"));
+        let proc_idx = graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("app".to_string()),
+                package: None,
+                name: "p_many_access".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: SourceLocation {
+                file: file.clone(),
+                line: 1,
+            },
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::default(),
+        });
+        let tbl_idx = graph.add_node(Node::Table {
+            schema: Some("app".to_string()),
+            name: "t_target".to_string(),
+            explicit: true,
+            system: false,
+            location: Some(SourceLocation {
+                file: file.clone(),
+                line: 1,
+            }),
+            columns: Box::default(),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        });
+
+        for i in 0..200usize {
+            let mut alias_map = BTreeMap::new();
+            alias_map.insert(
+                "a".to_string(),
+                TableAlias {
+                    schema: Some("app".to_string()),
+                    table: format!("tbl_{}", i),
+                },
+            );
+            let ca = ColumnAnalysis {
+                alias_map,
+                column_refs: vec![
+                    ColumnRef {
+                        resolved_table: Some("t_target".to_string()),
+                        alias_prefix: Some("a".to_string()),
+                        column: "shared_col".to_string(),
+                        contexts: vec![ColumnContext::WhereClause],
+                    },
+                    ColumnRef {
+                        resolved_table: Some("t_target".to_string()),
+                        alias_prefix: Some("a".to_string()),
+                        column: format!("col_{i}"),
+                        contexts: vec![ColumnContext::SelectTarget],
+                    },
+                ],
+                column_mappings: vec![
+                    ColumnMapping {
+                        target_table: Some("t_target".to_string()),
+                        target_column: "shared".to_string(),
+                        sources: vec![],
+                        kind: MappingKind::Direct,
+                        expression: None,
+                        position: Some(0),
+                    },
+                    ColumnMapping {
+                        target_table: Some("t_target".to_string()),
+                        target_column: format!("c_{i}"),
+                        sources: vec![],
+                        kind: MappingKind::Direct,
+                        expression: None,
+                        position: Some(i + 1),
+                    },
+                ],
+                read_tables: Some(vec!["shared_src".to_string(), format!("src_{i}")]),
+                ..ColumnAnalysis::default()
+            };
+            graph.add_edge(
+                proc_idx,
+                tbl_idx,
+                Edge::TableAccess {
+                    modes: AccessMode::Read,
+                    write_kinds: HashSet::new(),
+                    flow_kind: DataFlowKind::DmlAccess,
+                    location: SourceLocation {
+                        file: file.clone(),
+                        line: i + 10,
+                    },
+                    column_analysis: crate::graph::ColumnDataSlot::Inline(Box::new(ca)),
+                },
+            );
+        }
+
+        GraphBuilder::merge_table_access_edges(&mut graph, &|_| None);
+
+        assert_eq!(graph.edge_count(), 1);
+        let edge = graph.edge_weights().next().unwrap();
+        let Edge::TableAccess {
+            column_analysis: crate::graph::ColumnDataSlot::Inline(ca),
+            ..
+        } = edge
+        else {
+            panic!("expected merged TableAccess with ColumnAnalysis");
+        };
+        assert_eq!(ca.column_refs.len(), 201);
+        assert_eq!(ca.column_refs[0].column, "shared_col");
+        assert_eq!(ca.column_refs[1].column, "col_0");
+        assert_eq!(ca.column_mappings.len(), 201);
+        assert_eq!(ca.column_mappings[0].target_column, "shared");
+        assert_eq!(ca.column_mappings[1].target_column, "c_0");
+        let rt = ca.read_tables.as_ref().unwrap();
+        assert_eq!(rt.len(), 201);
+        assert_eq!(rt[0], "shared_src");
+        assert_eq!(rt[1], "src_0");
+        // alias_map keeps first-wins
+        assert_eq!(ca.alias_map.get("a").unwrap().table, "tbl_0");
+    }
+
+    #[test]
+    fn should_strip_unused_refs_and_write_only_fields_from_read_table_access_edges() {
+        let sql = r#"
+CREATE PROCEDURE p_etl AS
+BEGIN
+    INSERT INTO dst_tbl (c1, c2)
+    SELECT a.x, b.y
+    FROM src_a a
+    JOIN src_b b ON a.id = b.id
+    WHERE a.flag = '1';
+END;
+"#;
+        let graph = build_from_sql(sql);
+
+        let mut saw_dst = false;
+        let mut saw_src_a = false;
+        let mut saw_src_b = false;
+
+        for edge_idx in graph.edge_indices() {
+            let Edge::TableAccess {
+                modes,
+                column_analysis: crate::graph::ColumnDataSlot::Inline(ca),
+                ..
+            } = &graph[edge_idx]
+            else {
+                continue;
+            };
+            let (_, dst) = graph.edge_endpoints(edge_idx).unwrap();
+            let Node::Table { name, .. } = &graph[dst] else {
+                continue;
+            };
+            assert!(
+                ca.column_refs.is_empty(),
+                "TableAccess edge to `{name}` must not retain unused column_refs"
+            );
+            assert!(
+                ca.alias_map.is_empty(),
+                "TableAccess edge to `{name}` must not retain unused alias_map"
+            );
+
+            match name.as_str() {
+                "dst_tbl" => {
+                    saw_dst = true;
+                    assert!(modes.contains(crate::graph::AccessMode::Write));
+                    assert!(
+                        !ca.column_mappings.is_empty(),
+                        "write edge must keep column_mappings"
+                    );
+                    assert!(
+                        !ca.insert_columns.is_empty(),
+                        "write edge must keep insert_columns"
+                    );
+                    assert!(!ca.join_conditions.is_empty());
+                    assert!(!ca.hard_filters.is_empty());
+                    let rt = ca.read_tables.as_ref().expect("write edge read_tables");
+                    assert!(rt.contains(&"src_a".to_string()));
+                    assert!(rt.contains(&"src_b".to_string()));
+                }
+                "src_a" | "src_b" => {
+                    if name == "src_a" {
+                        saw_src_a = true;
+                    } else {
+                        saw_src_b = true;
+                    }
+                    assert!(!modes.contains(crate::graph::AccessMode::Write));
+                    assert!(
+                        ca.column_mappings.is_empty(),
+                        "read-only edge to `{name}` must not duplicate column_mappings"
+                    );
+                    assert!(
+                        ca.insert_columns.is_empty(),
+                        "read-only edge to `{name}` must not duplicate insert_columns"
+                    );
+                    assert!(
+                        ca.update_columns.is_empty(),
+                        "read-only edge to `{name}` must not duplicate update_columns"
+                    );
+                    assert!(
+                        !ca.join_conditions.is_empty(),
+                        "read-only edge to `{name}` must preserve join_conditions for --table queries"
+                    );
+                    assert!(
+                        !ca.hard_filters.is_empty(),
+                        "read-only edge to `{name}` must preserve hard_filters for --table queries"
+                    );
+                    assert!(ca.read_tables.is_some());
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_dst && saw_src_a && saw_src_b);
+    }
+
+    #[test]
+    fn should_keep_only_column_mappings_on_view_depends_on_edges() {
+        let sql = r#"
+CREATE VIEW v_joined AS
+SELECT a.x, b.y
+FROM t_left a
+JOIN t_right b ON a.id = b.id
+WHERE a.status = 'ACTIVE';
+"#;
+        let graph = build_from_sql(sql);
+
+        let mut depends_on_count = 0usize;
+        for edge_idx in graph.edge_indices() {
+            if let Edge::DependsOn {
+                column_analysis: crate::graph::ColumnDataSlot::Inline(ca),
+                ..
+            } = &graph[edge_idx]
+            {
+                depends_on_count += 1;
+                assert!(!ca.column_mappings.is_empty());
+                assert!(ca.column_refs.is_empty());
+                assert!(ca.alias_map.is_empty());
+                assert!(ca.join_conditions.is_empty());
+                assert!(ca.hard_filters.is_empty());
+            }
+        }
+        assert_eq!(depends_on_count, 2);
+    }
+
+    #[cfg(feature = "jsp")]
+    #[test]
+    fn should_expand_ibatis_variants_incrementally_across_chunks() {
+        use ogsql_parser::ibatis::parse_mapper_bytes_structured_with_path;
+
+        let xml_a = br#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.demo.MapperA">
+  <select id="findA">
+    SELECT id FROM orders WHERE 1 = 1
+    <if test="status != null">AND status = #{status}</if>
+  </select>
+</mapper>"#;
+        let xml_b = br#"<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="com.demo.MapperB">
+  <select id="findB">
+    SELECT id FROM items WHERE 1 = 1
+    <if test="kind != null">AND kind = #{kind}</if>
+  </select>
+</mapper>"#;
+
+        let s_a = crate::parser::ibatis_loader::IbatisStructuredFile {
+            path: PathBuf::new(),
+            result: parse_mapper_bytes_structured_with_path(xml_a, Some("a.xml")),
+            content_hash: String::new(),
+        };
+        let s_b = crate::parser::ibatis_loader::IbatisStructuredFile {
+            path: PathBuf::new(),
+            result: parse_mapper_bytes_structured_with_path(xml_b, Some("b.xml")),
+            content_hash: String::new(),
+        };
+
+        let mut mapper_index = HashMap::new();
+        mapper_index.insert(
+            "com.demo.MapperA.findA".to_string(),
+            petgraph::graph::NodeIndex::new(0),
+        );
+        mapper_index.insert(
+            "com.demo.MapperB.findB".to_string(),
+            petgraph::graph::NodeIndex::new(1),
+        );
+
+        let mut incremental = HashMap::new();
+        GraphBuilder::append_ibatis_structured_variants(
+            std::slice::from_ref(&s_a),
+            &mapper_index,
+            &mut incremental,
+        );
+        GraphBuilder::append_ibatis_structured_variants(
+            std::slice::from_ref(&s_b),
+            &mapper_index,
+            &mut incremental,
+        );
+
+        let mut combined = HashMap::new();
+        GraphBuilder::append_ibatis_structured_variants(&[s_a, s_b], &mapper_index, &mut combined);
+        assert_eq!(incremental, combined);
+        assert!(incremental["com.demo.MapperA.findA"].len() >= 2);
+        assert!(incremental["com.demo.MapperB.findB"].len() >= 2);
+    }
+
+    #[cfg(feature = "jsp")]
+    #[test]
+    fn should_bridge_jsp_to_java_methods_per_chunk_via_bridge_index() {
+        use crate::graph::builder::{GraphBuildContext, JspJavaBridgeIndex};
+        use crate::parser::jsp_loader::load_jsp_string;
+        use ogsql_parser::java::JavaExtractConfig;
+
+        let mut ctx = GraphBuildContext::new();
+        let java_file = PathBuf::from("src/OrderDao.java");
+        let class_idx = ctx.graph.add_node(Node::JavaClass {
+            fqn: "com.demo.OrderDao".to_string(),
+            name: "OrderDao".to_string(),
+            package: Some("com.demo".to_string()),
+            file: java_file.clone(),
+            line: 1,
+        });
+        let method_idx = ctx.graph.add_node(Node::JavaMethod {
+            fqn: "com.demo.OrderDao.loadById".to_string(),
+            class_fqn: "com.demo.OrderDao".to_string(),
+            name: "loadById".to_string(),
+            signature: "loadById(int)".to_string(),
+            file: java_file,
+            line: 5,
+        });
+
+        let mut simple_to_fqn = HashMap::new();
+        simple_to_fqn.insert("OrderDao".to_string(), "com.demo.OrderDao".to_string());
+
+        let config = JavaExtractConfig {
+            extra_sql_methods: vec![],
+            extra_sql_var_patterns: vec![],
+        };
+        let chunk_1 = vec![load_jsp_string(
+            "<% OrderDao.loadById(1); %>".to_string(),
+            std::path::Path::new("/web/list.jsp"),
+            &config,
+        )];
+        let chunk_2 = vec![load_jsp_string(
+            "<% OrderDao dao = new OrderDao(); %>".to_string(),
+            std::path::Path::new("/web/create.jsp"),
+            &config,
+        )];
+
+        let bridge = JspJavaBridgeIndex::from_graph(&ctx.graph);
+        let pages_1 = GraphBuilder::add_jsp_nodes_from_parsed(&chunk_1, &mut ctx);
+        bridge.bridge_chunk(&mut ctx.graph, &chunk_1, &pages_1, &simple_to_fqn);
+        let pages_2 = GraphBuilder::add_jsp_nodes_from_parsed(&chunk_2, &mut ctx);
+        bridge.bridge_chunk(&mut ctx.graph, &chunk_2, &pages_2, &simple_to_fqn);
+
+        assert!(
+            ctx.graph
+                .edges_connecting(pages_1[0], method_idx)
+                .any(|e| matches!(e.weight(), Edge::CallsJava { .. })),
+            "chunk 1 JSP static call must bridge to JavaMethod"
+        );
+        assert!(
+            ctx.graph
+                .edges_connecting(pages_2[0], class_idx)
+                .any(|e| matches!(e.weight(), Edge::CallsJava { .. })),
+            "chunk 2 JSP constructor call must bridge to JavaClass"
+        );
+    }
+
+    #[test]
+    fn should_seed_context_from_existing_graph_and_restore_boundary_edges() {
+        use crate::graph::builder::GraphBuildContext;
+        use crate::graph::key::NodeKey;
+        use crate::graph::store::StashedBoundaryEdge;
+        use crate::graph::{
+            AccessMode, CallScope, CodeGraph, DataFlowKind, RoutineId, RoutineKind, SourceLocation,
+        };
+        use petgraph::visit::EdgeRef;
+        use std::collections::HashSet;
+
+        let b_file = std::sync::Arc::new(PathBuf::from("b.sql"));
+        let a_file = std::sync::Arc::new(PathBuf::from("a.sql"));
+        let loc_b = SourceLocation {
+            file: b_file.clone(),
+            line: 10,
+        };
+        let loc_a = SourceLocation {
+            file: a_file.clone(),
+            line: 1,
+        };
+
+        // Surviving graph contains proc_b (from unchanged b.sql) and re-parsed proc_a (from a.sql).
+        let mut graph = CodeGraph::new();
+        let proc_b_node = Node::Procedure {
+            id: RoutineId {
+                schema: Some("s".to_string()),
+                package: None,
+                name: "proc_b".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc_b.clone(),
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::default(),
+        };
+        let proc_a_node = Node::Procedure {
+            id: RoutineId {
+                schema: Some("s".to_string()),
+                package: None,
+                name: "proc_a".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc_a.clone(),
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::default(),
+        };
+        let pkg_node = Node::Package {
+            schema: Some("s".to_string()),
+            name: "pkg_keep".to_string(),
+            location: loc_b.clone(),
+        };
+        let seq_keep = Node::Sequence {
+            schema: Some("s".to_string()),
+            name: "seq_keep".to_string(),
+            explicit: true,
+            location: Some(loc_b.clone()),
+        };
+
+        let proc_b_idx = graph.add_node(proc_b_node.clone());
+        let proc_a_idx = graph.add_node(proc_a_node.clone());
+        let _pkg_idx = graph.add_node(pkg_node);
+        let _seq_idx = graph.add_node(seq_keep);
+
+        let mut ctx = GraphBuildContext::from_existing(graph, HashMap::new(), HashMap::new());
+        assert!(ctx.proc_index.contains_key(&RoutineId {
+            schema: Some("s".to_string()),
+            package: None,
+            name: "proc_b".to_string(),
+            kind: RoutineKind::Procedure,
+        }));
+        assert!(ctx.package_index.contains_key("s.pkg_keep"));
+        assert!(ctx.sequence_index.contains_key("s.seq_keep"));
+
+        let deleted_proc = Node::Procedure {
+            id: RoutineId {
+                schema: Some("s".to_string()),
+                package: None,
+                name: "proc_deleted".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc_a.clone(),
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::default(),
+        };
+        let deleted_table = Node::Table {
+            schema: Some("s".to_string()),
+            name: "tbl_deleted".to_string(),
+            explicit: true,
+            system: false,
+            location: Some(loc_a.clone()),
+            columns: Box::new(vec![]),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        };
+        let deleted_seq = Node::Sequence {
+            schema: Some("s".to_string()),
+            name: "seq_deleted".to_string(),
+            explicit: true,
+            location: Some(loc_a.clone()),
+        };
+
+        let src_key = NodeKey::from_node(&proc_b_node);
+        let stashed = vec![
+            // Target still exists -> reattach directly.
+            StashedBoundaryEdge {
+                src_key: src_key.clone(),
+                dst_key: NodeKey::from_node(&proc_a_node),
+                dst_node: proc_a_node,
+                edge: Edge::DirectCall {
+                    scope: CallScope::External,
+                    location: loc_b.clone(),
+                },
+            },
+            // Target routine deleted -> fallback to Unresolved.
+            StashedBoundaryEdge {
+                src_key: src_key.clone(),
+                dst_key: NodeKey::from_node(&deleted_proc),
+                dst_node: deleted_proc,
+                edge: Edge::DirectCall {
+                    scope: CallScope::External,
+                    location: loc_b.clone(),
+                },
+            },
+            // Target explicit table deleted -> demote to implicit Table.
+            StashedBoundaryEdge {
+                src_key: src_key.clone(),
+                dst_key: NodeKey::from_node(&deleted_table),
+                dst_node: deleted_table,
+                edge: Edge::TableAccess {
+                    flow_kind: DataFlowKind::DmlAccess,
+                    modes: AccessMode::Read,
+                    write_kinds: HashSet::new(),
+                    location: loc_b.clone(),
+                    column_analysis: crate::graph::ColumnDataSlot::Empty,
+                },
+            },
+            // Target explicit sequence deleted -> demote to implicit Sequence.
+            StashedBoundaryEdge {
+                src_key,
+                dst_key: NodeKey::from_node(&deleted_seq),
+                dst_node: deleted_seq,
+                edge: Edge::UsesSequence {
+                    location: loc_b.clone(),
+                },
+            },
+        ];
+
+        GraphBuilder::restore_stashed_boundary_edges(&mut ctx, stashed);
+
+        // 1. DirectCall to recreated proc_a reattached.
+        assert!(ctx
+            .graph
+            .edges_connecting(proc_b_idx, proc_a_idx)
+            .any(|e| matches!(e.weight(), Edge::DirectCall { .. })));
+
+        // 2. DirectCall to deleted proc_deleted became Unresolved.
+        let has_unresolved = ctx
+            .graph
+            .edges_directed(proc_b_idx, petgraph::Direction::Outgoing)
+            .any(|e| matches!(&ctx.graph[e.target()], Node::Unresolved { raw_expr, .. } if raw_expr.as_str() == "s.proc_deleted"));
+        assert!(
+            has_unresolved,
+            "deleted callee must fall back to Unresolved"
+        );
+
+        // 3. TableAccess to deleted explicit table demoted to implicit Table.
+        let has_implicit_tbl = ctx
+            .graph
+            .edges_directed(proc_b_idx, petgraph::Direction::Outgoing)
+            .any(|e| matches!(&ctx.graph[e.target()], Node::Table { name, explicit: false, location: None, .. } if name == "tbl_deleted"));
+        assert!(
+            has_implicit_tbl,
+            "deleted explicit table must demote to implicit"
+        );
+
+        // 4. UsesSequence to deleted explicit sequence demoted to implicit Sequence.
+        let has_implicit_seq = ctx
+            .graph
+            .edges_directed(proc_b_idx, petgraph::Direction::Outgoing)
+            .any(|e| matches!(&ctx.graph[e.target()], Node::Sequence { name, explicit: false, location: None, .. } if name == "seq_deleted"));
+        assert!(
+            has_implicit_seq,
+            "deleted explicit sequence must demote to implicit"
+        );
+    }
+
+    /// Review note 3 (T5) teeth: the `spill_column_analysis` convertibility predicate must
+    /// mirror `flush_records`' `Inline` branch exactly — a pre-#147 `TableAccess` with
+    /// `read_tables: None` stays `Inline`, a carrier converts to a full-analysis record with
+    /// `read_tables` cleared, and `DependsOn` always converts to a bare-mappings record.
+    /// Widening the gate to "always" (or flipping the two arms) turns this test red.
+    #[test]
+    fn should_spill_only_convertible_slots_into_build_spill() {
+        use crate::graph::sidecar::RecordKind;
+        use crate::graph::{AccessMode, ColumnDataSlot, DataFlowKind, SourceLocation};
+        use crate::parser::{ColumnAnalysis, ColumnMapping, MappingKind};
+        use bincode::Options;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut ctx = crate::graph::builder::GraphBuildContext::new();
+        GraphBuilder::enable_build_spill(&mut ctx, &dir.path().join("store.bincode")).unwrap();
+
+        let file = std::sync::Arc::new(PathBuf::from("t.sql"));
+        let unresolved = |name: &str| Node::Unresolved {
+            raw_expr: Box::new(name.to_string()),
+            context: Box::new("test".to_string()),
+        };
+        let proc = ctx.graph.add_node(unresolved("p"));
+        let tbl = ctx.graph.add_node(unresolved("t"));
+        let loc = |line: usize| SourceLocation {
+            file: file.clone(),
+            line,
+        };
+        let mapping = |col: &str| ColumnMapping {
+            target_table: Some("t".to_string()),
+            target_column: col.to_string(),
+            sources: vec![],
+            kind: MappingKind::Direct,
+            expression: None,
+            position: Some(0),
+        };
+
+        // Edge 0: pre-#147 TableAccess (`read_tables: None`) — not spillable.
+        ctx.graph.add_edge(
+            proc,
+            tbl,
+            Edge::TableAccess {
+                modes: AccessMode::Read,
+                write_kinds: Default::default(),
+                flow_kind: DataFlowKind::DmlAccess,
+                location: loc(1),
+                column_analysis: ColumnDataSlot::Inline(Box::new(ColumnAnalysis {
+                    column_mappings: vec![mapping("a")],
+                    read_tables: None,
+                    ..ColumnAnalysis::default()
+                })),
+            },
+        );
+        // Edge 1: carrier TableAccess — converts, slot keeps the inline read set.
+        ctx.graph.add_edge(
+            proc,
+            tbl,
+            Edge::TableAccess {
+                modes: AccessMode::Write,
+                write_kinds: Default::default(),
+                flow_kind: DataFlowKind::DmlAccess,
+                location: loc(2),
+                column_analysis: ColumnDataSlot::Inline(Box::new(ColumnAnalysis {
+                    column_mappings: vec![mapping("b")],
+                    read_tables: Some(vec!["s".to_string()]),
+                    ..ColumnAnalysis::default()
+                })),
+            },
+        );
+        // Edge 2: DependsOn — always converts, even with `read_tables: None`.
+        ctx.graph.add_edge(
+            proc,
+            tbl,
+            Edge::DependsOn {
+                location: loc(3),
+                column_analysis: ColumnDataSlot::Inline(Box::new(ColumnAnalysis {
+                    column_mappings: vec![mapping("c")],
+                    read_tables: None,
+                    ..ColumnAnalysis::default()
+                })),
+            },
+        );
+
+        GraphBuilder::spill_column_analysis(&mut ctx).unwrap();
+        let spill = ctx.build_spill.clone().unwrap();
+        assert_eq!(
+            spill.record_count(),
+            2,
+            "exactly the carrier TableAccess and the DependsOn append records"
+        );
+
+        let slot_of = |i: usize| match &ctx.graph[petgraph::graph::EdgeIndex::new(i)] {
+            Edge::TableAccess {
+                column_analysis, ..
+            }
+            | Edge::DependsOn {
+                column_analysis, ..
+            } => column_analysis,
+            other => panic!("unexpected edge kind {other:?}"),
+        };
+        assert!(
+            matches!(slot_of(0), ColumnDataSlot::Inline(a) if a.read_tables.is_none()),
+            "non-carrier TableAccess must stay Inline across the spill pass"
+        );
+        let ColumnDataSlot::Stored {
+            sidecar,
+            read_tables,
+            ..
+        } = slot_of(1)
+        else {
+            panic!("carrier TableAccess must convert to Stored")
+        };
+        assert_eq!(
+            read_tables.iter().map(|t| t.as_ref()).collect::<Vec<_>>(),
+            vec!["s"],
+            "the slot keeps the inline read set for the graft"
+        );
+        let (kind, payload) = spill.read_raw(sidecar).unwrap();
+        assert_ne!(
+            kind,
+            RecordKind::ColumnMappings,
+            "tag-10 records store the full analysis"
+        );
+        let stored_ca: ColumnAnalysis = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(payload.len() as u64)
+            .deserialize(&payload)
+            .unwrap();
+        assert!(
+            stored_ca.read_tables.is_none(),
+            "canonical TableAccess payload clears read_tables"
+        );
+
+        let ColumnDataSlot::Stored { sidecar, .. } = slot_of(2) else {
+            panic!("DependsOn must always convert to Stored")
+        };
+        let (kind, payload) = spill.read_raw(sidecar).unwrap();
+        assert_eq!(kind, RecordKind::ColumnMappings);
+        let maps: Vec<ColumnMapping> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(payload.len() as u64)
+            .deserialize(&payload)
+            .unwrap();
+        assert_eq!(maps, vec![mapping("c")]);
+    }
+
+    /// 4c-3b (L1): routine bodies mirror the 4c-2 column-analysis spill — each chunk
+    /// pass moves non-empty `Inline` bodies into the build-spill container as
+    /// tag-carrying `Stored` refs, in node order and with exactly the same payload
+    /// framing as the `Inline` branch of `GraphStore::flush_records`, so the save-time
+    /// repack is byte-equivalent. Empty bodies stay `Inline` (they were never
+    /// externalized); the cursor converts freshly appended nodes on the next pass and
+    /// re-runs convert nothing; without `enable_build_spill` the pass is a no-op.
+    #[test]
+    fn should_spill_inline_routine_bodies_into_build_spill() {
+        use crate::graph::sidecar::{BuildColumnSpill, RecordKind};
+        use crate::graph::{
+            BodySqlSlot, Node, ProcedureBodySql, RoutineId, RoutineKind, SourceLocation,
+        };
+        use bincode::Options;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut ctx = crate::graph::builder::GraphBuildContext::new();
+        GraphBuilder::enable_build_spill(&mut ctx, &dir.path().join("store.bincode")).unwrap();
+
+        let file = std::sync::Arc::new(PathBuf::from("t.sql"));
+        let frag = |text: &str, line: usize| ProcedureBodySql {
+            sql_text: text.to_string(),
+            kind: "INSERT".to_string(),
+            line: Some(line),
+        };
+        let loc = SourceLocation {
+            file: file.clone(),
+            line: 1,
+        };
+        let id = |name: &str, kind| RoutineId {
+            schema: Some("app".to_string()),
+            package: None,
+            name: name.to_string(),
+            kind,
+        };
+        let bodies = || {
+            vec![
+                frag("insert into app.a select * from app.b", 2),
+                frag("commit", 9),
+            ]
+        };
+        ctx.graph.add_node(Node::Procedure {
+            id: id("p_etl", RoutineKind::Procedure),
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(bodies()),
+        });
+        ctx.graph.add_node(Node::Function {
+            id: id("f_cnt", RoutineKind::Function),
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![frag("select count(*) from app.b", 3)]),
+        });
+        ctx.graph.add_node(Node::Procedure {
+            id: id("p_empty", RoutineKind::Procedure),
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(Vec::new()),
+        });
+        ctx.graph.add_node(Node::Unresolved {
+            raw_expr: Box::new("dyn_call".to_string()),
+            context: Box::new("test".to_string()),
+        });
+
+        GraphBuilder::spill_body_sql(&mut ctx).unwrap();
+        let spill = ctx.build_spill.clone().unwrap();
+        assert_eq!(
+            spill.record_count(),
+            2,
+            "the two non-empty bodies append exactly one record each"
+        );
+
+        fn body_slot(graph: &crate::graph::CodeGraph, i: usize) -> &BodySqlSlot {
+            match &graph[petgraph::graph::NodeIndex::new(i)] {
+                Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => body_sql,
+                other => panic!("unexpected node {other:?}"),
+            }
+        }
+        let BodySqlSlot::Stored {
+            sidecar,
+            fragment_count,
+            total_bytes,
+        } = body_slot(&ctx.graph, 0)
+        else {
+            panic!("non-empty body must convert to Stored")
+        };
+        assert!(
+            BuildColumnSpill::owns(sidecar),
+            "build-time body refs carry the spill tag"
+        );
+        assert_eq!(*fragment_count, 2);
+        assert_eq!(
+            *total_bytes as usize,
+            bodies().iter().map(|f| f.sql_text.len()).sum::<usize>(),
+            "total_bytes is the sql_text byte sum, as flush_records computes it"
+        );
+        let first_offset = sidecar.offset;
+        let (kind, payload) = spill.read_raw(sidecar).unwrap();
+        assert_eq!(kind, RecordKind::BodySql);
+        let back: Vec<ProcedureBodySql> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(payload.len() as u64)
+            .deserialize(&payload)
+            .unwrap();
+        assert_eq!(back, bodies(), "the spilled payload round-trips exactly");
+        assert!(
+            matches!(
+                body_slot(&ctx.graph, 1),
+                BodySqlSlot::Stored {
+                    fragment_count: 1,
+                    ..
+                }
+            ),
+            "the function body converts too"
+        );
+        assert!(
+            matches!(body_slot(&ctx.graph, 2), BodySqlSlot::Inline(f) if f.is_empty()),
+            "empty bodies must stay Inline (flush_records never externalizes them)"
+        );
+
+        // Cursor semantics: appended nodes convert on the next pass, converted ones
+        // and untouched nodes do not move again, re-runs are no-ops.
+        ctx.graph.add_node(Node::Procedure {
+            id: id("p_late", RoutineKind::Procedure),
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![frag("update app.a set x = 1", 1)]),
+        });
+        GraphBuilder::spill_body_sql(&mut ctx).unwrap();
+        assert_eq!(
+            spill.record_count(),
+            3,
+            "only the appended node converts on the next pass"
+        );
+        let BodySqlSlot::Stored { sidecar, .. } = body_slot(&ctx.graph, 0) else {
+            panic!("converted slot must not churn")
+        };
+        assert_eq!(sidecar.offset, first_offset, "cursor skips converted nodes");
+        assert!(matches!(
+            body_slot(&ctx.graph, 4),
+            BodySqlSlot::Stored { .. }
+        ));
+        GraphBuilder::spill_body_sql(&mut ctx).unwrap();
+        assert_eq!(
+            spill.record_count(),
+            3,
+            "a re-run with no new nodes is a no-op"
+        );
+
+        // No spill container enabled → pure no-op (one-shot build() shape).
+        let mut plain = crate::graph::builder::GraphBuildContext::new();
+        plain.graph.add_node(Node::Procedure {
+            id: id("p_plain", RoutineKind::Procedure),
+            location: loc,
+            partial: false,
+            body_sql: BodySqlSlot::Inline(bodies()),
+        });
+        GraphBuilder::spill_body_sql(&mut plain).unwrap();
+        assert!(
+            matches!(
+                &plain.graph[petgraph::graph::NodeIndex::new(0)],
+                Node::Procedure {
+                    body_sql: BodySqlSlot::Inline(_),
+                    ..
+                }
+            ),
+            "without enable_build_spill the bodies stay resident"
+        );
+    }
+
+    /// Review note 2 (T2) teeth: the "serialize failed → hydrate a clone" branch of
+    /// `drop_identical_duplicate_edges` is the dedup path for spilled builds. Two
+    /// byte-identical `DependsOn` edges with `Stored` slots must collapse to one — exactly
+    /// the decision the all-`Inline` twin makes — while a same-group pair with distinct
+    /// payloads must survive in both. Corpus-level duplicate construction is impossible
+    /// (extractor `add_access` dedups by `(schema, name)`), so the pairs are synthesized.
+    #[test]
+    fn should_dedup_identical_stored_edges_via_hydration_in_drop_pass() {
+        use crate::graph::sidecar::SidecarRef;
+        use crate::graph::{CodeGraph, ColumnDataSlot, SourceLocation};
+        use crate::parser::{ColumnAnalysis, ColumnMapping, MappingKind};
+
+        let mapping = |col: &str| ColumnMapping {
+            target_table: None,
+            target_column: col.to_string(),
+            sources: vec![],
+            kind: MappingKind::Direct,
+            expression: None,
+            position: Some(0),
+        };
+        let dup = || ColumnAnalysis {
+            column_mappings: vec![mapping("d")],
+            ..ColumnAnalysis::default()
+        };
+        let diff_x = || ColumnAnalysis {
+            column_mappings: vec![mapping("x")],
+            ..ColumnAnalysis::default()
+        };
+        let diff_y = || ColumnAnalysis {
+            column_mappings: vec![mapping("y")],
+            ..ColumnAnalysis::default()
+        };
+
+        // offset -> canonical bare payload, mirroring `slot_hydrator` for tag 11.
+        let mut map: HashMap<u64, ColumnAnalysis> = HashMap::new();
+        let mut build = |stored: bool| -> CodeGraph {
+            let file = std::sync::Arc::new(PathBuf::from("v.sql"));
+            let mut graph = CodeGraph::new();
+            let proc = graph.add_node(Node::Unresolved {
+                raw_expr: Box::new("v".to_string()),
+                context: Box::new("test".to_string()),
+            });
+            let t1 = graph.add_node(Node::Unresolved {
+                raw_expr: Box::new("t1".to_string()),
+                context: Box::new("test".to_string()),
+            });
+            let t2 = graph.add_node(Node::Unresolved {
+                raw_expr: Box::new("t2".to_string()),
+                context: Box::new("test".to_string()),
+            });
+            // (line, dst, analysis, spill offset or None)
+            let edges = [
+                (7usize, t1, dup(), 100u64),
+                (7, t1, dup(), 101),
+                (9, t2, diff_x(), 200),
+                (9, t2, diff_y(), 201),
+            ];
+            for (line, dst, ca, offset) in edges {
+                let slot = if stored {
+                    map.insert(
+                        offset,
+                        ColumnAnalysis {
+                            column_mappings: ca.column_mappings.clone(),
+                            ..ColumnAnalysis::default()
+                        },
+                    );
+                    ColumnDataSlot::stored_from_inline(SidecarRef { offset, len: 1 }, &ca, 11)
+                } else {
+                    ColumnDataSlot::Inline(Box::new(ca))
+                };
+                graph.add_edge(
+                    proc,
+                    dst,
+                    Edge::DependsOn {
+                        location: SourceLocation {
+                            file: file.clone(),
+                            line,
+                        },
+                        column_analysis: slot,
+                    },
+                );
+            }
+            graph
+        };
+
+        let mut g_inline = build(false);
+        let mut g_stored = build(true);
+        let provider = |slot: &ColumnDataSlot| -> Option<ColumnAnalysis> {
+            let ColumnDataSlot::Stored {
+                sidecar,
+                read_tables,
+                ..
+            } = slot
+            else {
+                return None;
+            };
+            let mut ca = map.get(&sidecar.offset)?.clone();
+            ca.read_tables = Some(read_tables.iter().map(|t| t.to_string()).collect());
+            Some(ca)
+        };
+        GraphBuilder::drop_identical_duplicate_edges(&mut g_inline, &provider);
+        GraphBuilder::drop_identical_duplicate_edges(&mut g_stored, &provider);
+
+        let count_to = |g: &CodeGraph, dst: petgraph::graph::NodeIndex| -> usize {
+            g.edge_indices()
+                .filter(|&e| g.edge_endpoints(e).unwrap().1 == dst)
+                .count()
+        };
+        let (dup_idx, diff_idx) = {
+            let dup = g_inline
+                .node_indices()
+                .find(|&i| matches!(&g_inline[i], Node::Unresolved { raw_expr, .. } if &**raw_expr == "t1"))
+                .unwrap();
+            let diff = g_inline
+                .node_indices()
+                .find(|&i| matches!(&g_inline[i], Node::Unresolved { raw_expr, .. } if &**raw_expr == "t2"))
+                .unwrap();
+            (dup, diff)
+        };
+        assert_eq!(
+            count_to(&g_inline, dup_idx),
+            1,
+            "inline twin: identical DependsOn pair collapses"
+        );
+        assert_eq!(
+            count_to(&g_inline, diff_idx),
+            2,
+            "inline twin: distinct payloads survive"
+        );
+        assert_eq!(
+            count_to(&g_stored, dup_idx),
+            1,
+            "spilled build: identical Stored pair must collapse via the hydrate branch"
+        );
+        assert_eq!(
+            count_to(&g_stored, diff_idx),
+            2,
+            "spilled build: distinct Stored payloads must survive"
+        );
+    }
+    // ── 5a-3: map vs run resolve backends ─────────────────────────────
+
+    fn bk_proc(
+        graph: &mut crate::graph::CodeGraph,
+        schema: Option<&str>,
+        package: Option<&str>,
+        name: &str,
+    ) -> petgraph::graph::NodeIndex {
+        graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: schema.map(|s| s.to_string()),
+                package: package.map(|s| s.to_string()),
+                name: name.to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: crate::graph::SourceLocation {
+                file: std::sync::Arc::new(PathBuf::from("bk.sql")),
+                line: 1,
+            },
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::default(),
+        })
+    }
+
+    fn bk_unresolved(graph: &mut crate::graph::CodeGraph, raw: &str) -> petgraph::graph::NodeIndex {
+        graph.add_node(Node::Unresolved {
+            raw_expr: Box::new(raw.to_string()),
+            context: Box::new("bk".to_string()),
+        })
+    }
+
+    fn bk_call(
+        graph: &mut crate::graph::CodeGraph,
+        caller: petgraph::graph::NodeIndex,
+        target: petgraph::graph::NodeIndex,
+    ) {
+        graph.add_edge(
+            caller,
+            target,
+            Edge::DirectCall {
+                scope: crate::graph::CallScope::External,
+                location: crate::graph::SourceLocation {
+                    file: std::sync::Arc::new(PathBuf::from("bk.sql")),
+                    line: 2,
+                },
+            },
+        );
+    }
+
+    fn bk_graph() -> crate::graph::CodeGraph {
+        let mut g = crate::graph::CodeGraph::new();
+        let p1a = bk_proc(&mut g, Some("app"), None, "p1");
+        let _p1b = bk_proc(&mut g, Some("other"), None, "p1");
+        let _sp = bk_proc(&mut g, Some("s"), Some("pkg"), "sp");
+        let _x = bk_proc(&mut g, Some("s2"), None, "x");
+        let _dup1 = bk_proc(&mut g, Some("app"), None, "dup");
+        let _dup2 = bk_proc(&mut g, Some("app"), None, "dup");
+        let caller = bk_proc(&mut g, Some("app"), None, "main");
+        let _u1 = bk_unresolved(&mut g, "app.p1");
+        let _u2 = bk_unresolved(&mut g, "pkg.sp");
+        let _u3 = bk_unresolved(&mut g, "dup");
+        let _u4 = bk_unresolved(&mut g, "x");
+        let _u5 = bk_unresolved(&mut g, "s3.sp2");
+        let _u6 = bk_unresolved(&mut g, "SELF.foo");
+        // S6: schema-None candidate preferred; S7: ambiguous first candidate.
+        let _p3_none = bk_proc(&mut g, None, None, "p3");
+        let _p3_other = bk_proc(&mut g, Some("other"), None, "p3");
+        let _p4a = bk_proc(&mut g, Some("aa"), None, "p4");
+        let _p4b = bk_proc(&mut g, Some("bb"), None, "p4");
+        // S5 with a non-first winner: the caller-schema match is the LATER
+        // candidate, so dropping schema payloads (or mis-schemaring) cannot
+        // hide behind the S6/S7 first-candidate fallback (T4 mutation tooth).
+        let _pk1 = bk_proc(&mut g, Some("s2"), None, "pk");
+        let _pk2 = bk_proc(&mut g, Some("app"), None, "pk");
+        let _u7 = bk_unresolved(&mut g, "p3");
+        let _u8 = bk_unresolved(&mut g, "p4");
+        let _u9 = bk_unresolved(&mut g, "pk");
+        for u in [_u1, _u2, _u3, _u4, _u5, _u6, _u7, _u8, _u9] {
+            bk_call(&mut g, caller, u);
+        }
+        let _ = p1a;
+        g
+    }
+
+    fn bk_signature(g: &crate::graph::CodeGraph) -> Vec<(String, Vec<(u32, u32, Vec<u8>)>)> {
+        use petgraph::visit::EdgeRef;
+        let mut out = Vec::new();
+        for idx in g.node_indices() {
+            let mut edges = Vec::new();
+            for e in g.edges_directed(idx, petgraph::Direction::Outgoing) {
+                edges.push((
+                    idx.index() as u32,
+                    e.target().index() as u32,
+                    bincode::serialize(e.weight()).unwrap(),
+                ));
+            }
+            edges.sort();
+            out.push((NodeKey::from_node(&g[idx]).to_string(), edges));
+        }
+        out
+    }
+
+    #[test]
+    fn should_resolve_identically_through_map_and_run_backends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().join("bk.crun");
+        let mut g_maps = bk_graph();
+        let mut g_runs = g_maps.clone();
+        GraphBuilder::resolve_unresolved_nodes(&mut g_maps);
+        let stats = GraphBuilder::resolve_unresolved_nodes_runs(&mut g_runs, &base, 2).unwrap();
+        assert!(
+            stats.records > 0 && stats.spill_runs > 1,
+            "cap 2 must spill: {stats:?}"
+        );
+        assert_eq!(
+            bk_signature(&g_maps),
+            bk_signature(&g_runs),
+            "run-backed resolve must reproduce the map-backed graph exactly"
+        );
+        // Strategy coverage sanity: survivors and resolutions present.
+        assert!(g_maps.node_indices().any(
+            |i| matches!(&g_maps[i], Node::Unresolved { raw_expr, .. } if &**raw_expr == "s3.sp2")
+        ));
+        assert!(!g_maps.node_indices().any(|i| matches!(&g_maps[i], Node::Unresolved { raw_expr, .. } if &**raw_expr == "SELF.foo")), "noise removed");
     }
 }

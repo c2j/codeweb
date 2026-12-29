@@ -655,6 +655,198 @@ END;
     );
 }
 
+/// #200: a schema-qualified `schema.table.column` target must match column mappings,
+/// which store the bare table name — it used to return an empty tree silently.
+#[test]
+fn schema_qualified_column_target_resolves_lineage() {
+    let dir = TempDir::new().unwrap();
+    let root = project_with_sql(
+        &dir,
+        r#"
+CREATE TABLE public.raw_t(id NUMBER, qty NUMBER);
+CREATE TABLE public.dst_t(id NUMBER, total NUMBER);
+CREATE PROCEDURE prc_qualified AS BEGIN
+  INSERT INTO public.dst_t(id, total)
+  SELECT id, qty * 2 FROM public.raw_t;
+END;
+"#,
+    );
+
+    let out = lineage(&root, "public.dst_t.total", "upstream", "tree");
+    assert!(
+        out.contains("raw_t.qty"),
+        "schema-qualified column lineage missing:\n{out}"
+    );
+    assert!(
+        out.contains("prc_qualified"),
+        "writing routine missing:\n{out}"
+    );
+
+    // The qualified form must behave identically to the bare `table.column` form.
+    let bare = lineage(&root, "dst_t.total", "upstream", "tree");
+    for needle in ["raw_t.qty", "prc_qualified"] {
+        assert!(
+            bare.contains(needle),
+            "bare target lost '{needle}':\n{bare}"
+        );
+    }
+}
+
+/// #200: lineage target parse errors exit non-zero (exit 2, same convention as
+/// ambiguous node lookups); a resolvable target still exits 0.
+#[test]
+fn lineage_target_parse_errors_exit_nonzero() {
+    let dir = TempDir::new().unwrap();
+    let root = project_with_sql(&dir, PIPELINE_SQL);
+    let root_str = root.to_str().unwrap();
+
+    // Invalid format (`table.` with an empty column half) → non-zero.
+    let out = run_codeweb_in(&root, &["lineage", "fund_report.", "-p", root_str]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "invalid target must exit non-zero, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Invalid target format"),
+        "expected format error, stderr: {stderr}"
+    );
+
+    // Ambiguous bare table half across two schemas → non-zero.
+    let amb_dir = TempDir::new().unwrap();
+    let amb_root = project_with_sql(
+        &amb_dir,
+        r#"
+CREATE SCHEMA s1;
+CREATE SCHEMA s2;
+CREATE TABLE s1.ord(id NUMBER, amt NUMBER);
+CREATE TABLE s2.ord(id NUMBER, amt NUMBER);
+"#,
+    );
+    let out = run_codeweb_in(
+        &amb_root,
+        &["lineage", "ord.amt", "-p", amb_root.to_str().unwrap()],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "ambiguous target must exit non-zero, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("ambiguous across schemas"),
+        "expected ambiguity error, stderr: {stderr}"
+    );
+
+    // A normal query still exits 0.
+    let out = run_codeweb_in(
+        &root,
+        &[
+            "lineage",
+            "fund_report.net",
+            "--direction",
+            "upstream",
+            "-p",
+            root_str,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "resolvable lineage query must exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #200: `--strict` turns an empty lineage result into a non-zero exit while a
+/// populated one stays 0.
+#[test]
+fn lineage_strict_flag_gates_empty_results() {
+    let dir = TempDir::new().unwrap();
+    let root = project_with_sql(&dir, PIPELINE_SQL);
+    let root_str = root.to_str().unwrap();
+
+    // Column with no mappings: non-strict stays 0 with the visible note...
+    let out = run_codeweb_in(
+        &root,
+        &[
+            "lineage",
+            "fund_report.nope",
+            "--direction",
+            "upstream",
+            "-p",
+            root_str,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "non-strict empty result must keep exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("No column lineage"),
+        "empty result must stay visible on stderr"
+    );
+
+    // ...and --strict makes the same query fail.
+    let out = run_codeweb_in(
+        &root,
+        &[
+            "lineage",
+            "fund_report.nope",
+            "--direction",
+            "upstream",
+            "--strict",
+            "-p",
+            root_str,
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "--strict empty column lineage must exit non-zero, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("--strict"),
+        "strict failure must say so, stderr: {stderr}"
+    );
+
+    // Table-level: raw_trade has readers but no writers — upstream is empty.
+    let out = run_codeweb_in(
+        &root,
+        &[
+            "lineage",
+            "raw_trade",
+            "--direction",
+            "upstream",
+            "--strict",
+            "-p",
+            root_str,
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "--strict empty table lineage must exit non-zero"
+    );
+
+    // ...while a populated query under --strict still exits 0.
+    let out = run_codeweb_in(
+        &root,
+        &[
+            "lineage",
+            "fund_report.net",
+            "--direction",
+            "upstream",
+            "--strict",
+            "-p",
+            root_str,
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "--strict populated lineage must exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A MERGE statement's WHEN MATCHED UPDATE and WHEN NOT MATCHED INSERT clauses both
 /// produce column mappings.
 #[test]

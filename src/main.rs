@@ -419,6 +419,10 @@ enum Commands {
         #[arg(long)]
         flow_only: bool,
 
+        /// Exit non-zero when the query resolves to no lineage steps
+        #[arg(long)]
+        strict: bool,
+
         /// Project directory (default: current directory)
         #[arg(short, long, default_value = ".")]
         project: PathBuf,
@@ -914,11 +918,12 @@ fn main() {
     //
     // Windows main thread default stack = 1 MB (Linux/macOS = 8 MB).
     // ogsql-parser uses a recursive descent walker that recurses deeply on
-    // PL/pgSQL with nested SELECT/subquery expressions, which overflows the
-    // 1 MB stack on Windows (regress_where_subquery). 8 MB matches the Unix
-    // default and is also what rayon worker threads already use (see above).
+    // PL/pgSQL with nested SELECT/subquery expressions. Shared with rayon
+    // worker threads via project::configured_worker_stack_size_bytes()
+    // (default 16 MiB, overridable via CODEWEB_STACK_SIZE_MB).
+    let stack_size = project::configured_worker_stack_size_bytes();
     let exit_code = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(stack_size)
         .spawn(|| {
             if let Err(e) = run() {
                 eprintln!("error: {}", e);
@@ -936,14 +941,15 @@ fn main() {
 
 fn init_thread_pool(cli_threads: Option<usize>) {
     let threads = resolve_thread_count(cli_threads);
+    let stack_size = project::configured_worker_stack_size_bytes();
 
     let builder = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|idx| format!("codeweb-worker-{idx}"))
-        .spawn_handler(|thread| {
+        .spawn_handler(move |thread| {
             std::thread::Builder::new()
                 .name(thread.name().unwrap_or_default().to_string())
-                .stack_size(4 * 1024 * 1024)
+                .stack_size(stack_size)
                 .spawn(move || {
                     #[cfg(target_os = "macos")]
                     {
@@ -1065,10 +1071,18 @@ fn run() -> Result<()> {
             format,
             view,
             flow_only,
+            strict,
             project,
-        }) => cmd_lineage(
-            &target, &direction, depth, &format, &view, flow_only, &project,
-        ),
+        }) => cmd_lineage(LineageParams {
+            target: &target,
+            direction: &direction,
+            depth,
+            format: &format,
+            view: &view,
+            flow_only,
+            strict,
+            project: &project,
+        }),
         Some(Commands::Columns {
             procedure,
             package,
@@ -1509,7 +1523,16 @@ fn cmd_export(
     let mut proj = project::Project::find(project)?;
     let store = proj.load_store()?;
 
-    let full_graph = store.graph();
+    // JSON export materialises every column analysis (§5.3 row 9); a store loaded from disk
+    // keeps `Stored` slots and the serde bridge would drop them, so take a hydrated clone.
+    // The other formats never read column analysis and use the graph in place.
+    let hydrated;
+    let full_graph: &codeweb::graph::CodeGraph = if format == "json" {
+        hydrated = store.exportable_graph()?;
+        &hydrated
+    } else {
+        store.graph()
+    };
     let filtered_graph;
     let graph_to_export = if let Some(filter_query) = filter {
         filtered_graph = build_filtered_subgraph(full_graph, store, filter_query);
@@ -1620,7 +1643,7 @@ fn cmd_merge(stores: &[PathBuf], output: &Path, name: &str) -> Result<()> {
         loaded.push(store);
     }
 
-    let merged = graph::store::GraphStore::merge(loaded, name);
+    let mut merged = graph::store::GraphStore::merge(loaded, name);
     eprintln!(
         "Merged: {} nodes, {} edges",
         merged.graph().node_count(),
@@ -1661,7 +1684,7 @@ fn cmd_dedup(project: &Path, output: Option<&Path>, dry_run: bool) -> Result<()>
         store.save_bincode(out_path)?;
         eprintln!("Saved to {}", out_path.display());
     } else {
-        proj.save_store(&store)?;
+        proj.save_store(&mut store)?;
         eprintln!("Store updated in-place");
     }
 
@@ -1731,15 +1754,28 @@ fn cmd_trace(
     Ok(())
 }
 
-fn cmd_lineage(
-    target: &str,
-    direction: &str,
+struct LineageParams<'a> {
+    target: &'a str,
+    direction: &'a str,
     depth: usize,
-    format: &str,
-    view: &str,
+    format: &'a str,
+    view: &'a str,
     flow_only: bool,
-    project: &Path,
-) -> Result<()> {
+    strict: bool,
+    project: &'a Path,
+}
+
+fn cmd_lineage(p: LineageParams<'_>) -> Result<()> {
+    let LineageParams {
+        target,
+        direction,
+        depth,
+        format,
+        view,
+        flow_only,
+        strict,
+        project,
+    } = p;
     let mut proj = project::Project::find(project)?;
     let cfg = graph::lineage::LineageConfig {
         flow_min_overlap: proj.config().lineage.flow_min_overlap,
@@ -1773,7 +1809,9 @@ fn cmd_lineage(
             } else {
                 eprintln!("{}", message);
             }
-            return Ok(());
+            // Same convention as ambiguous/unresolvable node lookups: a target
+            // that cannot be parsed is a query error, not an empty result.
+            std::process::exit(2);
         }
     };
     let (table_name, column_name) = match &parsed_target {
@@ -1813,13 +1851,18 @@ fn cmd_lineage(
     };
 
     if let Some(column) = column_name {
-        let render = |dir: graph::lineage::LineageDirection| {
-            let node = graph::lineage::lineage_column(graph, table_name, column, dir, depth);
+        let mut found_any = false;
+        let mut render = |dir: graph::lineage::LineageDirection| {
+            let node = graph::lineage::lineage_column(store, table_name, column, dir, depth);
+            found_any |= !node.steps.is_empty();
             if node.steps.is_empty() {
+                let matched = graph::lineage::resolved_table_label(graph, table_name)
+                    .map(|label| format!(" (matched table '{label}')"))
+                    .unwrap_or_default();
                 eprintln!(
-                    "No column lineage for {}.{} — the column may be unknown, or its writers \
+                    "No column lineage for {}.{}{} — the column may be unknown, or its writers \
                      may not have been analyzed with column mappings.",
-                    table_name, column
+                    table_name, column, matched
                 );
             }
             match format.to_lowercase().as_str() {
@@ -1850,6 +1893,13 @@ fn cmd_lineage(
                     render(dir);
                 }
             }
+        }
+        if strict && !found_any {
+            eprintln!(
+                "error: no column lineage found for {}.{} (--strict)",
+                table_name, column
+            );
+            std::process::exit(1);
         }
         return Ok(());
     }
@@ -1894,19 +1944,19 @@ fn cmd_lineage(
     )> = Vec::new();
     match dir_spec {
         Some(dir) => {
-            up_node = graph::lineage::lineage_table(graph, table_idx, dir, depth, &cfg);
+            up_node = graph::lineage::lineage_table(store, table_idx, dir, depth, &cfg);
             roots.push((&up_node, dir));
         }
         None => {
             up_node = graph::lineage::lineage_table(
-                graph,
+                store,
                 table_idx,
                 graph::lineage::LineageDirection::Upstream,
                 depth,
                 &cfg,
             );
             down_node = graph::lineage::lineage_table(
-                graph,
+                store,
                 table_idx,
                 graph::lineage::LineageDirection::Downstream,
                 depth,
@@ -1935,6 +1985,15 @@ fn cmd_lineage(
         }
     }
 
+    if strict
+        && roots
+            .iter()
+            .all(|(node, _)| node.steps.is_empty() && node.children.is_empty())
+    {
+        eprintln!("error: no lineage found for '{}' (--strict)", table_name);
+        std::process::exit(1);
+    }
+
     // Format and output
     match format.to_lowercase().as_str() {
         "tree" => {
@@ -1948,7 +2007,7 @@ fn cmd_lineage(
                     out.push_str(&format!("── {} ──\n", label));
                 }
                 out.push_str(&graph::lineage::format_lineage_tree(
-                    node, graph, *dir, 0, &opts,
+                    node, store, *dir, 0, &opts,
                 ));
             }
             println_stdout!("{}", out);
@@ -2090,9 +2149,9 @@ fn cmd_columns(
     match format {
         "json" => {
             let result = if is_routine {
-                graph::columns::column_analysis_of_routine(graph, idx, table_filter)
+                graph::columns::column_analysis_of_routine(store, idx, table_filter)
             } else {
-                graph::columns::column_analysis_of_package(graph, idx, table_filter)
+                graph::columns::column_analysis_of_package(store, idx, table_filter)
             }
             .ok_or_else(|| error::CodeWebError::ExportError {
                 message: format!("failed to aggregate column analysis for '{}'", name),
@@ -2471,6 +2530,10 @@ fn cmd_stats(project: &Path) -> Result<()> {
     let mut proj = project::Project::find(project)?;
     let store = proj.load_store()?;
     let stats = store.stats();
+    // Tier 4 §4.6: the deep records-region digest check. It rehashes the whole container,
+    // so it runs only for a human invoking `stats`, never on load (open already did the
+    // O(1) header check). Captured here so the store borrow ends before `proj` is reused.
+    let records_digest = store.verify_records_digest()?;
 
     println_stdout!("Project: {}", proj.name());
     println_stdout!();
@@ -2512,6 +2575,25 @@ fn cmd_stats(project: &Path) -> Result<()> {
     println_stdout!();
     println_stdout!("  {:>12}  edges", stats.edges,);
     println_stdout!("  {:>12}  files", stats.files,);
+    // Tier 4 §4.3-4: these three come from the slot headers, not from hydrating bodies.
+    if stats.bodies > 0 {
+        println_stdout!();
+        println_stdout!("  {:>12}  routine bodies", stats.bodies);
+        println_stdout!("  {:>12}  body sql fragments", stats.body_fragments);
+        println_stdout!("  {:>12}  body sql bytes", stats.body_bytes);
+    }
+
+    // Tier 4 §4.6: the deep records-region digest check. It rehashes the whole container,
+    // so it runs only for a human invoking `stats`, never on load (open already did the
+    // O(1) header check). Absent when there is no container.
+    match records_digest {
+        Some(true) => println_stdout!("  {:>12}  records digest", "OK"),
+        Some(false) => println_stdout!(
+            "  {:>12}  records digest — MISMATCH (re-run codeweb analyze -p <root>)",
+            "CORRUPT"
+        ),
+        None => {}
+    }
 
     Ok(())
 }
@@ -3276,18 +3358,14 @@ fn cmd_trace_sql(sql: Option<&str>, file: Option<&Path>, project: &Path) -> Resu
                 print_sql_block(&lines, tag, 5);
                 println_stdout!();
             }
-            Node::Procedure {
-                id,
-                location,
-                body_sql,
-                ..
-            } => {
+            Node::Procedure { id, location, .. } => {
                 println_stdout!("  Procedure: {}  [{}%]", id, score_pct);
                 println_stdout!(
                     "    file:  {}:{}",
                     location.file.to_string_lossy(),
                     location.line
                 );
+                let body_sql = store.node_body_sql(*idx)?;
                 let matching: Vec<_> = body_sql
                     .iter()
                     .filter(|s| prepared.matches(&s.sql_text))
@@ -3321,18 +3399,14 @@ fn cmd_trace_sql(sql: Option<&str>, file: Option<&Path>, project: &Path) -> Resu
                 }
                 println_stdout!();
             }
-            Node::Function {
-                id,
-                location,
-                body_sql,
-                ..
-            } => {
+            Node::Function { id, location, .. } => {
                 println_stdout!("  Function: {}  [{}%]", id, score_pct);
                 println_stdout!(
                     "    file:  {}:{}",
                     location.file.to_string_lossy(),
                     location.line
                 );
+                let body_sql = store.node_body_sql(*idx)?;
                 let matching: Vec<_> = body_sql
                     .iter()
                     .filter(|s| prepared.matches(&s.sql_text))
@@ -3966,7 +4040,7 @@ fn cmd_import(
             .unwrap_or("imported")
     });
 
-    let store = graph::store::GraphStore::from_graph(project_name, parsed.graph);
+    let mut store = graph::store::GraphStore::from_graph(project_name, parsed.graph);
     let stats = store.stats();
 
     if output.extension().is_some_and(|e| e == "json") {

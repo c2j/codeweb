@@ -3,6 +3,7 @@ use petgraph::visit::EdgeRef;
 use petgraph::Direction;
 use std::collections::HashSet;
 
+use crate::graph::store::GraphStore;
 use crate::graph::{AccessMode, CodeGraph, ColumnSummary, Edge, Node, WriteKind};
 use crate::parser::{ColumnMapping, ColumnSource, MappingKind};
 
@@ -186,7 +187,7 @@ pub struct LineageNode {
 /// cycle that returns to an ancestor. Every parent→child edge records the connecting
 /// routine (the child's `via`) and its flow role/coverage (L0, issue #146).
 pub fn lineage_table(
-    graph: &CodeGraph,
+    store: &GraphStore,
     start_idx: NodeIndex,
     direction: LineageDirection,
     depth: usize,
@@ -194,7 +195,7 @@ pub fn lineage_table(
 ) -> LineageNode {
     let mut ancestors: HashSet<NodeIndex> = HashSet::new();
     ancestors.insert(start_idx);
-    build_table_lineage(graph, start_idx, direction, depth, cfg, &mut ancestors)
+    build_table_lineage(store, start_idx, direction, depth, cfg, &mut ancestors)
 }
 
 /// Record a step for `routine` in `steps`, merging with an existing entry for the same
@@ -276,13 +277,14 @@ fn entity_ddl_columns(graph: &CodeGraph, idx: NodeIndex) -> Option<Vec<String>> 
 /// - `coverage` = `(overlap, written_total)` when the origin has DDL columns, else `None`;
 /// - `has_column_data` = whether the connecting edges carried any column mappings.
 pub fn classify_edge_role(
-    graph: &CodeGraph,
+    store: &GraphStore,
     direction: LineageDirection,
     child_idx: NodeIndex,
     connector_idx: NodeIndex,
     parent_idx: NodeIndex,
     cfg: &LineageConfig,
 ) -> (EntityRole, Option<FlowCoverage>, bool) {
+    let graph = store.graph();
     let (origin, written) = match direction {
         LineageDirection::Upstream => (child_idx, parent_idx),
         LineageDirection::Downstream => (parent_idx, child_idx),
@@ -301,18 +303,17 @@ pub fn classify_edge_role(
     let mut has_column_data = false;
 
     // Routine case: the connector's column-producing write edges to the written table.
+    // `edge_column_analysis_or_empty` hydrates a `Stored` slot from the container and
+    // clones an `Inline` one, so a v19 store yields the same mappings as a live build.
     for edge_ref in graph.edges_connecting(connector_idx, written) {
         if let Edge::TableAccess {
-            modes,
-            write_kinds,
-            column_analysis,
-            ..
+            modes, write_kinds, ..
         } = edge_ref.weight()
         {
             if !modes.contains(AccessMode::Write) || !produces_columns(write_kinds) {
                 continue;
             }
-            if let Some(a) = column_analysis {
+            if let Some(a) = store.edge_column_analysis_or_empty(edge_ref.id()) {
                 if !a.column_mappings.is_empty() {
                     has_column_data = true;
                     mappings.extend(a.column_mappings.iter().cloned());
@@ -322,14 +323,12 @@ pub fn classify_edge_role(
     }
     // View case: DependsOn edges (view → base = origin) carry the view column mappings.
     for edge_ref in graph.edges_connecting(connector_idx, origin) {
-        if let Edge::DependsOn {
-            column_analysis: Some(a),
-            ..
-        } = edge_ref.weight()
-        {
-            if !a.column_mappings.is_empty() {
-                has_column_data = true;
-                mappings.extend(a.column_mappings.iter().cloned());
+        if let Edge::DependsOn { .. } = edge_ref.weight() {
+            if let Some(a) = store.edge_column_analysis_or_empty(edge_ref.id()) {
+                if !a.column_mappings.is_empty() {
+                    has_column_data = true;
+                    mappings.extend(a.column_mappings.iter().cloned());
+                }
             }
         }
     }
@@ -387,13 +386,14 @@ pub fn classify_edge_role(
 }
 
 fn build_table_lineage(
-    graph: &CodeGraph,
+    store: &GraphStore,
     idx: NodeIndex,
     direction: LineageDirection,
     depth: usize,
     cfg: &LineageConfig,
     ancestors: &mut HashSet<NodeIndex>,
 ) -> LineageNode {
+    let graph = store.graph();
     let mut steps: Vec<LineageStep> = Vec::new();
     let mut children: Vec<LineageChild> = Vec::new();
     let mut edges_without_column_data = 0usize;
@@ -452,9 +452,7 @@ fn build_table_lineage(
             }
             if modes.contains(AccessMode::Write)
                 && produces_columns(write_kinds)
-                && column_analysis
-                    .as_ref()
-                    .is_none_or(|a| a.column_mappings.is_empty())
+                && column_analysis.mapping_count() == 0
             {
                 edges_without_column_data += 1;
             }
@@ -475,18 +473,19 @@ fn build_table_lineage(
         for edge_ref in graph.edges_connecting(routine_idx, idx) {
             if let Edge::TableAccess {
                 modes,
-                column_analysis: Some(a),
+                column_analysis,
                 ..
             } = edge_ref.weight()
             {
                 // Any wanted-side edge carrying read_tables (even an empty set) means the
                 // store is statement-aware and the scope applies; only a store with NO
                 // read_tables at all (pre-#147) falls back to all reads/writes.
-                if modes.contains(wanted) {
-                    if let Some(rt) = &a.read_tables {
-                        have_scope = true;
-                        statement_tables.extend(rt.iter().map(|t| t.to_lowercase()));
-                    }
+                // `read_tables` is inline in both the `Inline` and `Stored` slot, so this
+                // hop filter never hydrates (§5.3, `should_not_hydrate_for_lineage_hop_filter`).
+                if modes.contains(wanted) && column_analysis.has_inline_read_tables() {
+                    have_scope = true;
+                    statement_tables
+                        .extend(column_analysis.read_tables_refs().map(|t| t.to_lowercase()));
                 }
             }
         }
@@ -513,13 +512,11 @@ fn build_table_lineage(
                             // Downstream: the child is downstream only when the write
                             // statement for it also reads `idx` — including through a
                             // cursor/record chain, which puts `idx` in the write edge's
-                            // resolved read_tables.
+                            // resolved read_tables. Hydrate-free: `read_tables` is inline in
+                            // the slot for both `Inline` and `Stored`.
                             LineageDirection::Downstream => column_analysis
-                                .as_ref()
-                                .and_then(|a| a.read_tables.as_ref())
-                                .is_some_and(|rt| {
-                                    rt.iter().any(|t| t.eq_ignore_ascii_case(&idx_name))
-                                }),
+                                .read_tables_refs()
+                                .any(|t| t.eq_ignore_ascii_case(&idx_name)),
                         };
                         if !allowed {
                             continue;
@@ -543,7 +540,7 @@ fn build_table_lineage(
         for (target, target_modes, target_write_kinds) in hop_targets {
             push_step(&mut steps, routine_idx, routine_modes, &routine_write_kinds);
             let (role, coverage, _) =
-                classify_edge_role(graph, direction, target, routine_idx, idx, cfg);
+                classify_edge_role(store, direction, target, routine_idx, idx, cfg);
             let via_step = LineageStep {
                 routine_idx,
                 modes: target_modes,
@@ -563,7 +560,7 @@ fn build_table_lineage(
                     ancestors.insert(target);
                     children.push(LineageChild {
                         node: build_table_lineage(
-                            graph,
+                            store,
                             target,
                             direction,
                             depth - 1,
@@ -595,7 +592,7 @@ fn build_table_lineage(
             };
             push_step(&mut steps, step_routine, AccessMode::Read, &[]);
             let (role, coverage, _) =
-                classify_edge_role(graph, direction, other, step_routine, idx, cfg);
+                classify_edge_role(store, direction, other, step_routine, idx, cfg);
             let via_step = LineageStep {
                 routine_idx: step_routine,
                 modes: AccessMode::Read,
@@ -613,7 +610,7 @@ fn build_table_lineage(
                     ancestors.insert(other);
                     children.push(LineageChild {
                         node: build_table_lineage(
-                            graph,
+                            store,
                             other,
                             direction,
                             depth - 1,
@@ -829,16 +826,17 @@ fn entity_name(graph: &CodeGraph, idx: NodeIndex) -> String {
 /// Format lineage node as a tree string, honoring `--view` and `--flow-only`.
 pub fn format_lineage_tree(
     node: &LineageNode,
-    graph: &CodeGraph,
+    store: &GraphStore,
     direction: LineageDirection,
     indent: usize,
     opts: &DisplayOptions,
 ) -> String {
+    let graph = store.graph();
     match opts.view {
         LineageView::Tree => format_tree_view(node, graph, direction, indent, opts),
         LineageView::Entity => format_entity_view(node, graph, direction, indent, opts),
         LineageView::Relation => format_relation_view(node, graph, direction, indent, opts),
-        LineageView::Grouped => format_grouped_view(node, graph, direction, indent, opts),
+        LineageView::Grouped => format_grouped_view(node, store, direction, indent, opts),
     }
 }
 
@@ -1111,17 +1109,23 @@ fn format_relation_view_inner(
 
 /// Transformation summary of one routine's write edges into `node`, counted by mapping
 /// kind (issue #146 revision 6 — no fragile function-name extraction in v1).
-fn transform_summary(graph: &CodeGraph, routine: NodeIndex, node_idx: NodeIndex) -> Option<String> {
+fn transform_summary(
+    store: &GraphStore,
+    routine: NodeIndex,
+    node_idx: NodeIndex,
+) -> Option<String> {
+    let graph = store.graph();
     let (mut aggregate, mut derived, mut direct) = (0usize, 0usize, 0usize);
     let mut any = false;
     for edge_ref in graph.edges_connecting(routine, node_idx) {
-        if let Edge::TableAccess {
-            modes,
-            column_analysis: Some(a),
-            ..
-        } = edge_ref.weight()
-        {
-            if modes.contains(AccessMode::Write) && !a.column_mappings.is_empty() {
+        if let Edge::TableAccess { modes, .. } = edge_ref.weight() {
+            if !modes.contains(AccessMode::Write) {
+                continue;
+            }
+            if let Some(a) = store.edge_column_analysis_or_empty(edge_ref.id()) {
+                if a.column_mappings.is_empty() {
+                    continue;
+                }
                 any = true;
                 for m in &a.column_mappings {
                     match m.kind {
@@ -1146,11 +1150,12 @@ fn transform_summary(graph: &CodeGraph, routine: NodeIndex, node_idx: NodeIndex)
 /// transformation summary and flow/reference sub-lists.
 fn format_grouped_view(
     node: &LineageNode,
-    graph: &CodeGraph,
+    store: &GraphStore,
     direction: LineageDirection,
     indent: usize,
     opts: &DisplayOptions,
 ) -> String {
+    let graph = store.graph();
     let mut out = String::new();
     let indent_str = "  ".repeat(indent);
     out.push_str(&format!("{}{}", indent_str, node_key(graph, node.idx)));
@@ -1206,7 +1211,7 @@ fn format_grouped_view(
             routine_label,
             members.len()
         ));
-        if let Some(transform) = transform_summary(graph, routine, node.idx) {
+        if let Some(transform) = transform_summary(store, routine, node.idx) {
             out.push_str(&format!("{}   {}\n", "  ".repeat(indent + 2), transform));
         }
         let mut flow: Vec<&LineageChild> = members
@@ -1257,7 +1262,7 @@ fn format_grouped_view(
             }
             out.push_str(&format_grouped_view(
                 &member.node,
-                graph,
+                store,
                 direction,
                 indent + 2,
                 opts,
@@ -1477,16 +1482,16 @@ pub struct ColumnLineageStep {
 /// `a` and the read edge from `b`. Gathering across all of a routine's edges and then
 /// deduplicating is what keeps a self-referencing `UPDATE` from reporting every mapping
 /// twice.
-fn mappings_of_routine(graph: &CodeGraph, routine: NodeIndex) -> Vec<ColumnMapping> {
+fn mappings_of_routine(store: &GraphStore, routine: NodeIndex) -> Vec<ColumnMapping> {
+    let graph = store.graph();
     let mut out: Vec<ColumnMapping> = Vec::new();
     let mut seen: HashSet<ColumnMapping> = HashSet::new();
     for dir in [Direction::Outgoing, Direction::Incoming] {
         for edge_ref in graph.edges_directed(routine, dir) {
-            if let Edge::TableAccess {
-                column_analysis: Some(analysis),
-                ..
-            } = edge_ref.weight()
-            {
+            if let Edge::TableAccess { .. } = edge_ref.weight() {
+                let Some(analysis) = store.edge_column_analysis_or_empty(edge_ref.id()) else {
+                    continue;
+                };
                 for m in &analysis.column_mappings {
                     if seen.insert(m.clone()) {
                         out.push(m.clone());
@@ -1556,6 +1561,52 @@ fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// Split a possibly schema-qualified table reference into `(schema, bare_name)`.
+/// `schema.table` → `(Some("schema"), "table")`; a bare `table` → `(None, "table")`.
+fn split_table_ref(name: &str) -> (Option<&str>, &str) {
+    match name.rsplit_once('.') {
+        Some((schema, table)) if !schema.is_empty() && !table.is_empty() => (Some(schema), table),
+        _ => (None, name),
+    }
+}
+
+/// Whether a stored table reference (`mapping.target_table` or a
+/// [`ColumnSource::Column`] table) names the resolved table/view node
+/// `(node_schema, node_name)`.
+///
+/// The extractor stores bare table names while queries may be schema-qualified
+/// (`schema.table.column`), so the bare name is compared case-insensitively and the
+/// schema acts only as a filter: a qualified reference must agree with the node's
+/// schema, a bare one matches any schema (issue #200).
+fn table_ref_matches(table_ref: &str, node_schema: Option<&str>, node_name: &str) -> bool {
+    let (ref_schema, ref_name) = split_table_ref(table_ref);
+    if !ref_name.eq_ignore_ascii_case(node_name) {
+        return false;
+    }
+    match (ref_schema, node_schema) {
+        (Some(rs), Some(ns)) => eq(rs, ns),
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+/// Canonical `schema.name` label of the table/view node `name` resolves to, for
+/// diagnostics. `None` when the name is missing or ambiguous.
+pub fn resolved_table_label(graph: &CodeGraph, name: &str) -> Option<String> {
+    match lookup_table_node(graph, name) {
+        TableLookup::Found(idx) => match &graph[idx] {
+            Node::Table { schema, name, .. } | Node::View { schema, name, .. } => Some(
+                schema
+                    .as_deref()
+                    .map(|s| format!("{s}.{name}"))
+                    .unwrap_or_else(|| name.clone()),
+            ),
+            _ => None,
+        },
+        TableLookup::Ambiguous | TableLookup::Missing => None,
+    }
+}
+
 /// Trace one column's data flow.
 ///
 /// Upstream answers "what feeds this column": for each routine writing the table, the
@@ -1563,24 +1614,25 @@ fn eq(a: &str, b: &str) -> bool {
 /// Downstream answers "where does this column go": for each routine reading the table,
 /// the mappings that consume this column, then recursively their target columns.
 pub fn lineage_column(
-    graph: &CodeGraph,
+    store: &GraphStore,
     table: &str,
     column: &str,
     direction: LineageDirection,
     depth: usize,
 ) -> ColumnLineageNode {
     let mut seen = HashSet::new();
-    lineage_column_inner(graph, table, column, direction, depth, &mut seen)
+    lineage_column_inner(store, table, column, direction, depth, &mut seen)
 }
 
 fn lineage_column_inner(
-    graph: &CodeGraph,
+    store: &GraphStore,
     table: &str,
     column: &str,
     direction: LineageDirection,
     depth: usize,
     seen: &mut HashSet<(String, String)>,
 ) -> ColumnLineageNode {
+    let graph = store.graph();
     let mut node = ColumnLineageNode {
         table: table.to_string(),
         column: column.to_string(),
@@ -1594,6 +1646,15 @@ fn lineage_column_inner(
 
     let Some(table_idx) = find_table_node(graph, table) else {
         return node;
+    };
+    // Canonical (schema, name) of the resolved node: stored mappings carry bare table
+    // names while the query may be schema-qualified, so all table comparisons below go
+    // through `table_ref_matches` instead of comparing against the raw `table` string.
+    let (node_schema, node_name) = match &graph[table_idx] {
+        Node::Table { schema, name, .. } | Node::View { schema, name, .. } => {
+            (schema.as_deref(), name.as_str())
+        }
+        _ => return node,
     };
 
     // Routines on the relevant side of this table: writers for upstream, readers for
@@ -1612,13 +1673,13 @@ fn lineage_column_inner(
     }
 
     for routine in routines {
-        for mapping in mappings_of_routine(graph, routine) {
+        for mapping in mappings_of_routine(store, routine) {
             match direction {
                 LineageDirection::Upstream => {
                     let targets_this_column = mapping
                         .target_table
                         .as_deref()
-                        .is_some_and(|t| eq(t, table))
+                        .is_some_and(|t| table_ref_matches(t, node_schema, node_name))
                         && eq(&mapping.target_column, column);
                     if !targets_this_column {
                         continue;
@@ -1629,7 +1690,7 @@ fn lineage_column_inner(
                                 table: Some(src_table),
                                 column: src_column,
                             } => Some(lineage_column_inner(
-                                graph,
+                                store,
                                 src_table,
                                 src_column,
                                 direction,
@@ -1653,7 +1714,7 @@ fn lineage_column_inner(
                         ColumnSource::Column {
                             table: Some(t),
                             column: c,
-                        } => eq(t, table) && eq(c, column),
+                        } => table_ref_matches(t, node_schema, node_name) && eq(c, column),
                         _ => false,
                     });
                     if !consumes_this_column {
@@ -1663,7 +1724,7 @@ fn lineage_column_inner(
                         continue;
                     };
                     let next = lineage_column_inner(
-                        graph,
+                        store,
                         target_table,
                         &mapping.target_column,
                         direction,
@@ -1691,16 +1752,15 @@ fn lineage_column_inner(
     match direction {
         LineageDirection::Upstream => {
             for edge_ref in graph.edges_directed(table_idx, Direction::Outgoing) {
-                if let Edge::DependsOn {
-                    column_analysis: Some(analysis),
-                    ..
-                } = edge_ref.weight()
-                {
+                if let Edge::DependsOn { .. } = edge_ref.weight() {
+                    let Some(analysis) = store.edge_column_analysis_or_empty(edge_ref.id()) else {
+                        continue;
+                    };
                     for mapping in &analysis.column_mappings {
                         let targets_this = mapping
                             .target_table
                             .as_deref()
-                            .is_some_and(|t| eq(t, table))
+                            .is_some_and(|t| table_ref_matches(t, node_schema, node_name))
                             && eq(&mapping.target_column, column);
                         if !targets_this {
                             continue;
@@ -1711,7 +1771,7 @@ fn lineage_column_inner(
                                     table: Some(src_table),
                                     column: src_column,
                                 } => Some(lineage_column_inner(
-                                    graph,
+                                    store,
                                     src_table,
                                     src_column,
                                     direction,
@@ -1734,18 +1794,17 @@ fn lineage_column_inner(
         }
         LineageDirection::Downstream => {
             for edge_ref in graph.edges_directed(table_idx, Direction::Incoming) {
-                if let Edge::DependsOn {
-                    column_analysis: Some(analysis),
-                    ..
-                } = edge_ref.weight()
-                {
+                if let Edge::DependsOn { .. } = edge_ref.weight() {
                     let view_idx = edge_ref.source();
+                    let Some(analysis) = store.edge_column_analysis_or_empty(edge_ref.id()) else {
+                        continue;
+                    };
                     for mapping in &analysis.column_mappings {
                         let consumes_this = mapping.sources.iter().any(|s| match s {
                             ColumnSource::Column {
                                 table: Some(t),
                                 column: c,
-                            } => eq(t, table) && eq(c, column),
+                            } => table_ref_matches(t, node_schema, node_name) && eq(c, column),
                             _ => false,
                         });
                         if !consumes_this {
@@ -1755,7 +1814,7 @@ fn lineage_column_inner(
                             continue;
                         };
                         let next = lineage_column_inner(
-                            graph,
+                            store,
                             target_table,
                             &mapping.target_column,
                             direction,
@@ -1956,6 +2015,12 @@ pub fn parse_lineage_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wrap a freshly-built inline graph into a store so the CA-consuming traversal
+    /// entry points (which now take `&GraphStore`) can be exercised in unit tests.
+    fn store_of(graph: &CodeGraph) -> GraphStore {
+        GraphStore::from_graph("test", graph.clone())
+    }
     use crate::graph::{ColumnSummary, DataFlowKind, RoutineId, RoutineKind, SourceLocation};
     use crate::parser::ColumnAnalysis;
     use std::collections::BTreeMap;
@@ -2119,7 +2184,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         }
     }
 
@@ -2162,7 +2227,7 @@ mod tests {
                 modes: AccessMode::Write,
                 write_kinds: write_kinds.iter().copied().collect(),
                 location: loc(),
-                column_analysis: Some(Box::new(ColumnAnalysis {
+                column_analysis: crate::graph::ColumnDataSlot::Inline(Box::new(ColumnAnalysis {
                     alias_map: BTreeMap::new(),
                     column_refs: Vec::new(),
                     join_conditions: Vec::new(),
@@ -2181,6 +2246,194 @@ mod tests {
 
     fn cfg() -> LineageConfig {
         LineageConfig::default()
+    }
+
+    fn schema_table_node(schema: &str, name: &str) -> Node {
+        Node::Table {
+            schema: Some(schema.to_string()),
+            name: name.to_string(),
+            explicit: true,
+            system: false,
+            location: None,
+            columns: Box::new(Vec::new()),
+            partition_by: None,
+            distribute_by: None,
+            tablespace: None,
+            temporary: false,
+            unlogged: false,
+            ddl_source: None,
+        }
+    }
+
+    fn target_mapping(
+        target_table: &str,
+        target_column: &str,
+        source_table: &str,
+        source_column: &str,
+    ) -> ColumnMapping {
+        ColumnMapping {
+            target_table: Some(target_table.to_string()),
+            target_column: target_column.to_string(),
+            position: None,
+            sources: vec![ColumnSource::Column {
+                table: Some(source_table.to_string()),
+                column: source_column.to_string(),
+            }],
+            kind: MappingKind::Direct,
+            expression: None,
+        }
+    }
+
+    fn column_analysis(mappings: Vec<ColumnMapping>) -> Box<ColumnAnalysis> {
+        Box::new(ColumnAnalysis {
+            alias_map: BTreeMap::new(),
+            column_refs: Vec::new(),
+            join_conditions: Vec::new(),
+            cross_table_equalities: Vec::new(),
+            hard_filters: Vec::new(),
+            enum_mappings: Vec::new(),
+            select_into: Vec::new(),
+            insert_columns: Vec::new(),
+            update_columns: Vec::new(),
+            column_mappings: mappings,
+            read_tables: None,
+        })
+    }
+
+    /// #200: the extractor stores `target_table` as the bare table name, so a
+    /// schema-qualified `schema.table.column` query must still match — it used to
+    /// compare "schema.table" against "table" and silently return zero steps.
+    #[test]
+    fn column_lineage_qualified_target_matches_bare_mapping_table() {
+        let mut graph = CodeGraph::new();
+        graph.add_node(schema_table_node("public", "src_t"));
+        let out = graph.add_node(schema_table_node("public", "orders"));
+        let prc = graph.add_node(proc_node("prc_load"));
+        write_edge(
+            &mut graph,
+            prc,
+            out,
+            vec![target_mapping("orders", "amt", "src_t", "amt")],
+            &[WriteKind::InsertSelect],
+        );
+
+        let node = lineage_column(
+            &store_of(&graph),
+            "public.orders",
+            "amt",
+            LineageDirection::Upstream,
+            5,
+        );
+        assert_eq!(
+            node.steps.len(),
+            1,
+            "schema-qualified target must match the bare target_table mapping"
+        );
+    }
+
+    /// #200 guard: the bare `table.column` form keeps working against the same graph.
+    #[test]
+    fn column_lineage_bare_target_still_matches() {
+        let mut graph = CodeGraph::new();
+        graph.add_node(schema_table_node("public", "src_t"));
+        let out = graph.add_node(schema_table_node("public", "orders"));
+        let prc = graph.add_node(proc_node("prc_load"));
+        write_edge(
+            &mut graph,
+            prc,
+            out,
+            vec![target_mapping("orders", "amt", "src_t", "amt")],
+            &[WriteKind::InsertSelect],
+        );
+
+        let node = lineage_column(
+            &store_of(&graph),
+            "orders",
+            "amt",
+            LineageDirection::Upstream,
+            5,
+        );
+        assert_eq!(node.steps.len(), 1);
+    }
+
+    /// #200: a qualified reference naming a different schema must not match.
+    #[test]
+    fn column_lineage_wrong_schema_does_not_match() {
+        let mut graph = CodeGraph::new();
+        graph.add_node(schema_table_node("public", "src_t"));
+        let out = graph.add_node(schema_table_node("public", "orders"));
+        let prc = graph.add_node(proc_node("prc_load"));
+        write_edge(
+            &mut graph,
+            prc,
+            out,
+            vec![target_mapping("other.orders", "amt", "src_t", "amt")],
+            &[WriteKind::InsertSelect],
+        );
+
+        let node = lineage_column(
+            &store_of(&graph),
+            "public.orders",
+            "amt",
+            LineageDirection::Upstream,
+            5,
+        );
+        assert!(
+            node.steps.is_empty(),
+            "a mapping qualified to another schema must not match"
+        );
+    }
+
+    /// #200 view path: a `schema.view.column` query resolves through the view's
+    /// DependsOn mappings, whose `target_table` is likewise the bare view name.
+    #[test]
+    fn column_lineage_qualified_view_target_matches() {
+        let mut graph = CodeGraph::new();
+        let base = graph.add_node(schema_table_node("public", "base_t"));
+        let view = graph.add_node(Node::View {
+            schema: Some("public".to_string()),
+            name: "v_q".to_string(),
+            explicit: true,
+            system: false,
+            location: None,
+            columns: Box::new(Vec::new()),
+            ddl_source: None,
+        });
+        graph.add_edge(
+            view,
+            base,
+            Edge::DependsOn {
+                location: loc(),
+                column_analysis: crate::graph::ColumnDataSlot::Inline(column_analysis(vec![
+                    target_mapping("v_q", "x", "base_t", "a"),
+                ])),
+            },
+        );
+
+        let node = lineage_column(
+            &store_of(&graph),
+            "public.v_q",
+            "x",
+            LineageDirection::Upstream,
+            5,
+        );
+        assert_eq!(
+            node.steps.len(),
+            1,
+            "schema-qualified view target must match the bare target_table mapping"
+        );
+    }
+
+    /// #200: bare names compare case-insensitively; a qualified reference must agree
+    /// with the node's schema, while a bare one matches any schema.
+    #[test]
+    fn table_ref_matches_compares_bare_name_and_filters_schema() {
+        assert!(table_ref_matches("orders", Some("public"), "orders"));
+        assert!(table_ref_matches("ORDERS", Some("public"), "orders"));
+        assert!(table_ref_matches("public.orders", Some("public"), "orders"));
+        assert!(!table_ref_matches("other.orders", Some("public"), "orders"));
+        assert!(!table_ref_matches("orders", Some("public"), "order_items"));
+        assert!(!table_ref_matches("public.orders", None, "orders"));
     }
 
     /// Wide target: 12 columns; a source feeding 10 is flow (≥ max(8, ceil(12×0.15))),
@@ -2221,8 +2474,14 @@ mod tests {
             &[WriteKind::InsertSelect],
         );
 
-        let (role, cov, has) =
-            classify_edge_role(&g, LineageDirection::Upstream, src, prc, out, &cfg());
+        let (role, cov, has) = classify_edge_role(
+            &store_of(&g),
+            LineageDirection::Upstream,
+            src,
+            prc,
+            out,
+            &cfg(),
+        );
         assert_eq!(role, EntityRole::Flow);
         assert_eq!(
             cov,
@@ -2233,8 +2492,14 @@ mod tests {
         );
         assert!(has);
 
-        let (role, cov, _) =
-            classify_edge_role(&g, LineageDirection::Upstream, cfg_t, prc, out, &cfg());
+        let (role, cov, _) = classify_edge_role(
+            &store_of(&g),
+            LineageDirection::Upstream,
+            cfg_t,
+            prc,
+            out,
+            &cfg(),
+        );
         assert_eq!(role, EntityRole::Reference);
         assert_eq!(
             cov,
@@ -2261,8 +2526,14 @@ mod tests {
             &[WriteKind::InsertSelect],
         );
 
-        let (role, cov, _) =
-            classify_edge_role(&g, LineageDirection::Upstream, src, prc, out, &cfg());
+        let (role, cov, _) = classify_edge_role(
+            &store_of(&g),
+            LineageDirection::Upstream,
+            src,
+            prc,
+            out,
+            &cfg(),
+        );
         assert_eq!(role, EntityRole::Flow);
         assert_eq!(
             cov,
@@ -2309,15 +2580,27 @@ mod tests {
             &[WriteKind::InsertSelect],
         );
 
-        let (role, _, _) =
-            classify_edge_role(&g, LineageDirection::Upstream, src8, prc, out, &cfg());
+        let (role, _, _) = classify_edge_role(
+            &store_of(&g),
+            LineageDirection::Upstream,
+            src8,
+            prc,
+            out,
+            &cfg(),
+        );
         assert_eq!(
             role,
             EntityRole::Flow,
             "8/12 overlap equals the 8-column floor"
         );
-        let (role, _, _) =
-            classify_edge_role(&g, LineageDirection::Upstream, src7, prc, out, &cfg());
+        let (role, _, _) = classify_edge_role(
+            &store_of(&g),
+            LineageDirection::Upstream,
+            src7,
+            prc,
+            out,
+            &cfg(),
+        );
         assert_eq!(role, EntityRole::Reference, "7/12 is one below the floor");
     }
 
@@ -2336,8 +2619,14 @@ mod tests {
             &[WriteKind::InsertSelect],
         );
 
-        let (role, cov, _) =
-            classify_edge_role(&g, LineageDirection::Upstream, src, prc, out, &cfg());
+        let (role, cov, _) = classify_edge_role(
+            &store_of(&g),
+            LineageDirection::Upstream,
+            src,
+            prc,
+            out,
+            &cfg(),
+        );
         assert_eq!(role, EntityRole::Unknown);
         assert_eq!(cov, None);
     }
@@ -2352,7 +2641,14 @@ mod tests {
         let prc = g.add_node(proc_node("prc"));
         write_edge(&mut g, prc, out, Vec::new(), &[WriteKind::Insert]);
 
-        let (_, _, has) = classify_edge_role(&g, LineageDirection::Upstream, src, prc, out, &cfg());
+        let (_, _, has) = classify_edge_role(
+            &store_of(&g),
+            LineageDirection::Upstream,
+            src,
+            prc,
+            out,
+            &cfg(),
+        );
         assert!(!has, "edge without column data must be flagged");
     }
 
@@ -2372,8 +2668,14 @@ mod tests {
             &[WriteKind::InsertSelect],
         );
 
-        let (role, cov, _) =
-            classify_edge_role(&g, LineageDirection::Downstream, child, prc, parent, &cfg());
+        let (role, cov, _) = classify_edge_role(
+            &store_of(&g),
+            LineageDirection::Downstream,
+            child,
+            prc,
+            parent,
+            &cfg(),
+        );
         assert_eq!(
             role,
             EntityRole::Flow,

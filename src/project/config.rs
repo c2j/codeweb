@@ -19,7 +19,7 @@ pub struct ProjectMeta {
     pub description: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct AnalysisConfig {
     #[serde(default)]
     pub paths: Vec<String>,
@@ -33,6 +33,22 @@ pub struct AnalysisConfig {
     /// Default: 100. Upper bound: 100 (set lower only).
     #[serde(default = "default_sql_chunk_size")]
     pub sql_chunk_size: usize,
+    /// Files per planned build shard (issue #202 §11.4-1, Tier 5a window).
+    /// 5a-1: drives only the `shard_plan` / `shard_residency` telemetry bills;
+    /// the build stays monolithic. Unset = `runtime::DEFAULT_BUILD_SHARD_FILES`.
+    #[serde(default)]
+    pub build_shard_files: Option<usize>,
+    /// Additionally flush the parsed skeleton (per-shard node blocks, one
+    /// global edge block) and the sorted symbol runs into a transient shard
+    /// container next to the store (issue #202 §11.4-1, Tier 5a-2), and run
+    /// the resolve post-pass on disk-resident sorted runs instead of the four
+    /// RAM indexes (Tier 5a-3). Default-on since 5a-3: the RAM graph is still
+    /// the build's source of truth, so the flush currently costs I/O and buys
+    /// determinism ground for the release path; the final store stays
+    /// byte-identical either way (twin tests). Set `shard_build = false` to
+    /// keep the pure-RAM build.
+    #[serde(default = "default_shard_build_on")]
+    pub shard_build: bool,
     /// Column names whose literal values `codeweb columns --format seed-hints`
     /// enumerates as `discriminator_values` (#181). Empty by default: codeweb has
     /// no built-in domain knowledge, so a project opts in explicitly.
@@ -47,6 +63,27 @@ pub struct AnalysisConfig {
 
 fn default_sql_chunk_size() -> usize {
     100
+}
+
+fn default_shard_build_on() -> bool {
+    true
+}
+
+// Kept in lockstep with `default_shard_build_on`: a missing `[analysis]`
+// section must mean the same thing as an empty one (issue #202 5a-3 default-on).
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            exclude: Vec::new(),
+            encoding: HashMap::new(),
+            java: JavaConfig::default(),
+            sql_chunk_size: default_sql_chunk_size(),
+            build_shard_files: None,
+            shard_build: default_shard_build_on(),
+            discriminator_columns: Vec::new(),
+        }
+    }
 }
 
 /// Java SQL extraction tuning.
@@ -188,6 +225,10 @@ name = "{}"
 paths = [{}]
 # exclude = ["**/test/**", "**/generated/**"]
 # sql_chunk_size = 100
+# Files per planned build shard (Tier 5a window); unset uses the built-in default.
+# build_shard_files = {shard_files}
+# Flush per-shard skeleton + symbol runs and resolve from disk runs (Tier 5a-2/5a-3).
+# shard_build = true
 # Columns whose literal values `columns --format seed-hints` enumerates as
 # discriminator_values, e.g. discriminator_columns = ["operation_no"]
 # discriminator_columns = []
@@ -206,7 +247,8 @@ format = "bincode"
 # ignore_columns = []
 "#,
             escape_toml_basic_string(name),
-            paths_toml
+            paths_toml,
+            shard_files = super::runtime::DEFAULT_BUILD_SHARD_FILES
         )
     }
 }
@@ -241,6 +283,65 @@ mod tests {
         assert!(
             ProjectConfig::default_template("p").contains("discriminator_columns"),
             "the generated codeweb.toml should document the new setting"
+        );
+    }
+
+    #[test]
+    fn build_shard_files_defaults_to_none_and_is_read_from_analysis() {
+        let absent = ProjectConfig::load("[project]\nname = \"p\"\n").expect("parse");
+        assert_eq!(
+            absent.analysis.build_shard_files, None,
+            "an unset knob must stay distinguishable from an explicit value"
+        );
+        let set =
+            ProjectConfig::load("[project]\nname = \"p\"\n\n[analysis]\nbuild_shard_files = 250\n")
+                .expect("parse");
+        assert_eq!(set.analysis.build_shard_files, Some(250));
+    }
+
+    #[test]
+    fn template_mentions_build_shard_files() {
+        assert!(
+            ProjectConfig::default_template("p").contains("build_shard_files"),
+            "the generated codeweb.toml should document the new setting"
+        );
+    }
+
+    #[test]
+    fn shard_build_defaults_on_since_5a3_and_is_read_from_analysis() {
+        let absent = ProjectConfig::load("[project]\nname = \"p\"\n").unwrap();
+        assert!(
+            absent.analysis.shard_build,
+            "5a-3 ships the knob default-on"
+        );
+        let off =
+            ProjectConfig::load("[project]\nname = \"p\"\n\n[analysis]\nshard_build = false\n")
+                .unwrap();
+        assert!(!off.analysis.shard_build, "explicit false keeps pure-RAM");
+        let set =
+            ProjectConfig::load("[project]\nname = \"p\"\n\n[analysis]\nshard_build = true\n")
+                .unwrap();
+        assert!(set.analysis.shard_build);
+    }
+
+    #[test]
+    fn template_mentions_shard_build() {
+        assert!(
+            ProjectConfig::default_template("p").contains("# shard_build = true"),
+            "the generated codeweb.toml must document the default-on knob"
+        );
+    }
+
+    #[test]
+    fn template_interpolates_the_default_shard_window() {
+        // Note #1 from PR #217 review: the template must track
+        // `DEFAULT_BUILD_SHARD_FILES` instead of a second literal.
+        assert!(
+            ProjectConfig::default_template("p").contains(&format!(
+                "# build_shard_files = {}",
+                crate::project::runtime::DEFAULT_BUILD_SHARD_FILES
+            )),
+            "template default must be interpolated from the runtime constant"
         );
     }
 }

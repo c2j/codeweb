@@ -1,0 +1,121 @@
+sections:
+  - hero
+  - command-box
+  - cards
+  - metrics
+  - faq
+  - cta
+
+hero:
+  eyebrow: SQL · MyBatis/iBatis · Java · JSP
+  title_lines:
+    - 看清遗留系统背后的
+    - 代码调用图。
+  desc: >
+    codeweb 将存储过程、Mapper XML、Java 与 JSP 解析为一张可遍历的语义图——
+    追踪调用方、计算影响面，并导出为 DOT、JSON、Mermaid 或 NDJSON。
+  note: 单一 Rust 二进制。增量重分析。不依赖数据库。
+  actions:
+    - label: 快速上手
+      url: zh/docs/
+      icon: fa-solid fa-book-open
+      style: primary
+    - label: CLI 参考
+      url: zh/docs/cli-reference/
+      icon: fa-solid fa-terminal
+      style: ghost
+
+command-box:
+  eyebrow: 一个循环
+  title: 三条命令完成分析与追踪
+  code: |
+    cargo build --release --features full
+    codeweb init my-project -d ./src/main/java -d ./sql
+    codeweb analyze && codeweb trace "process_order"
+  lang: bash
+  note: 第一次 `analyze` 全量解析;之后只重新解析指纹有变化的文件。
+
+cards:
+  eyebrow: 它连接什么
+  title: 四层源码，一张图
+  columns: 3
+  link_label: 阅读指南
+  items:
+    - name: SQL 存储过程
+      icon: fa-solid fa-database
+      meta: openGauss / GaussDB 方言
+      desc: 存储过程、函数、包、表、视图、触发器——带 `CALL`/`EXECUTE` 边，并为仅有 DML 引用的对象标记推测型(`*`)节点。
+      url: zh/docs/graph-model/
+    - name: MyBatis / iBatis Mapper
+      icon: fa-solid fa-file-code
+      meta: XML `<select>` `<insert>` `<update>` `<delete>`
+      desc: 按 `namespace.id` 键控的映射语句，与其 SQL 体触达的过程和表相连。
+      url: zh/docs/graph-model/
+    - name: Java 方法与类
+      icon: fa-brands fa-java
+      meta: 基于 tree-sitter
+      desc: 方法调用图、mapper id 桥接，以及注解或 JDBC 调用中内嵌的 SQL。
+      url: zh/docs/graph-model/
+    - name: JSP 脚本块
+      icon: fa-solid fa-file-lines
+      meta: 默认 feature `jsp`
+      desc: "`<% %>` 脚本块与 declaration 中的 SQL，经 Java 预处理器汇入同一张图。"
+      url: zh/docs/architecture/
+    - name: 影响面与血缘
+      icon: fa-solid fa-diagram-project
+      meta: 双向
+      desc: 追踪调用链、检查可达性、文件级影响、表级与列级血缘，以及声明式 JSON 查询引擎。
+      url: zh/docs/trace-and-query/
+    - name: HTTP 与 MCP 接口
+      icon: fa-solid fa-plug
+      meta: feature 门控 `serve` / `mcp`
+      desc: Cytoscape.js 浏览器 UI 加 13 个 REST 端点，以及面向 LLM 客户端的 11 个 MCP 工具——同一份 store 支撑所有接口。
+      url: zh/docs/serve/
+
+metrics:
+  eyebrow: 自己数一遍
+  title: 当前版本的接口规模
+  desc: 每个数字都能对照 codeweb v0.9.11 的仓库核实。
+  columns: 4
+  items:
+    - value: "25"
+      label: CLI 子命令
+      desc: 从 `init` 到 `conflicts`——见 CLI 参考
+      icon: fa-solid fa-terminal
+    - value: "13"
+      label: REST 端点
+      desc: 以 `serve` 构建时位于 `/api/v1` 下
+      icon: fa-solid fa-server
+    - value: "11"
+      label: MCP 工具
+      desc: 生命周期、查询、血缘与列级分析
+      icon: fa-solid fa-robot
+    - value: "26"
+      label: 节点类型标签
+      desc: 含推测型(`*`)变体与导入类型
+      icon: fa-solid fa-share-nodes
+
+faq:
+  eyebrow: 常见问题
+  title: 开始之前
+  items:
+    - question: 解析器接受哪种 SQL 方言?
+      answer: >
+        内置解析器面向 openGauss / GaussDB 方言。其他厂商方言可能只能
+        部分解析或解析失败。
+      open: true
+    - question: 默认构建包含 HTTP 服务和 MCP 服务吗?
+      answer: >
+        不包含。默认构建包括 CLI、TUI、JSP 与 Java 抽取。需要时以
+        `--features serve`、`--features mcp` 或 `--features full` 构建。
+    - question: codeweb 会执行 SQL 或连接数据库吗?
+      answer: >
+        不会。codeweb 只读取源码文件，并把状态写在项目目录的 `.codeweb/`
+        下。分析是静态的;动态 SQL 只会以未解析节点的形式出现。
+
+cta:
+  title: 从快速上手开始。
+  desc: 构建二进制，分析自带演示项目，几分钟内追踪第一条调用链。
+  label: 阅读文档
+  url: zh/docs/
+  style: primary

@@ -85,6 +85,40 @@ pub enum CodeWebError {
         found: u32,
         expected: u32,
     },
+
+    /// The records sidecar (`.codeweb/store.bincode.records`) and the store are
+    /// published as one generation: a crash between the two renames, a deleted
+    /// sidecar, or a hand-copied store must surface here instead of silently
+    /// returning "no payload for this node" (Tier 4 design §3.4).
+    #[error(
+        "records sidecar {} does not match the store: {}; \
+         run `codeweb analyze -p {}` to regenerate both files together",
+        .path.display(),
+        .reason,
+        .path.shell_quoted_project_root()
+    )]
+    SidecarMismatch { path: PathBuf, reason: String },
+
+    /// A single record inside an otherwise well-formed sidecar could not be read.
+    /// Reported with the record's offset so `doctor`-style tooling can point at it.
+    #[error("records sidecar {} has an unreadable record at offset {offset}: {reason}",
+        .path.display())]
+    CorruptRecord {
+        path: PathBuf,
+        offset: u64,
+        reason: String,
+    },
+
+    /// The `CODEWEB_RSS_LIMIT_MB` waterline (issue #202 clause 1) was crossed.
+    /// Surfaced as a regular error so the CLI exits non-zero with actionable
+    /// advice instead of being silently SIGKILLed by the kernel.
+    #[error("memory waterline exceeded at stage={stage}: rss_mb={rss_mb} >= limit_mb={limit_mb}\n{advice}")]
+    RssLimitExceeded {
+        stage: String,
+        rss_mb: u64,
+        limit_mb: u64,
+        advice: String,
+    },
 }
 
 /// `StoreVersionMismatch` 的 Display 在渲染时才计算修复命令的项目根（构造点可能

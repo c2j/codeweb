@@ -1223,7 +1223,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let node = traverse::TreeNode {
             idx: proc,

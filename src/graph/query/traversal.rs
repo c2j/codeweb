@@ -332,7 +332,7 @@ mod tests {
                 line: 0,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         }
     }
 
@@ -382,7 +382,7 @@ mod tests {
                     file: make_file(),
                     line: 1,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -414,7 +414,7 @@ mod tests {
                     file: make_file(),
                     line: 1,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
         graph.add_edge(
@@ -432,7 +432,7 @@ mod tests {
                     file: make_file(),
                     line: 1,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -567,7 +567,7 @@ mod tests {
                     file: make_file(),
                     line: 1,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 

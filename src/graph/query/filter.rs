@@ -130,7 +130,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         let filter = NodeFilter::new().with_type("proc");
         assert!(filter.matches(&proc));
@@ -153,7 +153,7 @@ mod tests {
                 file: Arc::new(PathBuf::from("test.sql")),
                 line: 1,
             },
-            column_analysis: None,
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
         };
         let filter = EdgeFilter::calls_only();
         assert!(filter.matches(&call_edge));

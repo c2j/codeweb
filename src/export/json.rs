@@ -820,7 +820,7 @@ pub fn to_json(graph: &CodeGraph) -> Result<String> {
                         write_kinds: wk_strs,
                         file: location.file.to_string_lossy().to_string(),
                         line: location.line,
-                        column_analysis: column_analysis.clone(),
+                        column_analysis: column_analysis.to_owned_option(),
                     },
                 }
             }
@@ -958,7 +958,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let table_idx = graph.add_node(Node::Table {
             schema: None,
@@ -991,7 +991,7 @@ mod tests {
                 modes: AccessMode::Write,
                 write_kinds,
                 location: loc,
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 

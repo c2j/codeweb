@@ -1,0 +1,124 @@
+sections:
+  - hero
+  - command-box
+  - cards
+  - metrics
+  - faq
+  - cta
+
+hero:
+  eyebrow: SQL · MyBatis/iBatis · Java · JSP
+  title_lines:
+    - See the call graph behind
+    - your legacy stack.
+  desc: >
+    codeweb parses stored procedures, mapper XML, Java, and JSP into one
+    traversable semantic graph — trace callers, compute impact, and export
+    to DOT, JSON, Mermaid, or NDJSON.
+  note: Single Rust binary. Incremental re-analysis. No database required.
+  actions:
+    - label: Get started
+      url: docs/
+      icon: fa-solid fa-book-open
+      style: primary
+    - label: CLI reference
+      url: docs/cli-reference/
+      icon: fa-solid fa-terminal
+      style: ghost
+
+command-box:
+  eyebrow: One loop
+  title: Analyze and trace in three commands
+  code: |
+    cargo build --release --features full
+    codeweb init my-project -d ./src/main/java -d ./sql
+    codeweb analyze && codeweb trace "process_order"
+  lang: bash
+  note: The first `analyze` parses everything; the next one re-parses only files whose fingerprint changed.
+
+cards:
+  eyebrow: What it connects
+  title: One graph across four source layers
+  columns: 3
+  link_label: Read the guide
+  items:
+    - name: SQL stored procedures
+      icon: fa-solid fa-database
+      meta: openGauss / GaussDB dialect
+      desc: Procedures, functions, packages, tables, views, triggers — with `CALL`/`EXECUTE` edges and inferred (`*`) nodes for DML-only references.
+      url: docs/graph-model/
+    - name: MyBatis / iBatis mappers
+      icon: fa-solid fa-file-code
+      meta: XML `<select>` `<insert>` `<update>` `<delete>`
+      desc: Mapped statements linked to the procedures and tables their SQL bodies touch, keyed by `namespace.id`.
+      url: docs/graph-model/
+    - name: Java methods and classes
+      icon: fa-brands fa-java
+      meta: tree-sitter based
+      desc: Method call graphs, mapper-id bridges, and SQL embedded in annotations or JDBC calls.
+      url: docs/graph-model/
+    - name: JSP scriptlets
+      icon: fa-solid fa-file-lines
+      meta: default feature `jsp`
+      desc: SQL in `<% %>` scriptlets and declarations flows into the same graph through a Java preprocessor.
+      url: docs/architecture/
+    - name: Impact and lineage
+      icon: fa-solid fa-diagram-project
+      meta: bidirectional
+      desc: Trace, inspect reachability, file-level impact, table and column lineage, and a declarative JSON query engine.
+      url: docs/trace-and-query/
+    - name: HTTP and MCP surfaces
+      icon: fa-solid fa-plug
+      meta: feature-gated `serve` / `mcp`
+      desc: A Cytoscape.js browser UI plus 13 REST endpoints, and 11 MCP tools for LLM clients — one store behind all of them.
+      url: docs/serve/
+
+metrics:
+  eyebrow: Count it yourself
+  title: Surfaces in the current release
+  desc: Every number is checkable against the repository of codeweb v0.9.11.
+  columns: 4
+  items:
+    - value: "25"
+      label: CLI subcommands
+      desc: from `init` to `conflicts` — see the CLI reference
+      icon: fa-solid fa-terminal
+    - value: "13"
+      label: REST endpoints
+      desc: under `/api/v1` when built with `serve`
+      icon: fa-solid fa-server
+    - value: "11"
+      label: MCP tools
+      desc: lifecycle, query, lineage, and column analysis
+      icon: fa-solid fa-robot
+    - value: "26"
+      label: node type tags
+      desc: including inferred (`*`) variants and imports
+      icon: fa-solid fa-share-nodes
+
+faq:
+  eyebrow: Questions
+  title: Before you start
+  items:
+    - question: Which SQL dialect does the parser accept?
+      answer: >
+        The bundled parser targets the openGauss / GaussDB dialect. Other
+        vendor dialects may parse partially or fail.
+      open: true
+    - question: Are the HTTP server and MCP server in the default build?
+      answer: >
+        No. The default build includes the CLI, TUI, JSP, and Java
+        extraction. Build with `--features serve`, `--features mcp`, or
+        `--features full` to add them.
+    - question: Does codeweb execute any SQL or touch a database?
+      answer: >
+        No. codeweb reads source files and writes its state under
+        `.codeweb/` in the project directory. Analysis is static; dynamic
+        SQL appears only as unresolved nodes.
+
+cta:
+  title: Start from the getting-started guide.
+  desc: Build the binary, analyze the bundled demo project, and trace your first chain in minutes.
+  label: Read the docs
+  url: docs/
+  style: primary

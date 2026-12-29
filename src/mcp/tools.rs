@@ -14,6 +14,7 @@ use codeweb::graph::key::NodeKey;
 use codeweb::graph::node_sub_type_tag;
 use codeweb::graph::query::spec::QuerySpec;
 use codeweb::graph::store::GraphStore;
+use codeweb::graph::store_serving::ServingStore;
 use codeweb::graph::traverse;
 use codeweb::graph::{CodeGraph, Node};
 use codeweb::project::Project;
@@ -22,7 +23,7 @@ use codeweb::project::Project;
 
 /// Graph snapshot swapped atomically by lifecycle tools (`codeweb_analyze`).
 struct GraphSnapshot {
-    store: Arc<GraphStore>,
+    store: ServingStore,
     project_name: String,
     empty_reason: Option<String>,
     /// No `codeweb.toml` has been found or created yet.
@@ -46,7 +47,7 @@ impl McpState {
     pub fn new(
         permitted_root: PathBuf,
         project: Option<Project>,
-        store: GraphStore,
+        store: ServingStore,
         project_name: String,
         empty_reason: Option<String>,
     ) -> Self {
@@ -56,7 +57,7 @@ impl McpState {
                 permitted_root,
                 project: Mutex::new(project),
                 graph: RwLock::new(GraphSnapshot {
-                    store: Arc::new(store),
+                    store,
                     project_name,
                     empty_reason,
                     uninitialized,
@@ -77,10 +78,17 @@ impl McpState {
         self.inner.project.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Clone the current store handle and drop the lock immediately, so long
-    /// queries never block a concurrent `codeweb_analyze`.
-    fn store_arc(&self) -> Arc<GraphStore> {
-        self.graph_snapshot().store.clone()
+    /// Clone the payload-capable store handle and drop the snapshot lock
+    /// immediately, so long queries never block a concurrent `codeweb_analyze`.
+    /// On the lazy view the first call decodes the GRAPH section once (5b-2).
+    fn store_handle(&self) -> std::result::Result<Arc<GraphStore>, String> {
+        self.graph_snapshot().store.graph().map_err(|e| {
+            serde_json::to_string(&serde_json::json!({
+                "status": "error",
+                "error": format!("failed to load the graph store: {e}"),
+            }))
+            .unwrap_or_default()
+        })
     }
 
     fn project_name(&self) -> String {
@@ -88,7 +96,8 @@ impl McpState {
     }
 
     fn graph_empty(&self) -> bool {
-        self.store_arc().graph().node_count() == 0
+        // Resident-layer answer: the emptiness gate must not force a decode.
+        self.graph_snapshot().store.node_count() == 0
     }
 
     fn empty_graph_response(&self) -> String {
@@ -163,14 +172,14 @@ impl Inner {
         let mut snapshot = self.graph.write().unwrap_or_else(|e| e.into_inner());
         if let Some(mut store) = project.take_store() {
             store.ensure_consistency_with_progress();
-            snapshot.store = Arc::new(store);
+            snapshot.store = ServingStore::from_store(store);
         }
         snapshot.uninitialized = false;
         snapshot.empty_reason = None;
 
         // Report the graph actually in memory, not the up-to-date short-circuit's zeros.
-        let nodes = snapshot.store.graph().node_count();
-        let edges = snapshot.store.graph().edge_count();
+        let nodes = snapshot.store.node_count();
+        let edges = snapshot.store.edge_count();
 
         serde_json::to_string(&serde_json::json!({
             "status": "ready",
@@ -255,6 +264,9 @@ pub struct NodeDetailParams {
     pub ids: Vec<usize>,
     #[serde(default)]
     pub depth: Option<usize>,
+    /// Return whole `body_sql` fragments instead of a preview (issue #202 Tier 4).
+    #[serde(default)]
+    pub body_sql_full: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -269,6 +281,9 @@ pub struct TraceParams {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SearchSqlParams {
     pub sql: String,
+    /// Return whole `body_sql` fragments instead of a preview (issue #202 Tier 4).
+    #[serde(default)]
+    pub body_sql_full: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -429,7 +444,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let stats = store.stats();
         let project_name = self.project_name();
         let result = serde_json::json!({
@@ -468,7 +486,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let summaries = store.node_summaries();
         let search_lower = params.search.map(|s| s.to_lowercase());
         let type_filter = params.node_type.map(|t| t.to_lowercase());
@@ -538,7 +559,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let depth = params.depth.unwrap_or(1);
         let mut results: Vec<serde_json::Value> = Vec::new();
@@ -637,14 +661,12 @@ impl McpState {
                     id: proc_id,
                     location,
                     partial,
-                    body_sql,
                     ..
                 }
                 | Node::Function {
                     id: proc_id,
                     location,
                     partial,
-                    body_sql,
                     ..
                 } => {
                     properties
@@ -659,18 +681,47 @@ impl McpState {
                     if *partial {
                         properties.push(serde_json::json!({"label": "partial", "value": "true"}));
                     }
-                    if !body_sql.is_empty() {
-                        let body_sql_list: Vec<serde_json::Value> = body_sql
+                    // Bodies live in the records container since v18, so hydrate only the
+                    // node being rendered and cut huge text unless the caller asked for it
+                    // all (#202 Tier 4 §4.3-6).
+                    let preview =
+                        match store.body_sql_preview(idx, params.body_sql_full.unwrap_or(false)) {
+                            Ok(preview) => preview,
+                            Err(err) => {
+                                properties.push(serde_json::json!({
+                                    "label": "body_sql_error",
+                                    "value": err.to_string(),
+                                }));
+                                None
+                            }
+                        };
+                    if let Some(preview) = preview.as_ref() {
+                        let body_sql_list: Vec<serde_json::Value> = preview
+                            .fragments
                             .iter()
                             .map(|s| {
-                                serde_json::json!({
-                                    "sql": s.sql_text,
+                                let mut entry = serde_json::json!({
+                                    "sql": preview.text(s),
                                     "kind": s.kind,
-                                })
+                                });
+                                if preview.truncated {
+                                    entry["sql_bytes"] = serde_json::json!(s.sql_text.len());
+                                }
+                                entry
                             })
                             .collect();
                         properties
                             .push(serde_json::json!({"label": "body_sql", "value": body_sql_list}));
+                        if preview.truncated {
+                            properties.push(serde_json::json!({
+                                "label": "body_sql_truncated",
+                                "value": "true",
+                            }));
+                            properties.push(serde_json::json!({
+                                "label": "body_sql_total_bytes",
+                                "value": preview.total_bytes,
+                            }));
+                        }
                     }
                 }
                 Node::JavaMethod {
@@ -721,7 +772,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let matches = store.search_nodes(&params.from);
 
@@ -759,7 +813,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let results = store.search_by_sql(&params.sql);
         let nodes: Vec<serde_json::Value> = results
@@ -769,26 +826,30 @@ impl McpState {
                 let detail = node_sub_type_tag(node);
                 let in_deg = graph.neighbors_directed(idx, Direction::Incoming).count();
                 let out_deg = graph.neighbors_directed(idx, Direction::Outgoing).count();
-                let body_sql = match node {
-                    Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => {
-                        if body_sql.is_empty() {
-                            None
-                        } else {
-                            Some(
-                                body_sql
-                                    .iter()
-                                    .map(|s| {
-                                        serde_json::json!({
-                                            "sql": s.sql_text,
-                                            "kind": s.kind,
-                                        })
-                                    })
-                                    .collect::<Vec<_>>(),
-                            )
-                        }
-                    }
-                    _ => None,
-                };
+                // Same contract as `codeweb_node_detail`: hydrate the node this result
+                // renders, keep the array shape, add the preview flags (§4.3-6).
+                let (preview, body_sql_error) =
+                    match store.body_sql_preview(idx, params.body_sql_full.unwrap_or(false)) {
+                        Ok(preview) => (preview, None),
+                        Err(err) => (None, Some(err.to_string())),
+                    };
+                let body_sql: Option<Vec<serde_json::Value>> = preview.as_ref().map(|preview| {
+                    preview
+                        .fragments
+                        .iter()
+                        .map(|s| {
+                            let mut entry = serde_json::json!({
+                                "sql": preview.text(s),
+                                "kind": s.kind,
+                            });
+                            if preview.truncated {
+                                entry["sql_bytes"] = serde_json::json!(s.sql_text.len());
+                            }
+                            entry
+                        })
+                        .collect()
+                });
+                let truncated = preview.as_ref().is_some_and(|p| p.truncated);
                 serde_json::json!({
                     "id": idx.index(),
                     "key": display_key,
@@ -797,6 +858,9 @@ impl McpState {
                     "in_degree": in_deg,
                     "out_degree": out_deg,
                     "body_sql": body_sql,
+                    "body_sql_truncated": truncated,
+                    "body_sql_total_bytes": preview.as_ref().map(|p| p.total_bytes),
+                    "body_sql_error": body_sql_error,
                 })
             })
             .collect();
@@ -824,7 +888,10 @@ impl McpState {
             }
         };
 
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         match spec.execute(store.as_ref()) {
             Ok(result) => serde_json::to_string(&result).unwrap_or_default(),
             Err(e) => {
@@ -852,7 +919,10 @@ impl McpState {
             return serde_json::to_string(&err).unwrap_or_default();
         }
 
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let table_filter = params.table.as_deref();
 
@@ -867,7 +937,7 @@ impl McpState {
                 });
                 return serde_json::to_string(&err).unwrap_or_default();
             }
-            codeweb::graph::columns::column_analysis_of_routine(graph, idx, table_filter)
+            codeweb::graph::columns::column_analysis_of_routine(store.as_ref(), idx, table_filter)
         } else {
             let name = params.package.as_ref().expect("checked exactly-one above");
             let idx = match resolve_node(store.as_ref(), name, true) {
@@ -878,7 +948,7 @@ impl McpState {
                 let err = serde_json::json!({"error": format!("'{}' is not a package", name)});
                 return serde_json::to_string(&err).unwrap_or_default();
             }
-            codeweb::graph::columns::column_analysis_of_package(graph, idx, table_filter)
+            codeweb::graph::columns::column_analysis_of_package(store.as_ref(), idx, table_filter)
         };
 
         match result {
@@ -898,7 +968,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let depth = params.depth.unwrap_or(5);
         let direction = params.direction.as_deref().unwrap_or("both");
@@ -929,8 +1002,13 @@ impl McpState {
         match parsed {
             codeweb::graph::lineage::ParsedLineageTarget::Column(table, column) => {
                 let render = |dir: codeweb::graph::lineage::LineageDirection| {
-                    let node =
-                        codeweb::graph::lineage::lineage_column(graph, &table, &column, dir, depth);
+                    let node = codeweb::graph::lineage::lineage_column(
+                        store.as_ref(),
+                        &table,
+                        &column,
+                        dir,
+                        depth,
+                    );
                     codeweb::graph::lineage::format_column_lineage_json(&node, graph)
                 };
                 let json = match dir_spec {
@@ -962,20 +1040,24 @@ impl McpState {
                 let json = match dir_spec {
                     Some(dir) => {
                         let node = codeweb::graph::lineage::lineage_table(
-                            graph, table_idx, dir, depth, &cfg,
+                            store.as_ref(),
+                            table_idx,
+                            dir,
+                            depth,
+                            &cfg,
                         );
                         codeweb::graph::lineage::format_lineage_json(&node, graph, &opts)
                     }
                     None => {
                         let up = codeweb::graph::lineage::lineage_table(
-                            graph,
+                            store.as_ref(),
                             table_idx,
                             codeweb::graph::lineage::LineageDirection::Upstream,
                             depth,
                             &cfg,
                         );
                         let down = codeweb::graph::lineage::lineage_table(
-                            graph,
+                            store.as_ref(),
                             table_idx,
                             codeweb::graph::lineage::LineageDirection::Downstream,
                             depth,

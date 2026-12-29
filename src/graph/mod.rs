@@ -10,8 +10,14 @@ pub mod inspect;
 pub mod key;
 pub mod lineage;
 pub mod query;
+pub mod runmerge;
 pub mod search;
+pub mod shard;
+pub mod sidecar;
 pub mod store;
+pub mod store_envelope;
+pub mod store_index;
+pub mod store_serving;
 pub mod traverse;
 
 use bitflags::bitflags;
@@ -449,11 +455,366 @@ pub enum IndexConstraint {
     Unique,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcedureBodySql {
     pub sql_text: String,
     pub kind: String,
     pub line: Option<usize>,
+}
+
+/// Where a routine's body SQL fragments live: inline in the graph, or in the
+/// records sidecar with only a pointer here (issue #202 Tier 4, stage 4b-2).
+///
+/// `Inline` owns a `Vec`, so this type **cannot be `Copy`** — the design doc's
+/// §4.1 note claiming otherwise was wrong. Tier 4 needs the slot to be small and
+/// cheap to move, which `Clone` already gives.
+///
+/// Serialized inside `Node`, so the variant order is part of the store layout and
+/// must stay feature-independent; `guard_body_sql_slot_variant_indices` pins the
+/// bincode discriminants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodySqlSlot {
+    /// The fragments themselves. Every store before 4b-2 wrote this variant.
+    Inline(Vec<ProcedureBodySql>),
+    /// The fragments live in `.codeweb/store.bincode.records`. The two counts are
+    /// duplicated here on purpose: `stats` and the truncation display answer
+    /// "how many fragments, how many bytes" from the graph alone, no sidecar read.
+    Stored {
+        sidecar: sidecar::SidecarRef,
+        fragment_count: u32,
+        total_bytes: u32,
+    },
+}
+
+impl Default for BodySqlSlot {
+    fn default() -> Self {
+        Self::Inline(Vec::new())
+    }
+}
+
+impl From<Vec<ProcedureBodySql>> for BodySqlSlot {
+    fn from(fragments: Vec<ProcedureBodySql>) -> Self {
+        Self::Inline(fragments)
+    }
+}
+
+impl BodySqlSlot {
+    /// Whether the routine has no body SQL at all. A `Stored` slot with zero
+    /// fragments never gets written (nothing to externalize), so that branch is
+    /// defensive rather than reachable.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline(fragments) => fragments.is_empty(),
+            Self::Stored { fragment_count, .. } => *fragment_count == 0,
+        }
+    }
+
+    /// Fragment count without touching the sidecar.
+    pub fn fragment_count(&self) -> usize {
+        match self {
+            Self::Inline(fragments) => fragments.len(),
+            Self::Stored { fragment_count, .. } => *fragment_count as usize,
+        }
+    }
+
+    /// The inline fragments, or `None` when they are in the sidecar. Callers that
+    /// get `None` must go through `GraphStore::node_body_sql` instead of assuming
+    /// an empty body.
+    pub fn as_inline(&self) -> Option<&Vec<ProcedureBodySql>> {
+        match self {
+            Self::Inline(fragments) => Some(fragments),
+            Self::Stored { .. } => None,
+        }
+    }
+
+    /// Whether the payload needs a sidecar read.
+    pub fn is_stored(&self) -> bool {
+        matches!(self, Self::Stored { .. })
+    }
+}
+
+/// Serde bridge keeping the two on-disk shapes that `body_sql` has to serve.
+///
+/// JSON (`is_human_readable() == true`, i.e. `serde_json`) keeps the pre-4b-2
+/// array shape `"body_sql": [...]`; bincode 1.3.3 reports `false` and gets the
+/// derived variant encoding, so no `Stored` pointer can be mistaken for a body.
+/// A `Stored` slot has no array to show — its bytes are in a file JSON cannot
+/// reference — so exporting one fails loudly instead of emitting `[]`. Export
+/// paths hydrate first; see `GraphStore::hydrate_body_sql`.
+mod body_sql_slot_serde {
+    use super::{BodySqlSlot, ProcedureBodySql};
+    use serde::{de::Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(slot: &BodySqlSlot, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            match slot.as_inline() {
+                Some(fragments) => fragments.serialize(serializer),
+                None => Err(serde::ser::Error::custom(
+                    "body_sql is in the records sidecar; hydrate it before JSON export",
+                )),
+            }
+        } else {
+            slot.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BodySqlSlot, D::Error> {
+        if deserializer.is_human_readable() {
+            Vec::<ProcedureBodySql>::deserialize(deserializer).map(BodySqlSlot::Inline)
+        } else {
+            BodySqlSlot::deserialize(deserializer)
+        }
+    }
+}
+
+/// Inline copy of the tables a `TableAccess`/`DependsOn` edge reads, kept beside the
+/// [`ColumnDataSlot`] so the columns/lineage consumers answer "which tables" without
+/// a sidecar hydrate.
+///
+/// A boxed slice, not a `Vec`: `Box<[Box<str>]>` is 16 B resident instead of 24 B and
+/// serializes to the identical sequence on the wire, so it changes neither the bincode
+/// layout nor the JSON shape versus the `Vec<String>` it replaces.
+pub type ReadTablesInline = Box<[Box<str>]>;
+
+/// Zero-allocation view over a [`ColumnDataSlot`]'s inline `read_tables`, hiding the
+/// `Vec<String>` (from an `Inline` analysis) versus `Box<[Box<str>]>` (from a `Stored`
+/// slot) split so the lineage hop filter iterates `&str` without a sidecar read.
+pub enum ReadTablesRefs<'a> {
+    None,
+    Inline(std::slice::Iter<'a, String>),
+    Stored(std::slice::Iter<'a, Box<str>>),
+}
+
+impl<'a> Iterator for ReadTablesRefs<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ReadTablesRefs::None => None,
+            ReadTablesRefs::Inline(it) => it.next().map(String::as_str),
+            ReadTablesRefs::Stored(it) => it.next().map(Box::<str>::as_ref),
+        }
+    }
+}
+
+/// Where a `TableAccess`/`DependsOn` edge's `column_analysis` payload lives: inline in
+/// the graph during build (edge merging needs it there) or as a pointer into the records
+/// sidecar at rest (issue #202 Tier 4, stage 4c).
+///
+/// `Inline` owns a `Box<ColumnAnalysis>` and `Stored` owns a boxed `read_tables`, so
+/// this type **cannot be `Copy`** — the same `Clone`-only reality as [`BodySqlSlot`],
+/// and the same design-doc §5.1 `Copy` claim that does not survive `Box`.
+///
+/// Serialized inside `Edge`, so the variant order is part of the store layout and must
+/// stay feature-independent; `guard_column_data_slot_variant_indices` pins the bincode
+/// discriminants. The `Empty`/`Inline` split mirrors the field this replaces:
+/// `Empty` == the old `None`, `Inline(ca)` == the old `Some(Box::new(ca))`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum ColumnDataSlot {
+    /// The edge carries no column analysis. Replaces `Option::None`.
+    #[default]
+    Empty,
+    /// The full analysis, resident in the graph. Build/merge-time state; every store
+    /// before 4c wrote the equivalent `Some(..)` here.
+    Inline(Box<ColumnAnalysis>),
+    /// The analysis lives in `.codeweb/store.bincode.records`. `mapping_count` and
+    /// `read_tables` are duplicated inline so the common "how many mappings / which
+    /// tables" consumers answer from the graph alone — no sidecar read (issue #202
+    /// §5.2). `edge_kind_tag` records which `Edge` variant the record decodes back
+    /// into, so the reader reconstructs `TableAccess` vs `DependsOn` correctly.
+    Stored {
+        sidecar: sidecar::SidecarRef,
+        /// `column_mappings.len()`, kept inline for lineage diagnostics
+        /// (`edges_without_column_data`).
+        mapping_count: u32,
+        /// The owning `Edge` variant's declaration index — see [`Edge::kind_tag`].
+        edge_kind_tag: u8,
+        read_tables: ReadTablesInline,
+    },
+}
+
+impl ColumnDataSlot {
+    /// Whether the edge has no column analysis at all (the old `Option::is_none`).
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// `column_mappings.len()` without touching the sidecar. Backs the
+    /// `edges_without_column_data` diagnostic: a `Stored` slot whose record holds an
+    /// empty `column_mappings` still reports `0` here.
+    pub fn mapping_count(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Inline(analysis) => analysis.column_mappings.len(),
+            Self::Stored { mapping_count, .. } => *mapping_count as usize,
+        }
+    }
+
+    /// Which `Edge` variant a `Stored` record decodes back into; `None` for the
+    /// in-graph forms, which are already the right variant.
+    pub fn edge_kind_tag(&self) -> Option<u8> {
+        match self {
+            Self::Stored { edge_kind_tag, .. } => Some(*edge_kind_tag),
+            _ => None,
+        }
+    }
+
+    /// The inline analysis, or `None` when it is in the sidecar. Callers that get
+    /// `None` must hydrate through the store rather than assume an empty analysis.
+    pub fn as_inline(&self) -> Option<&ColumnAnalysis> {
+        match self {
+            Self::Inline(analysis) => Some(analysis),
+            _ => None,
+        }
+    }
+
+    /// Whether the edge's `read_tables` set is answerable **without** a sidecar read.
+    ///
+    /// `Inline` mirrors the `ColumnAnalysis.read_tables` option: `true` only once the
+    /// builder populated it (issue #147 statement scoping), `false` for a pre-#147 edge
+    /// so lineage falls back to connecting all of a routine's reads/writes. `Stored` is
+    /// always `true` because [`Self::from_inline`] only converts a slot whose
+    /// `read_tables` is already `Some` — an un-populated edge stays `Inline` and keeps
+    /// the `false` branch, so the tri-state survives the flush. `Empty` is `false`.
+    pub fn has_inline_read_tables(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Inline(analysis) => analysis.read_tables.is_some(),
+            Self::Stored { .. } => true,
+        }
+    }
+
+    /// Iterate the edge's `read_tables` with no allocation and no sidecar read, for the
+    /// lineage hop filter that runs per candidate edge (§5.2: hydrating a 51 B payload to
+    /// avoid a 51 B inline copy would re-buy the amplification the slot removed). Reads
+    /// from the `ColumnAnalysis` when `Inline`, from the boxed slice when `Stored`.
+    /// Yields nothing when [`Self::has_inline_read_tables`] is `false`; a present-but-empty
+    /// set (a bare `UPDATE t SET ...`) is a legitimate empty iteration, not a fallback.
+    pub fn read_tables_refs(&self) -> ReadTablesRefs<'_> {
+        match self {
+            Self::Empty => ReadTablesRefs::None,
+            Self::Inline(analysis) => match analysis.read_tables.as_ref() {
+                Some(tables) => ReadTablesRefs::Inline(tables.iter()),
+                None => ReadTablesRefs::None,
+            },
+            Self::Stored { read_tables, .. } => ReadTablesRefs::Stored(read_tables.iter()),
+        }
+    }
+
+    /// The inline `read_tables` a `Stored` slot carries, or `None`. `Inline` keeps its
+    /// `read_tables` inside the `ColumnAnalysis`, not in this slot.
+    pub fn read_tables_inline(&self) -> Option<&ReadTablesInline> {
+        match self {
+            Self::Stored { read_tables, .. } => Some(read_tables),
+            _ => None,
+        }
+    }
+
+    /// Whether the payload needs a sidecar read.
+    pub fn is_stored(&self) -> bool {
+        matches!(self, Self::Stored { .. })
+    }
+
+    /// The inline analysis as an owned `Option<Box<ColumnAnalysis>>`, for export DTOs still
+    /// shaped that way. `Empty` yields `None`; a `Stored` slot also yields `None` because its
+    /// bytes are not in the graph — callers hydrate first: a persisted store through
+    /// `GraphStore::edge_column_analysis`, and the build-time merge through its injected
+    /// hydrate provider (4c-2 spills `Inline` → `Stored` during chunked builds).
+    pub fn to_owned_option(&self) -> Option<Box<ColumnAnalysis>> {
+        self.as_inline().map(|analysis| Box::new(analysis.clone()))
+    }
+
+    /// Build the `Stored` form of a slot from a live `Inline` analysis that `flush_records`
+    /// has just written to the sidecar at `reference`. `mapping_count` and `read_tables`
+    /// are lifted out of the analysis so the common consumers answer them without a hydrate
+    /// (§5.2); `tag` is the owning `Edge` variant's [`Edge::kind_tag`], which tells the
+    /// reader whether the record is a full `ColumnAnalysis` (`TableAccess`) or a bare
+    /// `Vec<ColumnMapping>` (`DependsOn`, §5.3 row 7).
+    pub fn stored_from_inline(
+        reference: sidecar::SidecarRef,
+        analysis: &ColumnAnalysis,
+        tag: u8,
+    ) -> Self {
+        let read_tables: ReadTablesInline = analysis
+            .read_tables
+            .as_ref()
+            .map(|tables| {
+                tables
+                    .iter()
+                    .map(|t| -> Box<str> { t.as_str().into() })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self::Stored {
+            sidecar: reference,
+            mapping_count: analysis.column_mappings.len() as u32,
+            edge_kind_tag: tag,
+            read_tables,
+        }
+    }
+}
+
+/// `None` → `Empty`, `Some(b)` → `Inline(b)`. Lets builders that already produce the
+/// pre-4c `Option<Box<ColumnAnalysis>>` hand their value over with `.into()` instead of
+/// rewriting every branch.
+impl From<Option<Box<ColumnAnalysis>>> for ColumnDataSlot {
+    fn from(option: Option<Box<ColumnAnalysis>>) -> Self {
+        match option {
+            None => Self::Empty,
+            Some(analysis) => Self::Inline(analysis),
+        }
+    }
+}
+
+impl From<ColumnAnalysis> for ColumnDataSlot {
+    fn from(analysis: ColumnAnalysis) -> Self {
+        Self::Inline(Box::new(analysis))
+    }
+}
+
+/// Serde bridge keeping the two on-disk shapes `column_analysis` has to serve, exactly
+/// mirroring [`body_sql_slot_serde`] for `body_sql`.
+///
+/// JSON (`is_human_readable() == true`) keeps the pre-4c `Option` shape — `null` for
+/// `Empty`, the bare analysis object for `Inline` — so existing export consumers read it
+/// unchanged; a `Stored` slot has no object to show (its bytes are in a file JSON cannot
+/// reference) so exporting one fails loudly and callers hydrate first. bincode 1.3.3
+/// reports `false` and gets the derived variant encoding (the change that bumps
+/// `STORE_VERSION`).
+mod column_data_slot_serde {
+    use super::{ColumnAnalysis, ColumnDataSlot};
+    use serde::{de::Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        slot: &ColumnDataSlot,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            match slot {
+                ColumnDataSlot::Empty => serializer.serialize_none(),
+                ColumnDataSlot::Inline(analysis) => analysis.serialize(serializer),
+                ColumnDataSlot::Stored { .. } => Err(serde::ser::Error::custom(
+                    "column_analysis is in the records sidecar; hydrate it before JSON export",
+                )),
+            }
+        } else {
+            slot.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ColumnDataSlot, D::Error> {
+        if deserializer.is_human_readable() {
+            Option::<ColumnAnalysis>::deserialize(deserializer).map(|option| match option {
+                None => ColumnDataSlot::Empty,
+                Some(analysis) => ColumnDataSlot::Inline(Box::new(analysis)),
+            })
+        } else {
+            ColumnDataSlot::deserialize(deserializer)
+        }
+    }
 }
 
 /// A node in the call graph.
@@ -465,8 +826,8 @@ pub enum Node {
         location: SourceLocation,
         #[serde(default)]
         partial: bool,
-        #[serde(default)]
-        body_sql: Vec<ProcedureBodySql>,
+        #[serde(default, with = "body_sql_slot_serde")]
+        body_sql: BodySqlSlot,
     },
     /// A resolved SQL function.
     Function {
@@ -474,8 +835,8 @@ pub enum Node {
         location: SourceLocation,
         #[serde(default)]
         partial: bool,
-        #[serde(default)]
-        body_sql: Vec<ProcedureBodySql>,
+        #[serde(default, with = "body_sql_slot_serde")]
+        body_sql: BodySqlSlot,
     },
     /// An unresolved call target (e.g. dynamic SQL).
     #[allow(clippy::box_collection)]
@@ -803,13 +1164,13 @@ pub enum Edge {
         #[serde(serialize_with = "serialize_sorted_write_kinds")]
         write_kinds: std::collections::HashSet<WriteKind>,
         location: SourceLocation,
-        #[serde(default)]
-        column_analysis: Option<Box<ColumnAnalysis>>,
+        #[serde(default, with = "column_data_slot_serde")]
+        column_analysis: ColumnDataSlot,
     },
     DependsOn {
         location: SourceLocation,
-        #[serde(default)]
-        column_analysis: Option<Box<ColumnAnalysis>>,
+        #[serde(default, with = "column_data_slot_serde")]
+        column_analysis: ColumnDataSlot,
     },
     ContainsRoutine,
     TriggersRoutine {
@@ -888,6 +1249,37 @@ impl Edge {
             | Edge::AnchorsOn { .. } => EdgeCategory::Reference,
             Edge::Extends { .. } | Edge::Implements { .. } => EdgeCategory::Inheritance,
             Edge::CustomEdge { .. } => EdgeCategory::Reference,
+        }
+    }
+
+    /// The variant's declaration index, which is also its bincode variant discriminant.
+    ///
+    /// `ColumnDataSlot::Stored { edge_kind_tag }` records which variant a sidecar record
+    /// decodes back into; this is the single hand-authored mapping and
+    /// `should_keep_edge_kind_tag_in_sync_with_serde_discriminants` pins it to serde, so
+    /// inserting or reordering a variant cannot silently mis-tag stored records.
+    pub fn kind_tag(&self) -> u8 {
+        match self {
+            Edge::DirectCall { .. } => 0,
+            Edge::DynamicCall { .. } => 1,
+            Edge::CallsProcedure { .. } => 2,
+            Edge::InvokesMapper { .. } => 3,
+            Edge::CallsJava { .. } => 4,
+            Edge::UsesBuiltinFunction { .. } => 5,
+            Edge::ContainsMethod => 6,
+            Edge::ContainsSql => 7,
+            Edge::Extends { .. } => 8,
+            Edge::Implements { .. } => 9,
+            Edge::TableAccess { .. } => 10,
+            Edge::DependsOn { .. } => 11,
+            Edge::ContainsRoutine => 12,
+            Edge::TriggersRoutine { .. } => 13,
+            Edge::ReferencesType { .. } => 14,
+            Edge::UsesSequence { .. } => 15,
+            Edge::IndexesTable { .. } => 16,
+            Edge::AliasesObject { .. } => 17,
+            Edge::CustomEdge { .. } => 18,
+            Edge::AnchorsOn { .. } => 19,
         }
     }
 }
@@ -1003,6 +1395,286 @@ mod tests {
             idx_of(&bincode::serialize(&Edge::ContainsSql).unwrap()),
             7,
             "Edge::ContainsSql 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+    }
+
+    /// 持久化布局守卫（STORE_VERSION v17→v18，issue #202 Tier 4 4b-2）：
+    /// `Node::Procedure` / `Node::Function` 的 `body_sql` 从 `Vec<ProcedureBodySql>`
+    /// 变成 `BodySqlSlot`。bincode 用变体索引编码 enum，索引一漂，旧 store 就会把
+    /// `Inline` 当 `Stored` 读（或反之）——那不是报错，是静默拿到一个指向别处的
+    /// offset。这里钉死判别码，顺带钉死 `Node` 里两个例程变体的顺序。
+    #[test]
+    fn guard_body_sql_slot_variant_indices() {
+        let idx_of = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let inline = BodySqlSlot::Inline(vec![ProcedureBodySql {
+            sql_text: "select 1".to_string(),
+            kind: "SELECT".to_string(),
+            line: Some(3),
+        }]);
+        let stored = BodySqlSlot::Stored {
+            sidecar: sidecar::SidecarRef { offset: 0, len: 8 },
+            fragment_count: 1,
+            total_bytes: 9,
+        };
+        assert_eq!(
+            idx_of(&bincode::serialize(&inline).unwrap()),
+            0,
+            "BodySqlSlot::Inline 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        assert_eq!(
+            idx_of(&bincode::serialize(&stored).unwrap()),
+            1,
+            "BodySqlSlot::Stored 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        let proc = Node::Procedure {
+            id: RoutineId {
+                schema: None,
+                package: None,
+                name: "p".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: SourceLocation {
+                file: std::sync::Arc::new(std::path::PathBuf::from("a.sql")),
+                line: 1,
+            },
+            partial: false,
+            body_sql: inline.clone(),
+        };
+        assert_eq!(
+            idx_of(&bincode::serialize(&proc).unwrap()),
+            0,
+            "Node::Procedure 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        assert_eq!(
+            bincode::serialized_size(&stored).unwrap(),
+            24,
+            "Stored 形态的落盘宽度变了（判别码 4 + SidecarRef 12 + fragment_count 4 + total_bytes 4）"
+        );
+        // 人可读侧仍必须是裸数组：JSON 是 `save_json` / 导出的形状契约，
+        // 换成 {"Inline":[...]} 会让既有消费方静默读不到 body。
+        let proc_json = serde_json::to_string(&proc).unwrap();
+        assert!(
+            proc_json.contains(r#""body_sql":[{"sql_text":"select 1","kind":"SELECT","line":3}]"#),
+            "Node 的 JSON 里 body_sql 不再是数组形状：{}",
+            proc_json
+        );
+        assert!(
+            std::mem::size_of::<BodySqlSlot>() <= 32,
+            "BodySqlSlot 常驻 {} B，超过 32 B 说明槽位又装回了 payload",
+            std::mem::size_of::<BodySqlSlot>()
+        );
+        assert_ne!(
+            bincode::serialize(&inline).unwrap(),
+            bincode::serialize(&stored).unwrap(),
+            "两种形态必须可区分，否则 v18 的读写会串台"
+        );
+    }
+
+    /// 持久化布局守卫（issue #202 Tier 4 4c-1）：`ColumnDataSlot` 会成为 `Edge` 的落盘
+    /// 字段，bincode 用变体索引编码 enum——索引一漂，旧记录就会把 `Empty` 当 `Inline` 读
+    /// （或反之），把某个边界的 column 分析串到别的边上，静默错配而非报错。这里钉死判别码
+    /// 与 `Stored` 的落盘宽度；宽度若变大，多半是 payload（完整 `ColumnAnalysis`）又被塞回
+    /// 了图里，正是要避免的常驻膨胀。
+    #[test]
+    fn guard_column_data_slot_variant_indices() {
+        let idx_of = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let empty = ColumnDataSlot::Empty;
+        let inline = ColumnDataSlot::Inline(Box::<ColumnAnalysis>::default());
+        let stored = ColumnDataSlot::Stored {
+            sidecar: sidecar::SidecarRef { offset: 0, len: 8 },
+            mapping_count: 3,
+            edge_kind_tag: 10,
+            read_tables: Box::new([]),
+        };
+        assert_eq!(
+            idx_of(&bincode::serialize(&empty).unwrap()),
+            0,
+            "ColumnDataSlot::Empty 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        assert_eq!(
+            idx_of(&bincode::serialize(&inline).unwrap()),
+            1,
+            "ColumnDataSlot::Inline 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        assert_eq!(
+            idx_of(&bincode::serialize(&stored).unwrap()),
+            2,
+            "ColumnDataSlot::Stored 索引变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        // Stored 头部宽度：判别码 4 + SidecarRef 12 + mapping_count 4 + edge_kind_tag 1
+        // + 空 read_tables 序列长度前缀 8 = 29（read_tables 元素是变长，不计入固定预算）。
+        assert_eq!(
+            bincode::serialized_size(&stored).unwrap(),
+            29,
+            "ColumnDataSlot::Stored 落盘宽度变了：必须 bump STORE_VERSION 并显式迁移"
+        );
+        // 常驻侧必须仍是「小指针槽」——完整 CA 一旦回流内，本断言炸。
+        assert!(
+            std::mem::size_of::<ColumnDataSlot>() <= 64,
+            "ColumnDataSlot 常驻 {} B，过大说明 payload 又装回了图里",
+            std::mem::size_of::<ColumnDataSlot>()
+        );
+        // 三态互异，读写不能串台。
+        assert_ne!(
+            bincode::serialize(&empty).unwrap(),
+            bincode::serialize(&inline).unwrap()
+        );
+        assert_ne!(
+            bincode::serialize(&inline).unwrap(),
+            bincode::serialize(&stored).unwrap()
+        );
+    }
+
+    /// 守卫 `Edge::kind_tag` 手写的变体序号与 serde/bincode 判别码一致。
+    /// `ColumnDataSlot::Stored { edge_kind_tag }` 用它标记记录该还原成哪个边变体；一旦有人
+    /// 在 TableAccess(10)/DependsOn(11) 之前插入或重排变体，手写的 kind_tag 会与真实索引脱钩，
+    /// 落盘记录就被还原成错误的边类型——本测试逐一比对，逼出「改布局必改这里」。
+    #[test]
+    fn should_keep_edge_kind_tag_in_sync_with_serde_discriminants() {
+        let idx_of = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let file = Arc::new(PathBuf::from("t.sql"));
+        let loc = || SourceLocation {
+            file: file.clone(),
+            line: 1,
+        };
+        let samples = vec![
+            Edge::DirectCall {
+                scope: CallScope::External,
+                location: loc(),
+            },
+            Edge::DynamicCall {
+                raw_expr: "x".into(),
+                location: loc(),
+            },
+            Edge::CallsProcedure { location: loc() },
+            Edge::InvokesMapper { location: loc() },
+            Edge::CallsJava { location: loc() },
+            Edge::UsesBuiltinFunction { location: loc() },
+            Edge::ContainsMethod,
+            Edge::ContainsSql,
+            Edge::Extends { location: loc() },
+            Edge::Implements { location: loc() },
+            Edge::TableAccess {
+                flow_kind: DataFlowKind::DmlAccess,
+                modes: AccessMode::Read,
+                write_kinds: HashSet::new(),
+                location: loc(),
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
+            },
+            Edge::DependsOn {
+                location: loc(),
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
+            },
+            Edge::ContainsRoutine,
+            Edge::TriggersRoutine { location: loc() },
+            Edge::ReferencesType { location: loc() },
+            Edge::UsesSequence { location: loc() },
+            Edge::IndexesTable { location: loc() },
+            Edge::AliasesObject { location: loc() },
+            Edge::CustomEdge {
+                type_name: "x".into(),
+                properties: JsonMap::default(),
+                location: None,
+            },
+            Edge::AnchorsOn {
+                kind: AnchorKind::PercentType,
+                column: None,
+                site: AnchorSite::ReturnType,
+                location: loc(),
+            },
+        ];
+        assert_eq!(samples.len(), 20, "Edge 变体数变了，kind_tag 映射需同步");
+        for edge in &samples {
+            let tag = u32::from(edge.kind_tag());
+            let wire = idx_of(&bincode::serialize(edge).unwrap());
+            assert_eq!(
+                tag, wire,
+                "Edge::kind_tag={} 与 bincode 判别码={} 不符：变体被插入/重排，必须 bump STORE_VERSION 并同步 kind_tag",
+                tag, wire
+            );
+        }
+        // 两个携带 column 分析的变体，其序号是 edge_kind_tag 的关键锚点。
+        let table_access = Edge::TableAccess {
+            flow_kind: DataFlowKind::DmlAccess,
+            modes: AccessMode::Read,
+            write_kinds: HashSet::new(),
+            location: loc(),
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
+        };
+        let depends_on = Edge::DependsOn {
+            location: loc(),
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
+        };
+        assert_eq!(table_access.kind_tag(), 10);
+        assert_eq!(depends_on.kind_tag(), 11);
+    }
+
+    /// 4c-1 保留 `Edge.column_analysis` 的人可读 JSON 形状，与旧的
+    /// `Option<Box<ColumnAnalysis>>` 完全一致：`Empty` → `null`，`Inline` → 裸对象。
+    /// store 的 JSON 格式（`save_json`/`load_json`）直接序列化 `Edge`，所以「行为不变」这条
+    /// 论断正落在这个接缝上；`Stored` 的字节在 records 容器里、JSON 无法引用，必须显式报错
+    /// 而非静默降级成 `null`。镜像 `guard_body_sql_slot_variant_indices` 里的 JSON 裸数组断言。
+    #[test]
+    fn should_keep_column_data_slot_human_readable_shape_bare_object() {
+        let loc = || SourceLocation {
+            file: Arc::new(PathBuf::from("a.sql")),
+            line: 1,
+        };
+        let empty = Edge::DependsOn {
+            location: loc(),
+            column_analysis: ColumnDataSlot::Empty,
+        };
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(
+            json.contains(r#""column_analysis":null"#),
+            "Empty 不再序列化成 null：{}",
+            json
+        );
+
+        let inline = Edge::TableAccess {
+            flow_kind: DataFlowKind::DmlAccess,
+            modes: AccessMode::Read,
+            write_kinds: HashSet::new(),
+            location: loc(),
+            column_analysis: ColumnDataSlot::Inline(Box::<ColumnAnalysis>::default()),
+        };
+        let json = serde_json::to_string(&inline).unwrap();
+        assert!(
+            json.contains(r#""column_analysis":{"#),
+            "Inline 不再是裸对象：{}",
+            json
+        );
+        assert!(
+            !json.contains(r#""Inline""#) && !json.contains(r#""Stored""#),
+            "JSON 泄漏了内部枚举判别名：{}",
+            json
+        );
+
+        // 过桥往返：裸对象读回仍是 Inline，null 读回仍是 Empty。
+        let back: Edge = serde_json::from_str(&json).unwrap();
+        assert!(
+            matches!(
+                back,
+                Edge::TableAccess {
+                    column_analysis: ColumnDataSlot::Inline(_),
+                    ..
+                }
+            ),
+            "JSON 往返后 column_analysis 不再是 Inline"
+        );
+
+        let stored = Edge::DependsOn {
+            location: loc(),
+            column_analysis: ColumnDataSlot::Stored {
+                sidecar: sidecar::SidecarRef { offset: 0, len: 8 },
+                mapping_count: 1,
+                edge_kind_tag: 11,
+                read_tables: Box::new([]),
+            },
+        };
+        assert!(
+            serde_json::to_string(&stored).is_err(),
+            "Stored 槽位必须拒绝直接 JSON 导出，而不是静默写成 null"
         );
     }
 
@@ -1131,7 +1803,7 @@ mod tests {
                 file: Arc::new(PathBuf::from("t.sql")),
                 line: 1,
             },
-            column_analysis: None,
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
         };
 
         let json = serde_json::to_string(&edge).unwrap();
@@ -1647,7 +2319,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             };
             node_indices.push(graph.add_node(node));
         }
@@ -1721,7 +2393,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             },
             Node::Procedure {
                 id: RoutineId {
@@ -1732,7 +2404,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: true,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             },
             Node::Function {
                 id: RoutineId {
@@ -1743,7 +2415,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             },
             Node::Function {
                 id: RoutineId {
@@ -1754,7 +2426,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: true,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             },
             Node::Package {
                 schema: Some("public".to_string()),
@@ -1945,7 +2617,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         assert_eq!(node_type_tag(&proc), "proc");
 
@@ -1958,7 +2630,7 @@ mod tests {
             },
             location: loc.clone(),
             partial: true,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         };
         assert_eq!(node_type_tag(&partial_proc), "proc*");
 

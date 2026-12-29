@@ -1473,7 +1473,7 @@ mod tests {
             },
             location: loc("test.sql", 1),
             partial: false,
-            body_sql: vec![],
+            body_sql: crate::graph::BodySqlSlot::default(),
         }
     }
 
@@ -1508,7 +1508,7 @@ mod tests {
             modes: AccessMode::Read,
             write_kinds: HashSet::new(),
             location: loc("test.sql", 1),
-            column_analysis: None,
+            column_analysis: crate::graph::ColumnDataSlot::Empty,
         }
     }
 
@@ -2033,7 +2033,7 @@ mod tests {
                 },
                 location: loc.clone(),
                 partial: false,
-                body_sql: Vec::new(),
+                body_sql: crate::graph::BodySqlSlot::default(),
             };
             nodes.push(graph.add_node(node));
         }

@@ -258,7 +258,11 @@ CREATE TABLE archive.mid_yjqs_detail(id NUMBER);
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success());
+    // #200: an unparseable/ambiguous target is a query error — non-zero exit.
+    assert!(
+        !out.status.success(),
+        "ambiguous target must exit non-zero, stderr: {stderr}"
+    );
     assert!(
         stderr.contains("ambiguous across schemas"),
         "expected ambiguous-schema error, got: {stderr}"

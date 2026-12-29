@@ -183,7 +183,7 @@ pub fn classify_row(
         }
 
         // 2) Fingerprint match — check all body_sql entries
-        for bs in all_body_sql(caller_node) {
+        for bs in caller_body_sql(store, caller_idx) {
             if sql_text_fingerprint_matches(sql_text, &bs.sql_text) {
                 let path = build_all_caller_paths(caller_idx, target_idx, parent, store);
                 return MatchResult {
@@ -292,12 +292,19 @@ fn try_extract_routine_name(node: &Node) -> Option<&str> {
     }
 }
 
-fn all_body_sql(node: &Node) -> Vec<&crate::graph::ProcedureBodySql> {
-    match node {
-        Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => {
-            body_sql.iter().collect()
+/// Body fragments of a caller node, hydrated from the records container when the slot
+/// points there (#202 Tier 4). Non-routine callers have none.
+///
+/// `match_target` reports a `MatchResult`, not a `Result`, so an unreadable container
+/// leaves this caller unmatched and says so on stderr rather than passing for "this
+/// procedure has no SQL".
+fn caller_body_sql(store: &GraphStore, idx: NodeIndex) -> Vec<crate::graph::ProcedureBodySql> {
+    match store.node_body_sql(idx) {
+        Ok(fragments) => fragments,
+        Err(err) => {
+            eprintln!("mark: {}", err);
+            Vec::new()
         }
-        _ => vec![],
     }
 }
 

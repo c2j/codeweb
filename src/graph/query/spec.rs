@@ -299,7 +299,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         }
     }
 
@@ -353,7 +353,7 @@ mod tests {
                     file: make_file(),
                     line: 5,
                 },
-                column_analysis: None,
+                column_analysis: crate::graph::ColumnDataSlot::Empty,
             },
         );
 
@@ -391,7 +391,7 @@ mod tests {
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         let b = graph.add_node(Node::Procedure {
             id: RoutineId {
@@ -405,7 +405,7 @@ mod tests {
                 line: 2,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::default(),
         });
         graph.add_edge(
             a,
