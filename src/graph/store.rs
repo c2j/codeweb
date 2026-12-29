@@ -2034,11 +2034,12 @@ impl GraphStore {
             // after the last section, when offsets/lengths/digests are known.
             use crate::graph::store_envelope::{
                 MetaSection, SectionEntry, SectionTable, HEADER_LEN, KIND_BINCODE,
-                SECTION_FINGERPRINTS, SECTION_GRAPH, SECTION_LOCK_CLAUSES, SECTION_MANIFEST,
-                SECTION_META, SECTION_PREDICATES, SECTION_ROUTINE_PARAMS,
+                SECTION_ADJACENCY_SUMMARY, SECTION_FINGERPRINTS, SECTION_GRAPH,
+                SECTION_LOCK_CLAUSES, SECTION_MANIFEST, SECTION_META, SECTION_PREDICATES,
+                SECTION_ROUTINE_PARAMS, SECTION_SYMBOL_SUMMARY,
             };
 
-            let tags: [u32; 7] = [
+            let tags: [u32; 9] = [
                 SECTION_META,
                 SECTION_GRAPH,
                 SECTION_MANIFEST,
@@ -2046,6 +2047,8 @@ impl GraphStore {
                 SECTION_LOCK_CLAUSES,
                 SECTION_PREDICATES,
                 SECTION_ROUTINE_PARAMS,
+                SECTION_SYMBOL_SUMMARY,
+                SECTION_ADJACENCY_SUMMARY,
             ];
             let io_err = |e: std::io::Error| crate::error::CodeWebError::FileRead {
                 path: tmp_path.clone(),
@@ -2127,6 +2130,23 @@ impl GraphStore {
                 &mut pos,
                 SECTION_ROUTINE_PARAMS,
                 &self.routine_parameters,
+                &tmp_path,
+            )?);
+            // 5b-1 (§11.5-1): the two resident index layers, captured AFTER
+            // flush_records so the symbol bodies carry the canonical container
+            // refs this save just published.
+            filled.push(Self::write_envelope_section(
+                &mut writer,
+                &mut pos,
+                SECTION_SYMBOL_SUMMARY,
+                &crate::graph::store_index::build_symbol_summary(&self.graph),
+                &tmp_path,
+            )?);
+            filled.push(Self::write_envelope_section(
+                &mut writer,
+                &mut pos,
+                SECTION_ADJACENCY_SUMMARY,
+                &crate::graph::store_index::build_adjacency_summary(&self.graph),
                 &tmp_path,
             )?);
 
@@ -2986,12 +3006,22 @@ impl GraphStore {
     /// Stream-verify one section's crc32 over its exact byte range, then seek
     /// back and decode it straight off the file — the payload never exists as
     /// one extra RAM buffer.
-    fn read_envelope_section<T: serde::de::DeserializeOwned>(
+    pub(crate) fn read_envelope_section<T: serde::de::DeserializeOwned>(
         file: &mut std::fs::File,
         entry: &crate::graph::store_envelope::SectionEntry,
         path: &Path,
     ) -> crate::error::Result<T> {
-        use crate::graph::store_envelope::Crc32;
+        use crate::graph::store_envelope::{Crc32, KIND_BINCODE};
+        if entry.kind != KIND_BINCODE {
+            // #221 注 3: a section is only decoded under the kind this reader
+            // understands; a future kind fails here instead of misparsing.
+            return Err(crate::error::CodeWebError::ExportError {
+                message: format!(
+                    "section {:#x} declares unsupported kind {}",
+                    entry.tag, entry.kind
+                ),
+            });
+        }
         use bincode::Options;
         use std::io::{BufReader, Read, Seek, SeekFrom};
 
@@ -3115,7 +3145,13 @@ impl GraphStore {
 
             let mut store = Self::new("");
             for entry in &table.entries {
-                if !profile.wants(entry.tag) {
+                // #221 注 2: the graph's `Stored` pointers are only meaningful
+                // with the container binding META carries, so asking for the
+                // GRAPH pins META regardless of the profile's own mask.
+                let wants = profile.wants(entry.tag)
+                    || (entry.tag == crate::graph::store_envelope::SECTION_META
+                        && profile.wants(crate::graph::store_envelope::SECTION_GRAPH));
+                if !wants {
                     continue;
                 }
                 match entry.tag {
@@ -11922,9 +11958,9 @@ mod tests {
     #[test]
     fn should_read_v20_section_table_and_skip_unused_sections() {
         use crate::graph::store_envelope::{
-            crc32, LoadProfile, SectionTable, KIND_BINCODE, SECTION_FINGERPRINTS, SECTION_GRAPH,
-            SECTION_LOCK_CLAUSES, SECTION_MANIFEST, SECTION_META, SECTION_PREDICATES,
-            SECTION_ROUTINE_PARAMS,
+            crc32, LoadProfile, SectionTable, KIND_BINCODE, SECTION_ADJACENCY_SUMMARY,
+            SECTION_FINGERPRINTS, SECTION_GRAPH, SECTION_LOCK_CLAUSES, SECTION_MANIFEST,
+            SECTION_META, SECTION_PREDICATES, SECTION_ROUTINE_PARAMS, SECTION_SYMBOL_SUMMARY,
         };
 
         let dir = TempDir::new().unwrap();
@@ -12014,6 +12050,9 @@ mod tests {
                 SECTION_LOCK_CLAUSES,
                 SECTION_PREDICATES,
                 SECTION_ROUTINE_PARAMS,
+                // 5b-1 appended the two resident index layers (§11.5-1).
+                SECTION_SYMBOL_SUMMARY,
+                SECTION_ADJACENCY_SUMMARY,
             ],
             "every persisted field group gets its own section"
         );
@@ -12186,6 +12225,347 @@ mod tests {
         assert!(
             GraphStore::load_bincode(&path).is_err(),
             "a truncated table must not load"
+        );
+    }
+
+    /// 5b-1 Red (issue #202 §11.5-1): `save_bincode` must also emit the two
+    /// resident query-side index layers — a symbol summary (name/kind/schema →
+    /// node idx + canonical body ref) and an adjacency summary (per-node in/out
+    /// neighbor + edge-slot catalog) — as v20 sections 8 and 9.
+    #[test]
+    fn should_emit_symbol_and_adjacency_summary_sections_on_save() {
+        use crate::graph::store_envelope::{
+            SectionTable, KIND_BINCODE, SECTION_ADJACENCY_SUMMARY, SECTION_SYMBOL_SUMMARY,
+        };
+        use crate::graph::store_index::{AdjacencySummarySection, SymbolSummarySection};
+        use crate::graph::{DataFlowKind, Edge, RoutineId, RoutineKind, SourceLocation};
+
+        fn frag(sql_text: &str, line: usize) -> ProcedureBodySql {
+            ProcedureBodySql {
+                sql_text: sql_text.to_string(),
+                kind: "select".to_string(),
+                line: Some(line),
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("store.bincode");
+        let loc = SourceLocation {
+            file: Arc::new(std::path::PathBuf::from("s.sql")),
+            line: 1,
+        };
+        let mut graph = CodeGraph::new();
+        let n0 = graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("APP".to_string()),
+                package: None,
+                name: "P_CALLER".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![
+                frag("call app.pkg.p_callee()", 1),
+                frag("select 1", 2),
+            ]),
+        });
+        let n1 = graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("APP".to_string()),
+                package: Some("PKG".to_string()),
+                name: "P_CALLEE".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![frag("select x from app.orders for update", 1)]),
+        });
+        let n2 = graph.add_node(Node::Function {
+            id: RoutineId {
+                schema: None,
+                package: None,
+                name: "free_fn".to_string(),
+                kind: RoutineKind::Function,
+            },
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![]),
+        });
+        let n3 = graph.add_node(Node::Trigger {
+            name: "TG_ORDERS".to_string(),
+            table: vec!["app.orders".to_string()],
+            location: loc.clone(),
+        });
+        assert_eq!(n0.index(), 0);
+        assert_eq!(n1.index(), 1);
+        graph.add_edge(
+            n0,
+            n1,
+            Edge::CallsProcedure {
+                location: loc.clone(),
+            },
+        );
+        graph.add_edge(
+            n2,
+            n1,
+            Edge::TableAccess {
+                flow_kind: DataFlowKind::DmlAccess,
+                modes: crate::graph::AccessMode::empty(),
+                write_kinds: Default::default(),
+                location: loc,
+                column_analysis: Default::default(),
+            },
+        );
+
+        let mut store = GraphStore::from_graph("resident", graph);
+        store.save_bincode(&path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).expect("v20 table parses");
+        let section_payload = |tag: u32| -> Vec<u8> {
+            let entry = table
+                .entries
+                .iter()
+                .find(|e| e.tag == tag)
+                .unwrap_or_else(|| panic!("section {tag:#x} must be in the table"));
+            assert_eq!(entry.kind, KIND_BINCODE, "section {tag:#x} kind");
+            assert_eq!(entry.reserved, 0);
+            let span = &bytes[entry.offset as usize..(entry.offset + entry.len) as usize];
+            assert_eq!(
+                crate::graph::store_envelope::crc32(span),
+                entry.crc32,
+                "section {tag:#x} crc32 covers exactly its bytes"
+            );
+            span.to_vec()
+        };
+
+        // --- symbol summary ---
+        let syms: SymbolSummarySection =
+            bincode::deserialize(&section_payload(SECTION_SYMBOL_SUMMARY))
+                .expect("symbol summary decodes");
+        assert_eq!(syms.entries.len(), 4);
+        assert_eq!(syms.ordinal_by_idx.len(), 4);
+        let mut keys: Vec<&str> = syms.entries.iter().map(|e| e.key.as_str()).collect();
+        let sorted = {
+            let mut c = keys.clone();
+            c.sort_unstable();
+            c
+        };
+        assert_eq!(keys, sorted, "entries are sorted by their NodeKey string");
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "func:free_fn",
+                "proc:app.p_caller",
+                "proc:app.pkg.p_callee",
+                "trigger:tg_orders",
+            ],
+            "keys are the lowercased NodeKey renderings"
+        );
+        for (pos, entry) in syms.entries.iter().enumerate() {
+            assert_eq!(
+                syms.ordinal_by_idx[entry.idx as usize], pos as u32,
+                "ordinal_by_idx is the inverse permutation of entries"
+            );
+        }
+        let by_idx = |i: usize| &syms.entries[syms.ordinal_by_idx[i] as usize];
+        assert_eq!(by_idx(0).kind, "proc");
+        assert_eq!(by_idx(0).schema.as_deref(), Some("app"));
+        assert_eq!(by_idx(2).kind, "func");
+        assert_eq!(by_idx(2).schema, None);
+        assert_eq!(by_idx(3).kind, "trigger");
+        assert_eq!(by_idx(3).key, "trigger:tg_orders");
+
+        // Body refs must be the canonical post-flush pointers, not stale inline.
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+        for i in [0usize, 1] {
+            let slot = loaded.body_sql_slot(NodeIndex::new(i)).unwrap();
+            let BodySqlSlot::Stored { sidecar, .. } = slot else {
+                panic!("carrier {i} should have flushed to a Stored slot");
+            };
+            assert_eq!(
+                by_idx(i).body.as_ref(),
+                Some(sidecar),
+                "carrier {i}: the summary carries the canonical container ref"
+            );
+        }
+        assert_eq!(
+            by_idx(2).body,
+            None,
+            "an empty body is never a carrier, so the summary has no ref"
+        );
+
+        // --- adjacency summary (CSR over dense node idx) ---
+        let adj: AdjacencySummarySection =
+            bincode::deserialize(&section_payload(SECTION_ADJACENCY_SUMMARY))
+                .expect("adjacency summary decodes");
+        assert_eq!(adj.in_offsets.len(), 5, "node_count + 1 offsets");
+        assert_eq!(adj.out_offsets.len(), 5);
+        let in_of = |i: usize| {
+            let r = adj.in_offsets[i] as usize..adj.in_offsets[i + 1] as usize;
+            (adj.in_nodes[r.clone()].to_vec(), adj.in_edges[r].to_vec())
+        };
+        let out_of = |i: usize| {
+            let r = adj.out_offsets[i] as usize..adj.out_offsets[i + 1] as usize;
+            (adj.out_nodes[r.clone()].to_vec(), adj.out_edges[r].to_vec())
+        };
+        assert_eq!(in_of(0), (vec![], vec![]));
+        assert_eq!(out_of(0), (vec![1], vec![0]));
+        assert_eq!(
+            in_of(1),
+            (vec![0, 2], vec![0, 1]),
+            "neighbors and edge slots ascend per node"
+        );
+        assert_eq!(out_of(1), (vec![], vec![]));
+        assert_eq!(out_of(2), (vec![1], vec![1]));
+        assert_eq!(in_of(3), (vec![], vec![]));
+        assert_eq!(
+            adj.in_offsets[4] as usize + adj.out_offsets[4] as usize,
+            loaded.graph().edge_count() * 2,
+            "both endpoints of every edge are cataloged"
+        );
+    }
+
+    /// One-procedure fixture store for the 5b-1 read-side gates (§11.7 前置:
+    /// #221 注 2/注 3/注 4).
+    fn gate_fixture_store(dir: &TempDir) -> PathBuf {
+        use crate::graph::{RoutineId, RoutineKind, SourceLocation};
+        let path = dir.path().join("gates.bincode");
+        let mut graph = CodeGraph::new();
+        graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("app".to_string()),
+                package: None,
+                name: "p_gates".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: SourceLocation {
+                file: Arc::new(std::path::PathBuf::from("g.sql")),
+                line: 1,
+            },
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![ProcedureBodySql {
+                sql_text: "select 1".to_string(),
+                kind: "select".to_string(),
+                line: Some(1),
+            }]),
+        });
+        let mut store = GraphStore::from_graph("gates", graph);
+        store.save_bincode(&path).unwrap();
+        path
+    }
+
+    /// 5b-1 前置 #221 注 2: a profile that asks for the GRAPH must get META with
+    /// it — `Stored` body pointers without the container binding are the exact
+    /// combination that produces `records_missing_error` on first body touch.
+    #[test]
+    fn should_pin_the_meta_section_whenever_the_graph_is_loaded() {
+        use crate::graph::store_envelope::{LoadProfile, SECTION_META};
+        let dir = TempDir::new().unwrap();
+        let path = gate_fixture_store(&dir);
+        let profile = LoadProfile::full().without(SECTION_META);
+        let store = GraphStore::load_bincode_with_profile(&path, &profile)
+            .expect("a graph-only profile must still bind META implicitly");
+        assert_eq!(
+            store.project_name, "gates",
+            "META was silently skipped instead of pinned to the GRAPH"
+        );
+        assert_eq!(store.graph().node_count(), 1);
+        assert!(
+            store.sidecar.is_some(),
+            "the container binding must survive a without(META) profile"
+        );
+    }
+
+    /// 5b-1 前置 #221 注 3: a wanted section's declared `kind` is enforced, so a
+    /// future non-bincode kind can never be decoded as one. A section the
+    /// profile skips keeps its forward-compatible zero-read behavior.
+    #[test]
+    fn should_gate_a_wanted_section_on_its_declared_kind() {
+        use crate::graph::store_envelope::{LoadProfile, SectionTable, SECTION_FINGERPRINTS};
+        let dir = TempDir::new().unwrap();
+        let path = gate_fixture_store(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let idx = table
+            .entries
+            .iter()
+            .position(|e| e.tag == SECTION_FINGERPRINTS)
+            .unwrap();
+        let kind_at = SectionTable::entry_offset(idx) + 4;
+        bytes[kind_at..kind_at + 4].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let err = GraphStore::load_bincode(&path)
+            .expect_err("an unknown kind on a wanted section must not decode");
+        assert!(err.to_string().contains("kind"), "{err}");
+
+        let skipped = GraphStore::load_bincode_with_profile(
+            &path,
+            &LoadProfile::full().without(SECTION_FINGERPRINTS),
+        )
+        .expect("a skipped section of unknown kind stays a positional no-op");
+        assert_eq!(skipped.graph().node_count(), 1);
+    }
+
+    /// 5b-1 前置 #221 注 4: tags at or beyond the LoadProfile word width are
+    /// refused rather than silently unaddressable, and section spans must not
+    /// overlap — two entries aimed at one payload corrupt every later gate.
+    #[test]
+    fn should_refuse_overlapping_or_unaddressable_section_tables() {
+        use crate::graph::store_envelope::{
+            SectionTable, SECTION_FINGERPRINTS, SECTION_GRAPH, SECTION_MANIFEST,
+        };
+
+        // (a) MANIFEST aimed at GRAPH's span.
+        let dir = TempDir::new().unwrap();
+        let path = gate_fixture_store(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let graph_at = SectionTable::entry_offset(
+            table
+                .entries
+                .iter()
+                .position(|e| e.tag == SECTION_GRAPH)
+                .unwrap(),
+        );
+        let graph_off = u64::from_le_bytes(bytes[graph_at + 8..graph_at + 16].try_into().unwrap());
+        let manifest_at = SectionTable::entry_offset(
+            table
+                .entries
+                .iter()
+                .position(|e| e.tag == SECTION_MANIFEST)
+                .unwrap(),
+        );
+        bytes[manifest_at + 8..manifest_at + 16].copy_from_slice(&graph_off.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let err =
+            GraphStore::load_bincode(&path).expect_err("two sections cannot claim the same bytes");
+        assert!(
+            err.to_string().contains("overlap"),
+            "an overlap must be named as such: {err}"
+        );
+
+        // (b) a tag the load profile cannot address.
+        let dir = TempDir::new().unwrap();
+        let path = gate_fixture_store(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let fp_at = SectionTable::entry_offset(
+            table
+                .entries
+                .iter()
+                .position(|e| e.tag == SECTION_FINGERPRINTS)
+                .unwrap(),
+        );
+        bytes[fp_at..fp_at + 4].copy_from_slice(&40u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let err = GraphStore::load_bincode(&path)
+            .expect_err("a tag past the profile mask must fail loudly, not no-op");
+        assert!(
+            err.to_string().contains("addressable"),
+            "the refusal must name the profile range: {err}"
         );
     }
 }

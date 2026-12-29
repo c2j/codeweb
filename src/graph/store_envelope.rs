@@ -94,6 +94,11 @@ pub const SECTION_FINGERPRINTS: u32 = 4;
 pub const SECTION_LOCK_CLAUSES: u32 = 5;
 pub const SECTION_PREDICATES: u32 = 6;
 pub const SECTION_ROUTINE_PARAMS: u32 = 7;
+// 5b-1 (§11.5-1): the two resident query-side index layers. GraphStore itself
+// has no fields for them — they are consumed through
+// `store_index::ResidentIndexes` — so `full()` deliberately omits both.
+pub const SECTION_SYMBOL_SUMMARY: u32 = 8;
+pub const SECTION_ADJACENCY_SUMMARY: u32 = 9;
 
 /// Today's only section kind: a standalone `bincode::serialize` payload
 /// (same fixint encoding as the v19 whole-stream body).
@@ -206,6 +211,14 @@ impl SectionTable {
                 crc32: field(24, 28) as u32,
                 reserved: field(28, 32) as u32,
             };
+            if entry.tag >= 32 {
+                // #221 注 4: a LoadProfile mask is 32 bits wide; a tag past it
+                // can never be wanted *or* knowingly skipped.
+                return Err(table_err(format!(
+                    "section tag {:#x} is not addressable by a load profile",
+                    entry.tag
+                )));
+            }
             if entry.offset < table_end as u64 || !entry.offset.is_multiple_of(8) {
                 return Err(table_err(format!(
                     "section {:x} starts at unaligned offset {}",
@@ -226,6 +239,19 @@ impl SectionTable {
                 return Err(table_err(format!("duplicate section tag {:x}", entry.tag)));
             }
             entries.push(entry);
+        }
+        // #221 注 3: spans must tile, or two entries share bytes and every
+        // later per-section gate proves the wrong range.
+        let mut by_offset = entries.clone();
+        by_offset.sort_unstable_by_key(|e| e.offset);
+        for pair in by_offset.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if a.offset + a.len > b.offset {
+                return Err(table_err(format!(
+                    "sections {:#x} and {:#x} overlap",
+                    a.tag, b.tag
+                )));
+            }
         }
         Ok(Self {
             version,
@@ -274,6 +300,17 @@ impl LoadProfile {
     pub fn full() -> Self {
         Self {
             mask: ALL_4D1_SECTIONS,
+        }
+    }
+
+    /// 5b-1 (§11.5-1): the section set the resident query view needs — the two
+    /// summary layers plus META, because META is what authorizes the records
+    /// container the symbol refs address.
+    pub fn serving() -> Self {
+        Self {
+            mask: (1 << SECTION_META)
+                | (1 << SECTION_SYMBOL_SUMMARY)
+                | (1 << SECTION_ADJACENCY_SUMMARY),
         }
     }
 
