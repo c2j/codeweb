@@ -593,7 +593,9 @@ mod tests {
     /// refused, because every accessor indexes through those invariants.
     #[test]
     fn should_refuse_resident_sections_that_disagree_with_themselves() {
-        use crate::graph::store_envelope::{crc32, SectionTable, SECTION_ADJACENCY_SUMMARY, SECTION_SYMBOL_SUMMARY};
+        use crate::graph::store_envelope::{
+            crc32, SectionTable, SECTION_ADJACENCY_SUMMARY, SECTION_SYMBOL_SUMMARY,
+        };
 
         let patch_payload_last_u32 = |path: &std::path::Path, tag: u32, value: u32| {
             let bytes = std::fs::read(path).unwrap();
@@ -621,8 +623,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = save_fixture(&dir);
         patch_payload_last_u32(&path, SECTION_ADJACENCY_SUMMARY, 999_999);
-        let err = ResidentIndexes::load(&path)
-            .expect_err("CSR offsets must match the catalog lengths");
+        let err =
+            ResidentIndexes::load(&path).expect_err("CSR offsets must match the catalog lengths");
         assert!(
             err.to_string().contains("CSR offsets disagree"),
             "the refusal must name the CSR belt: {err}"
@@ -671,16 +673,17 @@ mod tests {
         for idx in 0..4u32 {
             let summary_body = view.entry(idx).unwrap().body;
             match slot_of(idx as usize) {
-                Some(BodySqlSlot::Stored { sidecar: ref_in_graph, .. }) => {
+                Some(BodySqlSlot::Stored {
+                    sidecar: ref_in_graph,
+                    ..
+                }) => {
                     assert_eq!(
-                        summary_body, Some(ref_in_graph),
+                        summary_body,
+                        Some(ref_in_graph),
                         "summary ref for node {idx} must equal the post-write-back slot"
                     );
                 }
-                _ => assert_eq!(
-                    summary_body, None,
-                    "a never-stored node must carry no ref"
-                ),
+                _ => assert_eq!(summary_body, None, "a never-stored node must carry no ref"),
             }
         }
         // And the addresses actually resolve in the new generation: the write-back

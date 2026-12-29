@@ -12483,9 +12483,7 @@ mod tests {
     /// profile skips keeps its forward-compatible zero-read behavior.
     #[test]
     fn should_gate_a_wanted_section_on_its_declared_kind() {
-        use crate::graph::store_envelope::{
-            LoadProfile, SectionTable, SECTION_FINGERPRINTS,
-        };
+        use crate::graph::store_envelope::{LoadProfile, SectionTable, SECTION_FINGERPRINTS};
         let dir = TempDir::new().unwrap();
         let path = gate_fixture_store(&dir);
         let mut bytes = std::fs::read(&path).unwrap();
@@ -12516,7 +12514,9 @@ mod tests {
     /// overlap — two entries aimed at one payload corrupt every later gate.
     #[test]
     fn should_refuse_overlapping_or_unaddressable_section_tables() {
-        use crate::graph::store_envelope::{SectionTable, SECTION_FINGERPRINTS, SECTION_GRAPH, SECTION_MANIFEST};
+        use crate::graph::store_envelope::{
+            SectionTable, SECTION_FINGERPRINTS, SECTION_GRAPH, SECTION_MANIFEST,
+        };
 
         // (a) MANIFEST aimed at GRAPH's span.
         let dir = TempDir::new().unwrap();
@@ -12530,8 +12530,7 @@ mod tests {
                 .position(|e| e.tag == SECTION_GRAPH)
                 .unwrap(),
         );
-        let graph_off =
-            u64::from_le_bytes(bytes[graph_at + 8..graph_at + 16].try_into().unwrap());
+        let graph_off = u64::from_le_bytes(bytes[graph_at + 8..graph_at + 16].try_into().unwrap());
         let manifest_at = SectionTable::entry_offset(
             table
                 .entries
@@ -12541,8 +12540,8 @@ mod tests {
         );
         bytes[manifest_at + 8..manifest_at + 16].copy_from_slice(&graph_off.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
-        let err = GraphStore::load_bincode(&path)
-            .expect_err("two sections cannot claim the same bytes");
+        let err =
+            GraphStore::load_bincode(&path).expect_err("two sections cannot claim the same bytes");
         assert!(
             err.to_string().contains("overlap"),
             "an overlap must be named as such: {err}"
