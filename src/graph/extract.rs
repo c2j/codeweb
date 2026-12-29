@@ -822,10 +822,34 @@ fn ast_object_qualified(name: &ogsql_parser::ast::ObjectName) -> String {
 /// Block kinds tracked by the member-end scan. `IF`/`LOOP` are NOT on the
 /// stack — their compound `END IF`/`END LOOP` forms are recognized by
 /// lookahead and skipped, keeping open/close pairing self-consistent.
+/// `Subprog` marks a LOCAL nested subprogram (declaration section
+/// `PROCEDURE|FUNCTION … IS`), so its `END [name];` is never mistaken for
+/// the member's end (review on #194 round 4, blocker 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BlockKind {
     Begin,
     Case,
+    Subprog,
+}
+
+/// True when the `PROCEDURE`/`FUNCTION` keyword at `from` opens a local
+/// subprogram body: a depth-0 `IS`/`AS` appears before any depth-0 `;`,
+/// `BEGIN`, or end of input. A forward declaration (`PROCEDURE p;`, with or
+/// without `FORWARD`) and a stray keyword reference stop at `;` first.
+fn is_subprogram_header_ahead(tokens: &[TokenWithSpan], from: usize, bound: usize) -> bool {
+    let mut paren = 0i32;
+    for k in from..=bound.min(tokens.len().saturating_sub(1)) {
+        match &tokens[k].token {
+            Token::Semicolon if paren == 0 => return false,
+            Token::Keyword(Keyword::BEGIN_P) if paren == 0 => return false,
+            t if paren == 0 && is_as_or_is_keyword(t) => return true,
+            Token::LParen => paren += 1,
+            Token::RParen => paren -= 1,
+            Token::Eof => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Scan forward from a member's `PROCEDURE`/`FUNCTION` keyword token to the
@@ -856,6 +880,16 @@ fn scan_pkg_member_end(
             Token::Semicolon if spec_mode && stack.is_empty() => return Some(i),
             Token::Keyword(Keyword::CASE) => stack.push(BlockKind::Case),
             Token::Keyword(Keyword::BEGIN_P) => stack.push(BlockKind::Begin),
+            Token::Keyword(Keyword::PROCEDURE) | Token::Keyword(Keyword::FUNCTION)
+                if !spec_mode =>
+            {
+                // Local nested subprogram inside this member — mark it so
+                // its `END [name];` retires the marker instead of closing
+                // the member (review on #194 round 4, blocker 3).
+                if is_subprogram_header_ahead(tokens, i + 1, bound) {
+                    stack.push(BlockKind::Subprog);
+                }
+            }
             Token::Keyword(Keyword::END_P) => {
                 match tokens.get(i + 1).map(|t| &t.token) {
                     // Compound ends close IF/LOOP blocks — no depth change.
@@ -897,7 +931,28 @@ fn scan_pkg_member_end(
                         // Bare END closes whatever block is innermost —
                         // including a CASE *expression*.
                         Some(_) => {
-                            stack.pop();
+                            let popped = stack.pop();
+                            // `END [name];` of a LOCAL subprogram retires
+                            // its marker once the subprogram's own BEGIN
+                            // just closed — otherwise the member's own END
+                            // never sees a lone BEGIN on the stack.
+                            if popped == Some(BlockKind::Begin)
+                                && stack.last() == Some(&BlockKind::Subprog)
+                            {
+                                let mut j = i + 1;
+                                while j < tokens.len()
+                                    && matches!(
+                                        tokens[j].token,
+                                        Token::Ident(_) | Token::QuotedIdent(_) | Token::Keyword(_)
+                                    )
+                                {
+                                    j += 1;
+                                }
+                                if j < tokens.len() && tokens[j].token == Token::Semicolon {
+                                    stack.pop();
+                                    i = j;
+                                }
+                            }
                         }
                         // END with nothing open — structural anomaly.
                         None => return None,
@@ -4774,6 +4829,95 @@ END pkgl;
         assert!(
             written.contains("PROCEDURE log(p_msg VARCHAR2, p_n INT);"),
             "synthesized spec must carry the LAST overload signature too: {written}"
+        );
+    }
+
+    /// Review on #194 round 4, blocker 3: `scan_pkg_member_end` tracked
+    /// only BEGIN/CASE — a local nested PROCEDURE's `END inner_p;` was
+    /// mistaken for the OUTER member's end. The truncated remainder
+    /// (`BEGIN inner_p; END outer_p;`) then leaked into the reassembled body
+    /// as an `Always` decl chunk even when `outer_p` was not extracted.
+    #[test]
+    fn should_not_leak_or_truncate_members_with_nested_local_procedures() {
+        let sql = r#"CREATE OR REPLACE PACKAGE BODY pkgn AS
+    PROCEDURE outer_p IS
+        PROCEDURE inner_p IS
+        BEGIN
+            NULL;
+        END inner_p;
+    BEGIN
+        inner_p;
+    END outer_p;
+
+    PROCEDURE other_p IS
+    BEGIN
+        NULL;
+    END other_p;
+END pkgn;
+/"#;
+        let (graph, dir) = package_project(sql, "src/pkgn.sql");
+        let root = dir.path().to_path_buf();
+
+        // Case A: only other_p extracted — outer_p's remainder must NOT be
+        // injected as an orphan fragment.
+        let other = find_pkg_member(&graph, "pkgn", "other_p");
+        let out_dir = dir.path().join("out-a");
+        let outcome = run_extract(
+            &graph,
+            &root,
+            &[other],
+            petgraph::Direction::Outgoing,
+            "outgoing",
+            None,
+            &out_dir,
+            false,
+            None,
+            &[],
+        )
+        .expect("run completes");
+        assert!(
+            outcome.report.errors.is_empty(),
+            "no file failure: {:?}",
+            outcome.report.errors
+        );
+        let written =
+            std::fs::read_to_string(out_dir.join("src/pkgn.sql")).expect("output produced");
+        assert!(
+            written.contains("PROCEDURE other_p IS"),
+            "selected member kept: {written}"
+        );
+        assert!(
+            !written.contains("BEGIN\n        inner_p;") && !written.contains("END outer_p"),
+            "unselected outer_p must not leak orphan fragments: {written}"
+        );
+
+        // Case B: outer_p extracted — its FULL body (through `END outer_p`)
+        // must survive, not the truncated slice ending at inner_p's END.
+        let outer = find_pkg_member(&graph, "pkgn", "outer_p");
+        let out_dir = dir.path().join("out-b");
+        let outcome = run_extract(
+            &graph,
+            &root,
+            &[outer],
+            petgraph::Direction::Outgoing,
+            "outgoing",
+            None,
+            &out_dir,
+            false,
+            None,
+            &[],
+        )
+        .expect("run completes");
+        assert!(
+            outcome.report.errors.is_empty(),
+            "no file failure: {:?}",
+            outcome.report.errors
+        );
+        let written =
+            std::fs::read_to_string(out_dir.join("src/pkgn.sql")).expect("output produced");
+        assert!(
+            written.contains("END outer_p"),
+            "outer_p must be sliced through its own END: {written}"
         );
     }
 
