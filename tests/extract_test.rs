@@ -668,7 +668,9 @@ fn extract_refuses_missing_dir_dotdot_symlink_output_and_report() {
         "CREATE PROCEDURE b1 AS\nBEGIN\n    NULL;\nEND;\n/\n",
     )
     .unwrap();
-    assert!(run_codeweb_in(&root, &["init", "r1esc", "--dir", "sql"]).status.success());
+    assert!(run_codeweb_in(&root, &["init", "r1esc", "--dir", "sql"])
+        .status
+        .success());
     assert!(run_codeweb_in(&root, &["analyze"]).status.success());
     std::os::unix::fs::symlink("sql", root.join("link")).unwrap();
     let b_before = read(&sql.join("sub/B.sql"));
