@@ -802,8 +802,7 @@ mod tests {
         let n = bytes.len();
         bytes[n - 48..n - 40].copy_from_slice(&7u64.to_le_bytes());
         fs::write(&misaligned, &bytes).unwrap();
-        let err = DiskRunIndex::open(&misaligned)
-            .expect_err("the first entry must start at zero");
+        let err = DiskRunIndex::open(&misaligned).expect_err("the first entry must start at zero");
         assert!(err.to_string().contains("first offset"), "{err}");
 
         // Punch the third offset below the second: descending steps must fail
@@ -813,8 +812,8 @@ mod tests {
         let n = bytes.len();
         bytes[n - 32..n - 24].copy_from_slice(&0u64.to_le_bytes());
         fs::write(&descending, &bytes).unwrap();
-        let err = DiskRunIndex::open(&descending)
-            .expect_err("offset tables must be non-decreasing");
+        let err =
+            DiskRunIndex::open(&descending).expect_err("offset tables must be non-decreasing");
         assert!(err.to_string().contains("monotonic"), "{err}");
     }
 }

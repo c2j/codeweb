@@ -742,7 +742,9 @@ mod keep_shard_tests {
     /// surrounding blanks are tolerated on the way in.
     #[test]
     fn should_treat_intuitive_off_words_as_off_for_keep_shard() {
-        for off in ["false", "False", "FALSE", "off", "OFF", "no", "No", " false "] {
+        for off in [
+            "false", "False", "FALSE", "off", "OFF", "no", "No", " false ",
+        ] {
             assert!(
                 !parse_keep_shard_env(off),
                 "{off:?} must read as off, not as a keep request"

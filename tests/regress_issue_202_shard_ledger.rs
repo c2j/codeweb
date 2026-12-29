@@ -508,9 +508,7 @@ fn should_drop_the_shard_container_after_a_successful_save() {
 /// unconditionally (still honoring the debug switch) and stays silent.
 #[test]
 fn should_sweep_a_foreign_container_even_when_this_run_never_flushes() {
-    let _guard = PARSE_LOG_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new().unwrap();
     std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
     std::env::remove_var("CODEWEB_RSS_WARN_MB");
@@ -537,7 +535,10 @@ fn should_sweep_a_foreign_container_even_when_this_run_never_flushes() {
         !leftover.exists(),
         "any successful save sweeps a stale container"
     );
-    assert!(!log.contains("WARN"), "a completed sweep is warn-free:\n{log}");
+    assert!(
+        !log.contains("WARN"),
+        "a completed sweep is warn-free:\n{log}"
+    );
 }
 
 /// #220 注 3 Red: the sweep is best-effort, but "best-effort" was silent —
@@ -546,9 +547,7 @@ fn should_sweep_a_foreign_container_even_when_this_run_never_flushes() {
 /// while the committed store still stands.
 #[test]
 fn should_warn_when_a_stale_container_cannot_be_removed() {
-    let _guard = PARSE_LOG_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new().unwrap();
     std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
     std::env::remove_var("CODEWEB_RSS_WARN_MB");
