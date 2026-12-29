@@ -145,3 +145,210 @@ pub fn build_adjacency_summary(graph: &crate::graph::CodeGraph) -> AdjacencySumm
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::store::{GraphStore, STORE_VERSION};
+    use crate::graph::{BodySqlSlot, CodeGraph, Node, RoutineId, RoutineKind, SourceLocation};
+    use petgraph::graph::NodeIndex;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    fn frag(sql_text: &str, line: usize) -> crate::graph::ProcedureBodySql {
+        crate::graph::ProcedureBodySql {
+            sql_text: sql_text.to_string(),
+            kind: "select".to_string(),
+            line: Some(line),
+        }
+    }
+
+    /// Same graph shape as the 5b-1 emission test: 4 nodes, 2 edges, two
+    /// flushed body carriers and one empty-body non-carrier.
+    fn save_fixture(dir: &TempDir) -> std::path::PathBuf {
+        use crate::graph::{DataFlowKind, Edge};
+        let path = dir.path().join("store.bincode");
+        let loc = SourceLocation {
+            file: Arc::new(std::path::PathBuf::from("s.sql")),
+            line: 1,
+        };
+        let mut graph = CodeGraph::new();
+        graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("APP".to_string()),
+                package: None,
+                name: "P_CALLER".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![
+                frag("call app.pkg.p_callee()", 1),
+                frag("select 1", 2),
+            ]),
+        });
+        graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("APP".to_string()),
+                package: Some("PKG".to_string()),
+                name: "P_CALLEE".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![frag("select x from app.orders for update", 1)]),
+        });
+        graph.add_node(Node::Function {
+            id: RoutineId {
+                schema: None,
+                package: None,
+                name: "free_fn".to_string(),
+                kind: RoutineKind::Function,
+            },
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![]),
+        });
+        graph.add_node(Node::Trigger {
+            name: "TG_ORDERS".to_string(),
+            table: vec!["app.orders".to_string()],
+            location: loc.clone(),
+        });
+        graph.add_edge(
+            NodeIndex::new(0),
+            NodeIndex::new(1),
+            Edge::CallsProcedure { location: loc.clone() },
+        );
+        graph.add_edge(
+            NodeIndex::new(2),
+            NodeIndex::new(1),
+            Edge::TableAccess {
+                flow_kind: DataFlowKind::DmlAccess,
+                modes: crate::graph::AccessMode::empty(),
+                write_kinds: Default::default(),
+                location: loc,
+                column_analysis: Default::default(),
+            },
+        );
+        let mut store = GraphStore::from_graph("resident", graph);
+        store.save_bincode(&path).unwrap();
+        path
+    }
+
+    /// 5b-1 Red (§11.5-1): the resident view loads META + the two summary
+    /// sections only — a wrecked GRAPH payload must not be noticed — and answers
+    /// name/adjacency/body-address queries from the layers alone.
+    #[test]
+    fn should_load_resident_indexes_without_decoding_the_graph_section() {
+        use crate::graph::store_envelope::SectionTable;
+
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+        let view = ResidentIndexes::load(&path).expect("fresh store serves resident indexes");
+        assert_eq!(view.meta.project_name, "resident");
+        assert_eq!(view.symbols.entries.len(), 4);
+        assert_eq!(view.meta.version, STORE_VERSION);
+
+        // --- lookups ---
+        let hit = view
+            .lookup_key("PROC:APP.P_CALLER")
+            .expect("lookup is case-insensitive over the lowercase keys");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].idx, 0);
+        assert_eq!(hit[0].kind, "proc");
+        assert_eq!(hit[0].schema.as_deref(), Some("app"));
+        assert!(view.lookup_key("proc:app.nope").is_none());
+        let procs = view.by_prefix("proc:app.");
+        assert_eq!(procs.len(), 2);
+        assert_eq!(view.entry(1).unwrap().key, "proc:app.pkg.p_callee");
+        let callers: Vec<(u32, u32)> = view.in_neighbors(1).collect();
+        assert_eq!(callers, vec![(0, 0), (2, 1)]);
+        let callees: Vec<(u32, u32)> = view.out_neighbors(0).collect();
+        assert_eq!(callees, vec![(1, 0)]);
+        assert_eq!(view.in_degree(1), 2);
+        assert_eq!(view.out_degree(1), 0);
+        assert_eq!(view.in_degree(3), 0);
+
+        // --- the symbol body ref hydrates straight from the records container ---
+        let sidecar = view.meta.sidecar.expect("fixture flushed bodies");
+        let reader = crate::graph::sidecar::SidecarReader::open(
+            &path,
+            sidecar.generation,
+            &sidecar.digest,
+        )
+        .unwrap();
+        let body_ref = view.entry(0).unwrap().body.expect("carrier 0 has a canonical ref");
+        let fragments: Vec<crate::graph::ProcedureBodySql> = reader.read(&body_ref).unwrap();
+        assert_eq!(
+            fragments.iter().map(|f| f.sql_text.as_str()).collect::<Vec<_>>(),
+            vec!["call app.pkg.p_callee()", "select 1"],
+            "the summary ref addresses the exact body without touching GRAPH"
+        );
+
+        // --- zero-read proof: wreck every byte of the GRAPH section payload ---
+        let bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let graph_entry = table
+            .entries
+            .iter()
+            .find(|e| e.tag == crate::graph::store_envelope::SECTION_GRAPH)
+            .unwrap();
+        let mut wrecked = bytes.clone();
+        for b in wrecked
+            [graph_entry.offset as usize..(graph_entry.offset + graph_entry.len) as usize]
+            .iter_mut()
+        {
+            *b ^= 0xFF;
+        }
+        std::fs::write(&path, &wrecked).unwrap();
+        let view = ResidentIndexes::load(&path)
+            .expect("skipped sections are never read, so a wrecked GRAPH is invisible");
+        assert_eq!(view.symbols.entries.len(), 4);
+
+        // --- the wanted sections are still crc-gated ---
+        let table = SectionTable::parse(&wrecked, STORE_VERSION).unwrap();
+        let sym_entry = table
+            .entries
+            .iter()
+            .find(|e| e.tag == crate::graph::store_envelope::SECTION_SYMBOL_SUMMARY)
+            .unwrap();
+        let mut wrecked2 = wrecked.clone();
+        wrecked2[sym_entry.offset as usize + 8] ^= 0xA5;
+        std::fs::write(&path, &wrecked2).unwrap();
+        let err = ResidentIndexes::load(&path)
+            .expect_err("a wrecked wanted section must fail its digest gate");
+        assert!(err.to_string().contains("crc"), "{err}");
+
+        // --- a store predating the layers is refused, not half-served ---
+        let mut renamed = wrecked.clone();
+        let adj_entry = table
+            .entries
+            .iter()
+            .find(|e| e.tag == crate::graph::store_envelope::SECTION_ADJACENCY_SUMMARY)
+            .unwrap();
+        let adj_at = SectionTable::entry_offset(
+            table
+                .entries
+                .iter()
+                .position(|e| e.tag == crate::graph::store_envelope::SECTION_ADJACENCY_SUMMARY)
+                .unwrap(),
+        );
+        renamed[adj_at..adj_at + 4].copy_from_slice(&20u32.to_le_bytes());
+        std::fs::write(&path, &renamed).unwrap();
+        let err =
+            ResidentIndexes::load(&path).expect_err("a missing adjacency layer must not load");
+        assert!(
+            err.to_string().contains("adjacency"),
+            "the refusal names the missing layer: {err}"
+        );
+        assert!(adj_entry.len > 0);
+
+        // --- a pre-envelope (legacy stream) file is refused ---
+        let dir2 = TempDir::new().unwrap();
+        let legacy = dir2.path().join("store.bincode");
+        let mut junk = b"CWEBSTAR".to_vec();
+        junk.extend_from_slice(&[7u8; 2048]);
+        std::fs::write(&legacy, &junk).unwrap();
+        assert!(ResidentIndexes::load(&legacy).is_err());
+    }
+}
