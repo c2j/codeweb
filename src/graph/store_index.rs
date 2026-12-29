@@ -628,4 +628,65 @@ mod tests {
             "the refusal must name the CSR belt: {err}"
         );
     }
+
+    /// §9.3 discipline for the persisted layers: every save re-captures the
+    /// summaries from the graph *as it is then*. The production mutation that
+    /// rewrites slots in place is the inline write-back (`hydrate_body_sql`),
+    /// so a re-save after it must move bodies, refs, and the container
+    /// generation together — never strand old-generation refs behind.
+    #[test]
+    fn should_recapture_the_summary_layers_after_an_inline_write_back() {
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+        let first = ResidentIndexes::load(&path).unwrap();
+        let first_generation = first.meta.sidecar.expect("fixture flushed").generation;
+
+        // Round-trip: load the real store, inline-write every body back, re-save.
+        let mut store = GraphStore::load_bincode(&path).unwrap();
+        let hydrated = store.hydrate_body_sql().unwrap();
+        assert_eq!(hydrated, 2, "both carriers return to inline slots");
+        store.save_bincode(&path).unwrap();
+
+        let view = ResidentIndexes::load(&path).expect("second save re-emits both layers");
+        assert_eq!(view.symbols.entries.len(), 4, "node coverage unchanged");
+        assert_eq!(view.in_neighbors(1).count(), 2, "edge coverage unchanged");
+        let sidecar = view.meta.sidecar.expect("container still bound");
+        assert!(
+            sidecar.generation > first_generation,
+            "re-externalizing bodies bumps the generation the summaries bind to"
+        );
+
+        // Every summary ref is the *new* canonical pointer: it matches the
+        // graph slot the store itself now holds, and no entry kept an
+        // old-generation address.
+        let reader =
+            crate::graph::sidecar::SidecarReader::open(&path, sidecar.generation, &sidecar.digest)
+                .unwrap();
+        let slot_of = |i: usize| match &store.graph()[NodeIndex::new(i)] {
+            Node::Procedure { body_sql, .. } | Node::Function { body_sql, .. } => {
+                Some(body_sql.clone())
+            }
+            _ => None,
+        };
+        for idx in 0..4u32 {
+            let summary_body = view.entry(idx).unwrap().body;
+            match slot_of(idx as usize) {
+                Some(BodySqlSlot::Stored { sidecar: ref_in_graph, .. }) => {
+                    assert_eq!(
+                        summary_body, Some(ref_in_graph),
+                        "summary ref for node {idx} must equal the post-write-back slot"
+                    );
+                }
+                _ => assert_eq!(
+                    summary_body, None,
+                    "a never-stored node must carry no ref"
+                ),
+            }
+        }
+        // And the addresses actually resolve in the new generation: the write-back
+        // content round-trips through the view alone.
+        let fragments: Vec<crate::graph::ProcedureBodySql> =
+            reader.read(&view.entry(0).unwrap().body.unwrap()).unwrap();
+        assert_eq!(fragments[0].sql_text, "call app.pkg.p_callee()");
+    }
 }

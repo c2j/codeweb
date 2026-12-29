@@ -3011,7 +3011,17 @@ impl GraphStore {
         entry: &crate::graph::store_envelope::SectionEntry,
         path: &Path,
     ) -> crate::error::Result<T> {
-        use crate::graph::store_envelope::Crc32;
+        use crate::graph::store_envelope::{Crc32, KIND_BINCODE};
+        if entry.kind != KIND_BINCODE {
+            // #221 注 3: a section is only decoded under the kind this reader
+            // understands; a future kind fails here instead of misparsing.
+            return Err(crate::error::CodeWebError::ExportError {
+                message: format!(
+                    "section {:#x} declares unsupported kind {}",
+                    entry.tag, entry.kind
+                ),
+            });
+        }
         use bincode::Options;
         use std::io::{BufReader, Read, Seek, SeekFrom};
 
@@ -3135,7 +3145,13 @@ impl GraphStore {
 
             let mut store = Self::new("");
             for entry in &table.entries {
-                if !profile.wants(entry.tag) {
+                // #221 注 2: the graph's `Stored` pointers are only meaningful
+                // with the container binding META carries, so asking for the
+                // GRAPH pins META regardless of the profile's own mask.
+                let wants = profile.wants(entry.tag)
+                    || (entry.tag == crate::graph::store_envelope::SECTION_META
+                        && profile.wants(crate::graph::store_envelope::SECTION_GRAPH));
+                if !wants {
                     continue;
                 }
                 match entry.tag {

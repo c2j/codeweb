@@ -211,6 +211,14 @@ impl SectionTable {
                 crc32: field(24, 28) as u32,
                 reserved: field(28, 32) as u32,
             };
+            if entry.tag >= 32 {
+                // #221 注 4: a LoadProfile mask is 32 bits wide; a tag past it
+                // can never be wanted *or* knowingly skipped.
+                return Err(table_err(format!(
+                    "section tag {:#x} is not addressable by a load profile",
+                    entry.tag
+                )));
+            }
             if entry.offset < table_end as u64 || !entry.offset.is_multiple_of(8) {
                 return Err(table_err(format!(
                     "section {:x} starts at unaligned offset {}",
@@ -231,6 +239,19 @@ impl SectionTable {
                 return Err(table_err(format!("duplicate section tag {:x}", entry.tag)));
             }
             entries.push(entry);
+        }
+        // #221 注 3: spans must tile, or two entries share bytes and every
+        // later per-section gate proves the wrong range.
+        let mut by_offset = entries.clone();
+        by_offset.sort_unstable_by_key(|e| e.offset);
+        for pair in by_offset.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if a.offset + a.len > b.offset {
+                return Err(table_err(format!(
+                    "sections {:#x} and {:#x} overlap",
+                    a.tag, b.tag
+                )));
+            }
         }
         Ok(Self {
             version,
