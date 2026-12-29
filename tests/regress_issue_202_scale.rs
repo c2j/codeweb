@@ -137,10 +137,10 @@ SELECT c1, c2 FROM app.dst_tbl WHERE c1 = 'OK';
     project.analyze().unwrap();
 
     let store = project.load_store().unwrap();
-    // v19 = v18 layout plus `Edge::TableAccess`/`DependsOn` carrying `column_analysis` as
-    // a `ColumnDataSlot` (#202 Tier 4 4c-1); 4b-2 had put `body_sql` in the records
-    // container, so this roundtrip also reloads the sidecar the store was saved with.
-    assert_eq!(STORE_VERSION, 19);
+    // v20 = v19 layout carried by the 4d-1 section envelope (fixed table + per-section
+    // crc32; bodies still live in the records container from 4b-2), so this roundtrip
+    // also reloads the sidecar the store was saved with.
+    assert_eq!(STORE_VERSION, 20);
     assert_eq!(store.version, STORE_VERSION);
 
     // All 7 derived graph indexes must be reconstructed on load from disk.

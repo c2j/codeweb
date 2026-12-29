@@ -14,6 +14,7 @@ pub mod search;
 pub mod shard;
 pub mod sidecar;
 pub mod store;
+pub mod store_envelope;
 pub mod traverse;
 
 use bitflags::bitflags;
