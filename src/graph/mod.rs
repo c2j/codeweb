@@ -9,6 +9,7 @@ pub mod inspect;
 pub mod key;
 pub mod lineage;
 pub mod query;
+pub mod runmerge;
 pub mod search;
 pub mod shard;
 pub mod sidecar;

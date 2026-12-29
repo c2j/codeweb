@@ -11,7 +11,7 @@
 //! Byte layout (all framing little-endian):
 //!
 //! ```text
-//! [8  "CWEB_SRDS"][4 version]
+//! [8  "CWEB_SHD"][4 version]
 //! per shard i:  [4 tag=1][8 len][bincode Vec<Node>]           nodes[base_start..base_end)
 //!               [4 tag=3][8 len][sym run i]                   (§11.4-2; empty until filled)
 //! one global:   [4 tag=2][8 len][bincode Vec<(u32,u32,Edge)>] edge insertion order
@@ -599,7 +599,7 @@ fn validate_bases(
 
 // Positional reads: same family as `sidecar.rs` — no mmap, no `unsafe`.
 #[cfg(unix)]
-fn read_exact_at(
+pub(crate) fn read_exact_at(
     file: &std::fs::File,
     path: &Path,
     offset: u64,
@@ -624,7 +624,7 @@ fn read_exact_at(
 }
 
 #[cfg(not(unix))]
-fn read_exact_at(
+pub(crate) fn read_exact_at(
     file: &std::fs::File,
     path: &Path,
     offset: u64,

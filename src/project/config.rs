@@ -19,7 +19,7 @@ pub struct ProjectMeta {
     pub description: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct AnalysisConfig {
     #[serde(default)]
     pub paths: Vec<String>,
@@ -40,11 +40,14 @@ pub struct AnalysisConfig {
     pub build_shard_files: Option<usize>,
     /// Additionally flush the parsed skeleton (per-shard node blocks, one
     /// global edge block) and the sorted symbol runs into a transient shard
-    /// container next to the store (issue #202 §11.4-1, Tier 5a-2). Opt-in:
-    /// the RAM graph is still the build's source of truth, so the container
-    /// currently costs I/O and buys determinism ground for 5a-3's release path.
-    /// The final store stays byte-identical either way (twin test).
-    #[serde(default)]
+    /// container next to the store (issue #202 §11.4-1, Tier 5a-2), and run
+    /// the resolve post-pass on disk-resident sorted runs instead of the four
+    /// RAM indexes (Tier 5a-3). Default-on since 5a-3: the RAM graph is still
+    /// the build's source of truth, so the flush currently costs I/O and buys
+    /// determinism ground for the release path; the final store stays
+    /// byte-identical either way (twin tests). Set `shard_build = false` to
+    /// keep the pure-RAM build.
+    #[serde(default = "default_shard_build_on")]
     pub shard_build: bool,
     /// Column names whose literal values `codeweb columns --format seed-hints`
     /// enumerates as `discriminator_values` (#181). Empty by default: codeweb has
@@ -60,6 +63,27 @@ pub struct AnalysisConfig {
 
 fn default_sql_chunk_size() -> usize {
     100
+}
+
+fn default_shard_build_on() -> bool {
+    true
+}
+
+// Kept in lockstep with `default_shard_build_on`: a missing `[analysis]`
+// section must mean the same thing as an empty one (issue #202 5a-3 default-on).
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            exclude: Vec::new(),
+            encoding: HashMap::new(),
+            java: JavaConfig::default(),
+            sql_chunk_size: default_sql_chunk_size(),
+            build_shard_files: None,
+            shard_build: default_shard_build_on(),
+            discriminator_columns: Vec::new(),
+        }
+    }
 }
 
 /// Java SQL extraction tuning.
@@ -203,8 +227,8 @@ paths = [{}]
 # sql_chunk_size = 100
 # Files per planned build shard (Tier 5a window); unset uses the built-in default.
 # build_shard_files = {shard_files}
-# Flush per-shard skeleton + symbol runs to a transient shard container (Tier 5a-2).
-# shard_build = false
+# Flush per-shard skeleton + symbol runs and resolve from disk runs (Tier 5a-2/5a-3).
+# shard_build = true
 # Columns whose literal values `columns --format seed-hints` enumerates as
 # discriminator_values, e.g. discriminator_columns = ["operation_no"]
 # discriminator_columns = []
@@ -284,9 +308,16 @@ mod tests {
     }
 
     #[test]
-    fn shard_build_defaults_off_and_is_read_from_analysis() {
+    fn shard_build_defaults_on_since_5a3_and_is_read_from_analysis() {
         let absent = ProjectConfig::load("[project]\nname = \"p\"\n").unwrap();
-        assert!(!absent.analysis.shard_build);
+        assert!(
+            absent.analysis.shard_build,
+            "5a-3 ships the knob default-on"
+        );
+        let off =
+            ProjectConfig::load("[project]\nname = \"p\"\n\n[analysis]\nshard_build = false\n")
+                .unwrap();
+        assert!(!off.analysis.shard_build, "explicit false keeps pure-RAM");
         let set =
             ProjectConfig::load("[project]\nname = \"p\"\n\n[analysis]\nshard_build = true\n")
                 .unwrap();
@@ -296,8 +327,8 @@ mod tests {
     #[test]
     fn template_mentions_shard_build() {
         assert!(
-            ProjectConfig::default_template("p").contains("shard_build"),
-            "5a-2 opt-in knob must be documented in the generated codeweb.toml"
+            ProjectConfig::default_template("p").contains("# shard_build = true"),
+            "the generated codeweb.toml must document the default-on knob"
         );
     }
 
