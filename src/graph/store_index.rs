@@ -258,10 +258,20 @@ impl ResidentIndexes {
                     .into(),
             )
         })?;
+        // META carries its own copy of the format version (#222 注 3): the
+        // envelope gate proved the header, but a writer that moved on must not
+        // bind accessors (or sidecar pointers) to a foreign layout.
+        if meta.version != STORE_VERSION {
+            return Err(err(format!(
+                "resident index load: meta version {} disagrees with the envelope v{STORE_VERSION}",
+                meta.version
+            )));
+        }
         // A section the profile wanted but the table lacks would also leave a
         // hole against the graph this view claims to summarize. Shape belts:
-        // the permutations and CSR offsets must be self-consistent before any
-        // accessor indexes through them.
+        // every accessor indexes through these invariants, and a crc-honest
+        // crafted section passes the digest gate, so the belts are the last
+        // line (PR #222 注 1).
         if symbols.entries.len() != symbols.ordinal_by_idx.len()
             || symbols
                 .ordinal_by_idx
@@ -273,6 +283,32 @@ impl ResidentIndexes {
                 symbols.entries.len(),
                 symbols.ordinal_by_idx.len()
             )));
+        }
+        let n = symbols.entries.len();
+        let mut seen_ordinals = vec![false; n];
+        for &ordinal in &symbols.ordinal_by_idx {
+            if seen_ordinals[ordinal as usize] {
+                return Err(err(format!(
+                    "resident index load: symbol ordinals are not a bijection over the {n} entries"
+                )));
+            }
+            seen_ordinals[ordinal as usize] = true;
+        }
+        for (pos, entry) in symbols.entries.iter().enumerate() {
+            if entry.idx as usize >= n || symbols.ordinal_by_idx[entry.idx as usize] != pos as u32 {
+                return Err(err(format!(
+                    "resident index load: symbol ordinal inverse disagrees with entry idx at position {pos}"
+                )));
+            }
+        }
+        if symbols
+            .entries
+            .windows(2)
+            .any(|w| (&w[0].key, w[0].idx) > (&w[1].key, w[1].idx))
+        {
+            return Err(err(
+                "resident index load: symbol entries are not sorted by (key, idx)".into(),
+            ));
         }
         let csr_ok = |offsets: &[u32], nodes: &[u32], edges: &[u32]| {
             offsets.first() == Some(&0)
@@ -293,7 +329,13 @@ impl ResidentIndexes {
                 "resident index load: adjacency CSR offsets disagree with the catalogs".into(),
             ));
         }
-        debug_assert_eq!(adjacency.in_offsets.len(), adjacency.out_offsets.len());
+        // Node count is the one figure both sides must agree on (#222 注 2):
+        // an explicit refusal, not a debug-only panic.
+        if adjacency.in_offsets.len() != adjacency.out_offsets.len() {
+            return Err(err(
+                "resident index load: adjacency in/out offset tables differ in length".into(),
+            ));
+        }
         Ok(Self {
             meta,
             symbols,
@@ -628,6 +670,211 @@ mod tests {
         assert!(
             err.to_string().contains("CSR offsets disagree"),
             "the refusal must name the CSR belt: {err}"
+        );
+
+        // #222 note 2 (coverage): the existing arm above wrecks the *out* side
+        // (payload tail); wrecking the *in* side tail must be refused too, so a
+        // mutant that only disables the in-side csr_ok dies. Same belt, other arm.
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+        {
+            use crate::graph::store_envelope::{crc32, SectionTable, SECTION_ADJACENCY_SUMMARY};
+            let adj: AdjacencySummarySection =
+                read_section_payload(&path, SECTION_ADJACENCY_SUMMARY);
+            let mut bytes = std::fs::read(&path).unwrap();
+            let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+            let pos = table
+                .entries
+                .iter()
+                .position(|e| e.tag == SECTION_ADJACENCY_SUMMARY)
+                .unwrap();
+            let entry = table.entries[pos];
+            let at = SectionTable::entry_offset(pos);
+            let start = entry.offset as usize;
+            // Payload field order: in_nodes, in_edges, out_nodes, out_edges,
+            // in_offsets, out_offsets — so the last in-side offset sits four
+            // bytes below the out_offsets block (u64 count + values).
+            let out_block = 8 + 4 * adj.out_offsets.len();
+            let hole = start + entry.len as usize - out_block - 4;
+            bytes[hole..hole + 4].copy_from_slice(&999_999u32.to_le_bytes());
+            let crc = crc32(&bytes[start..start + entry.len as usize]);
+            bytes[at + 24..at + 28].copy_from_slice(&crc.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        let err = ResidentIndexes::load(&path)
+            .expect_err("the in-side CSR tail must be refused by the same belt");
+        assert!(
+            err.to_string().contains("CSR offsets disagree"),
+            "the refusal names the CSR belt: {err}"
+        );
+    }
+
+    /// Same-length payload surgery that keeps the section decodable and its
+    /// crc32 honest: only the load-time shape belts can stop the result.
+    /// (#222 note 1: crc-gated, self-consistent-but-wrong sections used to load.)
+    fn patch_payload_same_length(path: &std::path::Path, tag: u32, f: impl FnOnce(&mut [u8])) {
+        use crate::graph::store_envelope::{crc32, SectionTable};
+        let mut bytes = std::fs::read(path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let pos = table.entries.iter().position(|e| e.tag == tag).unwrap();
+        let entry = table.entries[pos];
+        let at = SectionTable::entry_offset(pos);
+        let (start, end) = (
+            entry.offset as usize,
+            entry.offset as usize + entry.len as usize,
+        );
+        f(&mut bytes[start..end]);
+        let crc = crc32(&bytes[start..end]);
+        bytes[at + 24..at + 28].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(path, &bytes).unwrap();
+    }
+
+    fn read_section_payload<T: serde::de::DeserializeOwned>(path: &std::path::Path, tag: u32) -> T {
+        use crate::graph::store_envelope::SectionTable;
+        use bincode::Options;
+        let bytes = std::fs::read(path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let entry = *table.entries.iter().find(|e| e.tag == tag).unwrap();
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(entry.len)
+            .deserialize(&bytes[entry.offset as usize..(entry.offset + entry.len) as usize])
+            .unwrap()
+    }
+
+    /// Length-changing rewrite of the *trailing* section: the fixture store ends
+    /// with ADJ_SUMMARY at EOF, so replacing it only touches its table entry.
+    fn replace_trailing_payload(path: &std::path::Path, tag: u32, new_payload: &[u8]) {
+        use crate::graph::store_envelope::{crc32, SectionTable};
+        let mut bytes = std::fs::read(path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let pos = table.entries.iter().position(|e| e.tag == tag).unwrap();
+        let entry = table.entries[pos];
+        assert_eq!(
+            entry.offset as usize + entry.len as usize,
+            bytes.len(),
+            "only the trailing section may be re-lengthed in place"
+        );
+        let at = SectionTable::entry_offset(pos);
+        bytes.truncate(entry.offset as usize);
+        bytes.extend_from_slice(new_payload);
+        let len = new_payload.len() as u64;
+        bytes[at + 16..at + 24].copy_from_slice(&len.to_le_bytes());
+        let crc = crc32(new_payload);
+        bytes[at + 24..at + 28].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(path, &bytes).unwrap();
+    }
+
+    /// #222 note 3: `peek_version` gates the envelope header, but META carries
+    /// its own copy of the version. A store whose META disagrees (crafted by an
+    /// older/patched writer) must not bind accessors to a foreign layout.
+    #[test]
+    fn should_refuse_a_meta_section_whose_version_disagrees_with_the_envelope() {
+        use crate::graph::store_envelope::SECTION_META;
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+        patch_payload_same_length(&path, SECTION_META, |p| {
+            p[0..4].copy_from_slice(&(STORE_VERSION - 1).to_le_bytes())
+        });
+        let err = ResidentIndexes::load(&path)
+            .expect_err("a meta version under the envelope version must be refused");
+        assert!(err.to_string().contains("meta version"), "{err}");
+    }
+
+    /// #221-adjacent (PR #222 note 1): length + range alone accept ordinals that
+    /// repeat a position or disagree with the entry idx they claim to index.
+    /// Both accessors (`by_prefix` partitioning, `entry(idx)`) require a true
+    /// bijection consistent with `entries[].idx`.
+    #[test]
+    fn should_refuse_symbol_ordinals_that_are_not_a_bijection() {
+        use crate::graph::store_envelope::SECTION_SYMBOL_SUMMARY;
+
+        // --- repeated ordinal: two nodes claim the same entry position ---
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+        patch_payload_same_length(&path, SECTION_SYMBOL_SUMMARY, |p| {
+            // tail = ordinal_by_idx (4 u32); copy the last value onto the
+            // third so two nodes map to the same position.
+            let n = p.len();
+            let last: [u8; 4] = p[n - 4..n].try_into().unwrap();
+            p[n - 12..n - 8].copy_from_slice(&last);
+        });
+        let err = ResidentIndexes::load(&path)
+            .expect_err("a repeated ordinal is not a permutation of the positions");
+        assert!(err.to_string().contains("bijection"), "{err}");
+
+        // --- swapped ordinals: still a permutation, but the inverse no
+        // longer agrees with the idx each entry carries ---
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+        patch_payload_same_length(&path, SECTION_SYMBOL_SUMMARY, |p| {
+            let n = p.len();
+            let a: [u8; 4] = p[n - 16..n - 12].try_into().unwrap();
+            let b: [u8; 4] = p[n - 12..n - 8].try_into().unwrap();
+            p[n - 16..n - 12].copy_from_slice(&b);
+            p[n - 12..n - 8].copy_from_slice(&a);
+        });
+        let err = ResidentIndexes::load(&path)
+            .expect_err("a swapped inverse must be refused by the idx-consistency belt");
+        assert!(err.to_string().contains("inverse"), "{err}");
+    }
+
+    /// #222 note 1: `lookup_key` / `by_prefix` partition_point over the entries
+    /// is only sound while the payload is actually (key, idx)-sorted. Swap two
+    /// equal-length keys (crc stays honest) and refuse the wrecked order.
+    #[test]
+    fn should_refuse_symbol_entries_that_are_not_key_sorted() {
+        use crate::graph::store_envelope::SECTION_SYMBOL_SUMMARY;
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+        patch_payload_same_length(&path, SECTION_SYMBOL_SUMMARY, |p| {
+            let a = b"proc:app.p_caller";
+            let c = b"trigger:tg_orders";
+            let ia = p
+                .windows(a.len())
+                .position(|w| w == a.as_slice())
+                .expect("key a");
+            let ic = p
+                .windows(c.len())
+                .position(|w| w == c.as_slice())
+                .expect("key c");
+            assert_eq!(
+                a.len(),
+                c.len(),
+                "same-length swap keeps the payload length"
+            );
+            p[ia..ia + a.len()].copy_from_slice(c);
+            p[ic..ic + c.len()].copy_from_slice(a);
+        });
+        let err = ResidentIndexes::load(&path)
+            .expect_err("key-sortedness is an accessor precondition, not a nicety");
+        assert!(err.to_string().contains("sorted"), "{err}");
+    }
+
+    /// #222 note 2: `debug_assert_eq!` on the two offset-table lengths panics
+    /// under `cargo test` and vanishes in release — both must be a refusal.
+    #[test]
+    fn should_refuse_asymmetric_csr_offset_tables() {
+        use crate::graph::store_envelope::SECTION_ADJACENCY_SUMMARY;
+        use bincode::Options;
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+        let mut adj: AdjacencySummarySection =
+            read_section_payload(&path, SECTION_ADJACENCY_SUMMARY);
+        // Repeat the last out offset: every csr_ok(in/out) invariant still
+        // holds on each side; only the in/out length symmetry is broken.
+        let last = *adj.out_offsets.last().unwrap();
+        adj.out_offsets.push(last);
+        let payload = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&adj)
+            .unwrap();
+        replace_trailing_payload(&path, SECTION_ADJACENCY_SUMMARY, &payload);
+        let err = ResidentIndexes::load(&path)
+            .expect_err("asymmetric offset tables must fail as an Err, not a panic");
+        assert!(
+            err.to_string().contains("offset tables"),
+            "the refusal names the length belt: {err}"
         );
     }
 

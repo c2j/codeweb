@@ -14,6 +14,7 @@ use codeweb::graph::key::NodeKey;
 use codeweb::graph::node_sub_type_tag;
 use codeweb::graph::query::spec::QuerySpec;
 use codeweb::graph::store::GraphStore;
+use codeweb::graph::store_serving::ServingStore;
 use codeweb::graph::traverse;
 use codeweb::graph::{CodeGraph, Node};
 use codeweb::project::Project;
@@ -22,7 +23,7 @@ use codeweb::project::Project;
 
 /// Graph snapshot swapped atomically by lifecycle tools (`codeweb_analyze`).
 struct GraphSnapshot {
-    store: Arc<GraphStore>,
+    store: ServingStore,
     project_name: String,
     empty_reason: Option<String>,
     /// No `codeweb.toml` has been found or created yet.
@@ -46,7 +47,7 @@ impl McpState {
     pub fn new(
         permitted_root: PathBuf,
         project: Option<Project>,
-        store: GraphStore,
+        store: ServingStore,
         project_name: String,
         empty_reason: Option<String>,
     ) -> Self {
@@ -56,7 +57,7 @@ impl McpState {
                 permitted_root,
                 project: Mutex::new(project),
                 graph: RwLock::new(GraphSnapshot {
-                    store: Arc::new(store),
+                    store,
                     project_name,
                     empty_reason,
                     uninitialized,
@@ -77,10 +78,17 @@ impl McpState {
         self.inner.project.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Clone the current store handle and drop the lock immediately, so long
-    /// queries never block a concurrent `codeweb_analyze`.
-    fn store_arc(&self) -> Arc<GraphStore> {
-        self.graph_snapshot().store.clone()
+    /// Clone the payload-capable store handle and drop the snapshot lock
+    /// immediately, so long queries never block a concurrent `codeweb_analyze`.
+    /// On the lazy view the first call decodes the GRAPH section once (5b-2).
+    fn store_handle(&self) -> std::result::Result<Arc<GraphStore>, String> {
+        self.graph_snapshot().store.graph().map_err(|e| {
+            serde_json::to_string(&serde_json::json!({
+                "status": "error",
+                "error": format!("failed to load the graph store: {e}"),
+            }))
+            .unwrap_or_default()
+        })
     }
 
     fn project_name(&self) -> String {
@@ -88,7 +96,8 @@ impl McpState {
     }
 
     fn graph_empty(&self) -> bool {
-        self.store_arc().graph().node_count() == 0
+        // Resident-layer answer: the emptiness gate must not force a decode.
+        self.graph_snapshot().store.node_count() == 0
     }
 
     fn empty_graph_response(&self) -> String {
@@ -163,14 +172,14 @@ impl Inner {
         let mut snapshot = self.graph.write().unwrap_or_else(|e| e.into_inner());
         if let Some(mut store) = project.take_store() {
             store.ensure_consistency_with_progress();
-            snapshot.store = Arc::new(store);
+            snapshot.store = ServingStore::from_store(store);
         }
         snapshot.uninitialized = false;
         snapshot.empty_reason = None;
 
         // Report the graph actually in memory, not the up-to-date short-circuit's zeros.
-        let nodes = snapshot.store.graph().node_count();
-        let edges = snapshot.store.graph().edge_count();
+        let nodes = snapshot.store.node_count();
+        let edges = snapshot.store.edge_count();
 
         serde_json::to_string(&serde_json::json!({
             "status": "ready",
@@ -435,7 +444,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let stats = store.stats();
         let project_name = self.project_name();
         let result = serde_json::json!({
@@ -474,7 +486,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let summaries = store.node_summaries();
         let search_lower = params.search.map(|s| s.to_lowercase());
         let type_filter = params.node_type.map(|t| t.to_lowercase());
@@ -544,7 +559,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let depth = params.depth.unwrap_or(1);
         let mut results: Vec<serde_json::Value> = Vec::new();
@@ -754,7 +772,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let matches = store.search_nodes(&params.from);
 
@@ -792,7 +813,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let results = store.search_by_sql(&params.sql);
         let nodes: Vec<serde_json::Value> = results
@@ -864,7 +888,10 @@ impl McpState {
             }
         };
 
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         match spec.execute(store.as_ref()) {
             Ok(result) => serde_json::to_string(&result).unwrap_or_default(),
             Err(e) => {
@@ -892,7 +919,10 @@ impl McpState {
             return serde_json::to_string(&err).unwrap_or_default();
         }
 
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let table_filter = params.table.as_deref();
 
@@ -938,7 +968,10 @@ impl McpState {
         if self.graph_empty() {
             return self.empty_graph_response();
         }
-        let store = self.store_arc();
+        let store = match self.store_handle() {
+            Ok(store) => store,
+            Err(json) => return json,
+        };
         let graph = store.graph();
         let depth = params.depth.unwrap_or(5);
         let direction = params.direction.as_deref().unwrap_or("both");

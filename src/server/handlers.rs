@@ -43,11 +43,13 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn stats(State(state): State<AppState>) -> impl IntoResponse {
-    let mut stats =
-        serde_json::to_value(state.store().stats()).unwrap_or_else(|_| serde_json::json!({}));
+async fn stats(State(state): State<AppState>) -> Result<impl IntoResponse, StatusCode> {
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut stats = serde_json::to_value(store.stats()).unwrap_or_else(|_| serde_json::json!({}));
     stats["project_name"] = serde_json::Value::String(state.project_name().to_string());
-    Json(stats)
+    Ok(Json(stats))
 }
 
 #[derive(serde::Deserialize)]
@@ -63,7 +65,10 @@ struct NodesQuery {
 async fn nodes(
     State(state): State<AppState>,
     Query(query): Query<NodesQuery>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, StatusCode> {
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let max_degree = if query.orphan == Some(true) {
         Some(0)
     } else {
@@ -73,7 +78,7 @@ async fn nodes(
     let type_filter = query.node_type.map(|t| t.to_lowercase());
     let search_lower = query.search.map(|s| s.to_lowercase());
 
-    let summaries = state.store().node_summaries();
+    let summaries = store.node_summaries();
 
     let mut filtered: Vec<_> = summaries
         .iter()
@@ -131,12 +136,12 @@ async fn nodes(
         })
         .collect();
 
-    Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "total": total_count,
         "limit": limit_val,
         "offset": offset_val,
         "nodes": result,
-    }))
+    })))
 }
 
 #[derive(serde::Deserialize)]
@@ -150,10 +155,13 @@ struct SearchSqlQuery {
 async fn search_sql(
     State(state): State<AppState>,
     Query(query): Query<SearchSqlQuery>,
-) -> impl IntoResponse {
-    let graph = state.graph();
+) -> Result<impl IntoResponse, StatusCode> {
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let graph = store.graph();
     let prepared = PreparedQuery::new(&query.q);
-    let results = state.store().search_by_sql(&query.q);
+    let results = store.search_by_sql(&query.q);
     let nodes: Vec<Value> = results
         .into_iter()
         .map(|(idx, display_key, score)| {
@@ -167,13 +175,11 @@ async fn search_sql(
                 .count();
             // `body_sql` lives in the records container since v18: hydrate the node this
             // result renders and keep the array shape the UI already reads (§4.3-7).
-            let (preview, body_sql_error) = match state
-                .store()
-                .body_sql_preview(idx, query.full.unwrap_or(false))
-            {
-                Ok(preview) => (preview, None),
-                Err(err) => (None, Some(err.to_string())),
-            };
+            let (preview, body_sql_error) =
+                match store.body_sql_preview(idx, query.full.unwrap_or(false)) {
+                    Ok(preview) => (preview, None),
+                    Err(err) => (None, Some(err.to_string())),
+                };
             let body_sql: Option<Vec<Value>> = preview.as_ref().map(|preview| {
                 preview
                     .fragments
@@ -205,10 +211,10 @@ async fn search_sql(
             })
         })
         .collect();
-    Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "total": nodes.len(),
         "nodes": nodes,
-    }))
+    })))
 }
 
 async fn node_detail(
@@ -216,7 +222,10 @@ async fn node_detail(
     Path(id): Path<usize>,
     Query(query): Query<DetailQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let graph = state.graph();
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let graph = store.graph();
     let idx = NodeIndex::new(id);
 
     if idx.index() >= graph.node_count() {
@@ -401,8 +410,7 @@ async fn node_detail(
             // Read only this node's body out of the records container; a body the size
             // of the largest delivery-corpus one (1.3 MB) stays a preview unless asked
             // for whole (§4.3-7).
-            let preview = state
-                .store()
+            let preview = store
                 .body_sql_preview(idx, query.full.unwrap_or(false))
                 .map_err(|err| {
                     eprintln!("node_detail: {}", err);
@@ -488,9 +496,11 @@ async fn trace(
     State(state): State<AppState>,
     Query(query): Query<TraceQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let store = state.store();
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let matches = store.search_nodes(&query.from);
-    let graph = state.graph();
+    let graph = store.graph();
 
     if matches.is_empty() {
         return Err(StatusCode::NOT_FOUND);
@@ -578,31 +588,33 @@ async fn columns(
         ));
     }
 
-    let store = state.store();
-    let graph = state.graph();
+    let store = state
+        .try_store()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let graph = store.graph();
     let table_filter = query.table.as_deref();
 
     let result = if let Some(name) = &query.procedure {
         let idx =
-            resolve_node(store, name, true).map_err(|error| resolve_http_error(name, error))?;
+            resolve_node(&store, name, true).map_err(|error| resolve_http_error(name, error))?;
         if !matches!(&graph[idx], Node::Procedure { .. } | Node::Function { .. }) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("'{}' is not a procedure or function", name),
             ));
         }
-        codeweb::graph::columns::column_analysis_of_routine(store, idx, table_filter)
+        codeweb::graph::columns::column_analysis_of_routine(&store, idx, table_filter)
     } else {
         let name = query.package.as_ref().expect("checked exactly-one above");
         let idx =
-            resolve_node(store, name, true).map_err(|error| resolve_http_error(name, error))?;
+            resolve_node(&store, name, true).map_err(|error| resolve_http_error(name, error))?;
         if !matches!(&graph[idx], Node::Package { .. }) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("'{}' is not a package", name),
             ));
         }
-        codeweb::graph::columns::column_analysis_of_package(store, idx, table_filter)
+        codeweb::graph::columns::column_analysis_of_package(&store, idx, table_filter)
     };
 
     match result {
@@ -625,8 +637,10 @@ async fn lineage(
     State(state): State<AppState>,
     Query(query): Query<LineageQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let graph = state.graph();
-    let store = state.store();
+    let store = state
+        .try_store()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let graph = store.graph();
     let depth = query.depth.unwrap_or(5);
     let direction = query.direction.as_deref().unwrap_or("both");
 
@@ -652,7 +666,7 @@ async fn lineage(
         codeweb::graph::lineage::ParsedLineageTarget::Column(table, column) => {
             let render = |dir: codeweb::graph::lineage::LineageDirection| {
                 let node =
-                    codeweb::graph::lineage::lineage_column(store, &table, &column, dir, depth);
+                    codeweb::graph::lineage::lineage_column(&store, &table, &column, dir, depth);
                 codeweb::graph::lineage::format_column_lineage_json(&node, graph)
             };
             let json = match dir_spec {
@@ -665,7 +679,7 @@ async fn lineage(
             Ok(Json(json))
         }
         codeweb::graph::lineage::ParsedLineageTarget::Table(table_name) => {
-            let table_idx = resolve_node(store, &table_name, false).map_err(|_| {
+            let table_idx = resolve_node(&store, &table_name, false).map_err(|_| {
                 (
                     StatusCode::NOT_FOUND,
                     format!("No table found matching '{}'", table_name),
@@ -686,19 +700,19 @@ async fn lineage(
             let json = match dir_spec {
                 Some(dir) => {
                     let node =
-                        codeweb::graph::lineage::lineage_table(store, table_idx, dir, depth, &cfg);
+                        codeweb::graph::lineage::lineage_table(&store, table_idx, dir, depth, &cfg);
                     codeweb::graph::lineage::format_lineage_json(&node, graph, &opts)
                 }
                 None => {
                     let up = codeweb::graph::lineage::lineage_table(
-                        store,
+                        &store,
                         table_idx,
                         codeweb::graph::lineage::LineageDirection::Upstream,
                         depth,
                         &cfg,
                     );
                     let down = codeweb::graph::lineage::lineage_table(
-                        store,
+                        &store,
                         table_idx,
                         codeweb::graph::lineage::LineageDirection::Downstream,
                         depth,
@@ -719,8 +733,10 @@ async fn execute_query(
     State(state): State<AppState>,
     Json(spec): Json<QuerySpec>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let store = state.store();
-    match spec.execute(store) {
+    let store = state
+        .try_store()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match spec.execute(&store) {
         Ok(result) => Ok(Json(result)),
         Err(e) => Err((StatusCode::BAD_REQUEST, e)),
     }
@@ -738,7 +754,10 @@ async fn node_callers(
     Path(id): Path<usize>,
     Query(query): Query<NeighborsQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let graph = state.graph();
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let graph = store.graph();
     let idx = NodeIndex::new(id);
 
     if idx.index() >= graph.node_count() {
@@ -778,7 +797,10 @@ async fn node_callees(
     Path(id): Path<usize>,
     Query(query): Query<NeighborsQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let graph = state.graph();
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let graph = store.graph();
     let idx = NodeIndex::new(id);
 
     if idx.index() >= graph.node_count() {
@@ -814,7 +836,10 @@ async fn node_callees(
 }
 
 async fn graph_data(State(state): State<AppState>) -> Result<impl IntoResponse, StatusCode> {
-    let graph = match state.store().exportable_graph() {
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let graph = match store.exportable_graph() {
         Ok(graph) => graph,
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
@@ -833,12 +858,14 @@ async fn export(
     State(state): State<AppState>,
     Query(query): Query<ExportQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let graph = state.graph();
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let graph = store.graph();
 
     let (content_type, body) = match query.format.as_str() {
         "dot" => ("text/vnd.graphviz", codeweb::export::dot::to_dot(graph)),
-        "json" => match state
-            .store()
+        "json" => match store
             .exportable_graph()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
             .and_then(|graph| {
@@ -865,8 +892,10 @@ async fn export(
     Ok(([(header::CONTENT_TYPE, content_type)], body))
 }
 
-async fn files(State(state): State<AppState>) -> impl IntoResponse {
-    let store = state.store();
+async fn files(State(state): State<AppState>) -> Result<impl IntoResponse, StatusCode> {
+    let store = state
+        .try_store()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let manifest = store.manifest();
     let file_nodes = store.file_nodes();
     let root = state.project_root();
@@ -897,7 +926,7 @@ async fn files(State(state): State<AppState>) -> impl IntoResponse {
         })
         .collect();
 
-    Json(result)
+    Ok(Json(result))
 }
 
 fn tree_nodes_to_json(nodes: &[TreeNode], graph: &CodeGraph) -> Vec<Value> {

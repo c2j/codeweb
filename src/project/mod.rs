@@ -6,6 +6,7 @@ pub use runtime::{configured_worker_stack_size_bytes, ensure_rayon_pool_initiali
 use crate::error::{CodeWebError, Result};
 use crate::graph::builder::{GraphBuildContext, GraphBuilder};
 use crate::graph::store::GraphStore;
+use crate::graph::store_serving::ServingStore;
 use crate::parser;
 use crate::parser::fingerprint::{compute_changes, FileChangeSet, FileRecord, FileType};
 use config::ProjectConfig;
@@ -854,6 +855,26 @@ impl Project {
             })
     }
 
+    /// Serving-side load (issue #202 5b-2, §11.5-2): bind the resident view of
+    /// an on-disk bincode store without hydrating the GRAPH section. JSON
+    /// stores and pre-summary stores keep the eager shape — `open_bincode`
+    /// falls back internally, so this only fails when even the eager load
+    /// cannot read the store (or there is none).
+    pub fn load_serving_store(&mut self) -> Result<ServingStore> {
+        let store_path = self.store_path();
+        if !store_path.exists() {
+            return Err(CodeWebError::StoreNotFound {
+                path: store_path.clone(),
+            });
+        }
+        match self.config.store.format {
+            config::StoreFormat::Bincode => ServingStore::open_bincode(&store_path),
+            config::StoreFormat::Json => Ok(ServingStore::from_store(GraphStore::load_json(
+                &store_path,
+            )?)),
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -1064,6 +1085,44 @@ fn scan_with_fingerprints(paths: &[PathBuf], exclude: &[String]) -> Vec<(PathBuf
 mod tests {
     use super::*;
     use std::fs;
+
+    /// 5b-2 Red (§11.5-2): the serving seam opens an on-disk v20 bincode store
+    /// through the resident view — boot answers counts without hydrating the
+    /// graph, and the payload handle arrives on first touch.
+    #[test]
+    fn should_open_a_serving_store_without_hydrating_the_graph_section() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        fs::write(
+            tmpdir.path().join("p.sql"),
+            "CREATE OR REPLACE PROCEDURE s.p_caller() AS $$\nBEGIN\n    CALL s.p_target();\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+        let config = ProjectConfig::load(
+            "[project]\nname = \"t\"\n\n[analysis]\npaths = [\".\"]\n\n[store]\npath = \".codeweb/store.bincode\"\nformat = \"bincode\"\n",
+        )
+        .unwrap();
+        let mut proj = Project {
+            root: tmpdir.path().to_path_buf(),
+            config,
+            store: None,
+        };
+        proj.analyze().unwrap();
+
+        let view = proj
+            .load_serving_store()
+            .expect("bincode store opens for serving");
+        assert!(
+            !view.is_decoded(),
+            "booting the serving seam must not hydrate the graph section"
+        );
+
+        let hydrated = proj.load_store().unwrap().graph();
+        let nodes = hydrated.node_count();
+        assert!(nodes > 0, "fixture must produce a non-empty graph");
+        assert_eq!(view.node_count(), nodes);
+        assert_eq!(view.edge_count(), hydrated.edge_count());
+        assert_eq!(view.graph().unwrap().graph().node_count(), nodes);
+    }
 
     #[test]
     fn analyze_rebuilds_when_store_version_stale() {
