@@ -670,12 +670,14 @@ impl Project {
 
         // 5a-2 (issue #202 §11.4-1): `shard_build`-gated flush of the parse-phase skeleton
         // and sorted symbol runs to a transient shard container next to the
-        // store. The RAM graph stays untouched — finalize and the save path
-        // ignore the container, and the twin test pins byte-identical stores
+        // store. The RAM graph stays untouched — finalize ignores the
+        // container, the save path drops it once the store has landed
+        // (disposition A), and the twin test pins byte-identical stores
         // either way. The boundary table is the reporter's settled shard
         // ends; on an incremental run the first block also spans the carried
         // prefix, and a tail sample short of the final node count is widened
         // so the table always covers the graph.
+        let mut shard_container: Option<PathBuf> = None;
         if self.config.analysis.shard_build && ctx.graph.node_count() > 0 {
             let node_count = ctx.graph.node_count();
             let mut bases: Vec<usize> = shard_reporter.node_bases().to_vec();
@@ -688,6 +690,7 @@ impl Project {
             let meta =
                 crate::graph::shard::ShardContainer::write(&container_path, &ctx.graph, &bases)?;
             runtime::log_shard_flush(&container_path, &meta);
+            shard_container = Some(container_path);
         }
 
         // 5a-3: on default-on `shard_build` runs the resolve post-pass answers
@@ -778,6 +781,16 @@ impl Project {
         let edges = new_store.graph().edge_count();
 
         self.save_store(&mut new_store)?;
+        // Disposition A (PR #219 review): nothing reads the container before
+        // 5b, so a successful save drops it — it stays transient like the
+        // resolve runs. `CODEWEB_KEEP_SHARD` keeps it for offline inspection.
+        // Best-effort: the store is already committed, a failed removal must
+        // not fail the run.
+        if let Some(path) = shard_container {
+            if !runtime::keep_shard_container() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
         runtime::log_stage_metrics("save", save_start.elapsed().as_millis(), rss_warn_threshold);
         self.store = Some(new_store);
 

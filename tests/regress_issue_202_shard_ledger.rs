@@ -36,25 +36,19 @@ fn analyze_with_window(tmp: &TempDir, files: usize, window: Option<usize>) -> St
     analyze_patched(tmp, files, window, Some(false))
 }
 
-/// Analyze `files` procedures with the 5a-2 knobs patched into the template.
-/// `shard_build`: `None` leaves the template's commented default-on line alone,
-/// `Some(b)` writes it explicitly. The caller keeps `tmp` alive and inspects
-/// the artifacts afterwards.
-fn analyze_patched(
+/// Lay down the corpus + `codeweb.toml` with the 5a-2 knobs patched, but do
+/// not analyze — for arms that run the build through the CLI binary (which
+/// carries per-child env the in-proc tests must never set).
+fn prepare_patched_project(
     tmp: &TempDir,
     files: usize,
     window: Option<usize>,
     shard_build: Option<bool>,
-) -> String {
-    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+) {
     let root = tmp.path();
     let src_dir = root.join("sql");
     fs::create_dir_all(&src_dir).unwrap();
     write_sql_corpus(&src_dir, files);
-
-    // Neutralize outer RSS overrides so "warn-free this run" stays deterministic.
-    std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
-    std::env::remove_var("CODEWEB_RSS_WARN_MB");
 
     Project::init_at(root, &[src_dir], "shard-ledger").unwrap();
     let toml_path = root.join("codeweb.toml");
@@ -72,6 +66,27 @@ fn analyze_patched(
         );
     }
     fs::write(&toml_path, toml).unwrap();
+}
+
+/// Analyze `files` procedures with the 5a-2 knobs patched into the template.
+/// `shard_build`: `None` leaves the template's commented default-on line alone,
+/// `Some(b)` writes it explicitly. The caller keeps `tmp` alive and inspects
+/// the artifacts afterwards.
+fn analyze_patched(
+    tmp: &TempDir,
+    files: usize,
+    window: Option<usize>,
+    shard_build: Option<bool>,
+) -> String {
+    let _guard = PARSE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tmp.path();
+
+    // Neutralize outer RSS overrides so "warn-free this run" stays deterministic.
+    std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
+    std::env::remove_var("CODEWEB_RSS_WARN_MB");
+    std::env::remove_var("CODEWEB_KEEP_SHARD");
+
+    prepare_patched_project(tmp, files, window, shard_build);
     let mut project = Project::open_exact(root).unwrap();
     project.analyze().unwrap();
     drop(project);
@@ -298,10 +313,45 @@ fn should_keep_store_bytes_identical_between_monolithic_and_sharded_flush() {
     );
 }
 
+/// Binary locator for the CLI arm of the container test: `CODEWEB_KEEP_SHARD`
+/// stays a per-child env — the in-proc tests must never see it set (their
+/// delete-after-save arm reads the process env during `analyze`).
+fn codeweb_bin() -> std::path::PathBuf {
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    let bin_name = if cfg!(windows) {
+        "codeweb.exe"
+    } else {
+        "codeweb"
+    };
+    if let Ok(entries) = std::fs::read_dir(&base) {
+        for entry in entries.flatten() {
+            let p = entry.path().join("debug").join(bin_name);
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    base.join("debug").join(bin_name)
+}
+
 #[test]
 fn should_expose_flushed_blocks_and_symbol_runs_matching_the_store() {
     let sharded = TempDir::new().unwrap();
-    analyze_patched(&sharded, 5, Some(2), Some(true));
+    prepare_patched_project(&sharded, 5, Some(2), Some(true));
+    let root_arg = sharded.path().to_str().unwrap().to_string();
+    let out = std::process::Command::new(codeweb_bin())
+        .current_dir(sharded.path())
+        .args(["analyze", "-p", &root_arg])
+        .env("CODEWEB_KEEP_SHARD", "1")
+        .env_remove("CODEWEB_RSS_LIMIT_MB")
+        .env_remove("CODEWEB_RSS_WARN_MB")
+        .output()
+        .expect("failed to run codeweb");
+    assert!(
+        out.status.success(),
+        "CLI analyze failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let container_path = sharded.path().join(".codeweb").join("store.cwebshard");
     let container = codeweb::graph::shard::ShardContainer::open(&container_path)
         .expect("flushed container opens");
@@ -419,4 +469,34 @@ fn shard_build_is_default_on_and_matches_the_pure_ram_arm() {
     assert!(!log_off.contains("stage=shard_resolve "));
 
     assert_eq!(graph_bytes(&dflt), graph_bytes(&off));
+}
+
+/// Disposition A (PR #219 review): the shard container has no production
+/// consumer until 5b, so the default path must not leave the 69.7 MB file
+/// resident — it is dropped after the store saves successfully, keeping the
+/// clause-5 disk budget. The container write itself stays billed.
+#[test]
+fn should_drop_the_shard_container_after_a_successful_save() {
+    let sharded = TempDir::new().unwrap();
+    let log = analyze_patched(&sharded, 5, Some(2), None);
+    assert!(
+        log.contains("stage=shard_flush "),
+        "the flush bill proves the container was written this run"
+    );
+    assert!(
+        sharded
+            .path()
+            .join(".codeweb")
+            .join("store.bincode")
+            .exists(),
+        "the store itself must still land"
+    );
+    assert!(
+        !sharded
+            .path()
+            .join(".codeweb")
+            .join("store.cwebshard")
+            .exists(),
+        "disposition A: no container survives a successful save"
+    );
 }

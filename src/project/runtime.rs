@@ -56,6 +56,11 @@ pub fn configured_rss_warn_threshold_bytes() -> u64 {
 /// Hard-stop waterline env var (issue #202 clause 1): unlike `CODEWEB_RSS_WARN_MB`
 /// this terminates the run gracefully instead of only logging.
 pub const RSS_LIMIT_ENV_VAR: &str = "CODEWEB_RSS_LIMIT_MB";
+
+/// Debug switch keeping the transient `store.cwebshard` container after a
+/// successful save (disposition A, PR #219 review) for offline inspection.
+pub const KEEP_SHARD_ENV_VAR: &str = "CODEWEB_KEEP_SHARD";
+
 /// Ceiling of the derived default, i.e. `min(cap, physical / 4)` — the waterline
 /// `W` from the design doc §11.2. Same numeric cap as the warn threshold today,
 /// deliberately a separate constant because the semantics differ (stop vs log).
@@ -64,6 +69,20 @@ pub const RSS_LIMIT_CAP_MB: u64 = DEFAULT_RSS_WARN_THRESHOLD_MB;
 pub const RSS_LIMIT_FALLBACK_MB: u64 = DEFAULT_RSS_WARN_THRESHOLD_MB;
 /// Fraction denominator of the physical-memory-derived waterline (25%).
 pub const RSS_LIMIT_PHYSICAL_DIVISOR: u64 = 4;
+
+/// The single accept-rule for `CODEWEB_KEEP_SHARD` values: non-empty (after
+/// trim) and not `"0"` keeps the container; anything else drops it.
+pub fn parse_keep_shard_env(raw: &str) -> bool {
+    let v = raw.trim();
+    !v.is_empty() && v != "0"
+}
+
+/// Whether a successful save should leave the shard container on disk.
+pub fn keep_shard_container() -> bool {
+    std::env::var(KEEP_SHARD_ENV_VAR)
+        .map(|v| parse_keep_shard_env(&v))
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RssLimitSource {
@@ -695,6 +714,22 @@ mod tests {
             reporter.node_bases(),
             &[3, 7, 8],
             "one cumulative node end per settled shard, in settle order"
+        );
+    }
+}
+
+#[cfg(test)]
+mod keep_shard_tests {
+    use super::parse_keep_shard_env;
+
+    #[test]
+    fn should_keep_the_shard_container_only_when_the_debug_switch_is_on() {
+        assert!(!parse_keep_shard_env(""), "empty is not a request to keep");
+        assert!(!parse_keep_shard_env("0"), "0 is the documented off value");
+        assert!(parse_keep_shard_env("1"), "1 keeps the container");
+        assert!(
+            parse_keep_shard_env("yes"),
+            "any other non-empty value keeps"
         );
     }
 }
