@@ -18,7 +18,7 @@ pub fn run(project_path: &Path, addr: &str, open_browser: bool, log_level: &str)
     );
 
     pb.set_message("Finding project...");
-    let mut proj = Project::find(project_path)?;
+    let proj = Project::find(project_path)?;
 
     let codeweb_dir = proj.root().join(".codeweb");
     let level = match log_level {
@@ -27,11 +27,11 @@ pub fn run(project_path: &Path, addr: &str, open_browser: bool, log_level: &str)
     };
     access_log::init(&codeweb_dir, level);
 
-    pb.set_message("Loading graph store...");
-    let _ = proj.load_store()?;
-
-    pb.set_message("Preparing server (checking indexes)...");
-    let state = state::AppState::new(proj);
+    // 5b-2 (§11.5-2): boot binds the resident view only — no GRAPH hydration
+    // on the load side; the deferred index-consistency pass rides the first
+    // payload-touching query.
+    pb.set_message("Preparing server (opening store)...");
+    let state = state::AppState::new(proj)?;
 
     // Issue #202 clause 1: same waterline as analyze/mcp — stop before binding
     // the port when the loaded store already crossed it.
@@ -40,8 +40,8 @@ pub fn run(project_path: &Path, addr: &str, open_browser: bool, log_level: &str)
         &codeweb::project::runtime::configured_rss_limit(),
     )?;
 
-    let node_count = state.store().graph().node_count();
-    let edge_count = state.store().graph().edge_count();
+    let node_count = state.node_count();
+    let edge_count = state.edge_count();
     pb.finish_with_message(format!("Loaded {} nodes, {} edges", node_count, edge_count));
 
     let runtime =

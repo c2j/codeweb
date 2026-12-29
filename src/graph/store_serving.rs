@@ -20,7 +20,7 @@ enum Inner {
     /// until the first `graph()` call.
     Lazy {
         path: PathBuf,
-        resident: ResidentIndexes,
+        resident: Box<ResidentIndexes>,
         /// Held across the decode so concurrent first queries wait once and
         /// then share the same handle. A failed decode caches nothing — the
         /// next call retries, mirroring `Project::load_store`.
@@ -43,7 +43,7 @@ impl ServingStore {
             Ok(resident) => Ok(Self {
                 inner: Inner::Lazy {
                     path: path.to_path_buf(),
-                    resident,
+                    resident: Box::new(resident),
                     decoded: Mutex::new(None),
                 },
             }),
@@ -117,10 +117,9 @@ impl ServingStore {
     pub fn is_decoded(&self) -> bool {
         match &self.inner {
             Inner::Eager(_) => true,
-            Inner::Lazy { decoded, .. } => decoded
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some(),
+            Inner::Lazy { decoded, .. } => {
+                decoded.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            }
         }
     }
 
@@ -139,8 +138,8 @@ mod tests {
     use crate::graph::store_envelope::SECTION_GRAPH;
     use crate::graph::store_envelope::{SectionTable, SECTION_SYMBOL_SUMMARY};
     use crate::graph::{
-        BodySqlSlot, CodeGraph, DataFlowKind, Edge, Node, ProcedureBodySql, RoutineId,
-        RoutineKind, SourceLocation,
+        BodySqlSlot, CodeGraph, DataFlowKind, Edge, Node, ProcedureBodySql, RoutineId, RoutineKind,
+        SourceLocation,
     };
     use petgraph::graph::NodeIndex;
     use std::sync::Arc;

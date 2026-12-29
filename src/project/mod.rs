@@ -6,6 +6,7 @@ pub use runtime::{configured_worker_stack_size_bytes, ensure_rayon_pool_initiali
 use crate::error::{CodeWebError, Result};
 use crate::graph::builder::{GraphBuildContext, GraphBuilder};
 use crate::graph::store::GraphStore;
+use crate::graph::store_serving::ServingStore;
 use crate::parser;
 use crate::parser::fingerprint::{compute_changes, FileChangeSet, FileRecord, FileType};
 use config::ProjectConfig;
@@ -852,6 +853,26 @@ impl Project {
             .ok_or_else(|| CodeWebError::StoreNotFound {
                 path: store_path.clone(),
             })
+    }
+
+    /// Serving-side load (issue #202 5b-2, §11.5-2): bind the resident view of
+    /// an on-disk bincode store without hydrating the GRAPH section. JSON
+    /// stores and pre-summary stores keep the eager shape — `open_bincode`
+    /// falls back internally, so this only fails when even the eager load
+    /// cannot read the store (or there is none).
+    pub fn load_serving_store(&mut self) -> Result<ServingStore> {
+        let store_path = self.store_path();
+        if !store_path.exists() {
+            return Err(CodeWebError::StoreNotFound {
+                path: store_path.clone(),
+            });
+        }
+        match self.config.store.format {
+            config::StoreFormat::Bincode => ServingStore::open_bincode(&store_path),
+            config::StoreFormat::Json => Ok(ServingStore::from_store(GraphStore::load_json(
+                &store_path,
+            )?)),
+        }
     }
 
     pub fn root(&self) -> &Path {

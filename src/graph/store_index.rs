@@ -295,9 +295,7 @@ impl ResidentIndexes {
             seen_ordinals[ordinal as usize] = true;
         }
         for (pos, entry) in symbols.entries.iter().enumerate() {
-            if entry.idx as usize >= n
-                || symbols.ordinal_by_idx[entry.idx as usize] != pos as u32
-            {
+            if entry.idx as usize >= n || symbols.ordinal_by_idx[entry.idx as usize] != pos as u32 {
                 return Err(err(format!(
                     "resident index load: symbol ordinal inverse disagrees with entry idx at position {pos}"
                 )));
@@ -732,8 +730,8 @@ mod tests {
     }
 
     fn read_section_payload<T: serde::de::DeserializeOwned>(path: &std::path::Path, tag: u32) -> T {
-        use bincode::Options;
         use crate::graph::store_envelope::SectionTable;
+        use bincode::Options;
         let bytes = std::fs::read(path).unwrap();
         let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
         let entry = *table.entries.iter().find(|e| e.tag == tag).unwrap();
@@ -832,9 +830,19 @@ mod tests {
         patch_payload_same_length(&path, SECTION_SYMBOL_SUMMARY, |p| {
             let a = b"proc:app.p_caller";
             let c = b"trigger:tg_orders";
-            let ia = p.windows(a.len()).position(|w| w == a.as_slice()).expect("key a");
-            let ic = p.windows(c.len()).position(|w| w == c.as_slice()).expect("key c");
-            assert_eq!(a.len(), c.len(), "same-length swap keeps the payload length");
+            let ia = p
+                .windows(a.len())
+                .position(|w| w == a.as_slice())
+                .expect("key a");
+            let ic = p
+                .windows(c.len())
+                .position(|w| w == c.as_slice())
+                .expect("key c");
+            assert_eq!(
+                a.len(),
+                c.len(),
+                "same-length swap keeps the payload length"
+            );
             p[ia..ia + a.len()].copy_from_slice(c);
             p[ic..ic + c.len()].copy_from_slice(a);
         });
@@ -847,8 +855,8 @@ mod tests {
     /// under `cargo test` and vanishes in release — both must be a refusal.
     #[test]
     fn should_refuse_asymmetric_csr_offset_tables() {
-        use bincode::Options;
         use crate::graph::store_envelope::SECTION_ADJACENCY_SUMMARY;
+        use bincode::Options;
         let dir = TempDir::new().unwrap();
         let path = save_fixture(&dir);
         let mut adj: AdjacencySummarySection =

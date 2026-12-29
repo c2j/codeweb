@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use codeweb::graph::store::GraphStore;
-use codeweb::graph::CodeGraph;
+use codeweb::graph::store_serving::ServingStore;
 use codeweb::project::Project;
 
 #[derive(Clone)]
@@ -10,22 +10,21 @@ pub struct AppState {
     #[allow(dead_code)]
     project_name: String,
     project_root: PathBuf,
-    store: Arc<GraphStore>,
+    store: Arc<ServingStore>,
 }
 
 impl AppState {
-    pub fn new(mut project: Project) -> Self {
+    /// Boot the serve state for a project: opens the store's resident view
+    /// (issue #202 5b-2) — no GRAPH hydration on the load side.
+    pub fn new(mut project: Project) -> codeweb::error::Result<Self> {
         let name = project.name().to_string();
         let root = project.root().to_path_buf();
-        let mut store = project
-            .take_store()
-            .unwrap_or_else(|| GraphStore::new(&name));
-        store.ensure_consistency_with_progress();
-        Self {
+        let store = Arc::new(project.load_serving_store()?);
+        Ok(Self {
             project_name: name,
             project_root: root,
-            store: Arc::new(store),
-        }
+            store,
+        })
     }
 
     #[allow(dead_code)]
@@ -34,16 +33,27 @@ impl AppState {
         Self {
             project_name: name,
             project_root: root,
-            store: Arc::new(store),
+            store: Arc::new(ServingStore::from_store(store)),
         }
     }
 
-    pub fn store(&self) -> &GraphStore {
-        &self.store
+    /// The payload-capable handle; the lazy view decodes once on first call.
+    pub fn try_store(&self) -> codeweb::error::Result<Arc<GraphStore>> {
+        self.store.graph()
     }
 
-    pub fn graph(&self) -> &CodeGraph {
-        self.store.graph()
+    /// Startup answers — served from the resident layers, never a decode.
+    pub fn node_count(&self) -> usize {
+        self.store.node_count()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.store.edge_count()
+    }
+
+    #[cfg(test)]
+    pub fn is_decoded(&self) -> bool {
+        self.store.is_decoded()
     }
 
     #[allow(dead_code)]

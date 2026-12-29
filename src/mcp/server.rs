@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use codeweb::error::{CodeWebError, Result};
 use codeweb::graph::store::GraphStore;
+use codeweb::graph::store_serving::ServingStore;
 use codeweb::project::Project;
 use rmcp::transport::io;
 use rmcp::ServiceExt;
@@ -32,9 +33,13 @@ pub fn run(project_path: &Path) -> Result<()> {
     let (workspace, store, project_name, empty_reason) = match project.as_mut() {
         Some(proj) => {
             // Intentionally swallow store load errors — MCP server must stay alive for JSON-RPC.
-            let empty_reason = match proj.try_load_store() {
-                Some(_) => None,
-                None => {
+            // 5b-2 (§11.5-2): the serving view binds resident indexes only — the
+            // cold boot no longer hydrates the GRAPH section, and the deferred
+            // index-consistency pass rides the first payload-touching query.
+            let serving = proj.load_serving_store();
+            let empty_reason = match serving {
+                Ok(_) => None,
+                Err(_) => {
                     let store_path = proj.store_path();
                     let reason = if store_path.exists() {
                         format!(
@@ -55,11 +60,8 @@ pub fn run(project_path: &Path) -> Result<()> {
                     Some(reason)
                 }
             };
-
-            let mut store = proj
-                .take_store()
-                .unwrap_or_else(|| GraphStore::new(proj.name()));
-            store.ensure_consistency_with_progress();
+            let store =
+                serving.unwrap_or_else(|_| ServingStore::from_store(GraphStore::new(proj.name())));
 
             let workspace = resolve_workspace(proj.root());
             let name = proj.name().to_string();
@@ -80,13 +82,18 @@ pub fn run(project_path: &Path) -> Result<()> {
             eprintln!(
                 "  → Call the `codeweb_init` MCP tool to create one (this server will not exit)."
             );
-            (workspace, GraphStore::new(&name), name, Some(reason))
+            (
+                workspace,
+                ServingStore::from_store(GraphStore::new(&name)),
+                name,
+                Some(reason),
+            )
         }
     };
 
     // Issue #202 clause 1: exit with advice instead of serving until the kernel
-    // kills the process. Probed after load + index consistency — the cold-start
-    // RSS high water.
+    // kills the process. Since 5b-2 the cold boot carries only the resident
+    // index slope, so this probe guards the fallback eager load.
     codeweb::project::runtime::check_rss_limit(
         "mcp_load",
         &codeweb::project::runtime::configured_rss_limit(),
