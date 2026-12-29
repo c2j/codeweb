@@ -3008,10 +3008,7 @@ impl GraphStore {
             let n = file.read(&mut chunk[..want]).map_err(io_err)?;
             if n == 0 {
                 return Err(crate::error::CodeWebError::ExportError {
-                    message: format!(
-                        "invalid v20 section table: section {:#x} runs past EOF",
-                        entry.tag
-                    ),
+                    message: format!("section {:#x} payload runs past EOF", entry.tag),
                 });
             }
             crc.update(&chunk[..n]);
@@ -12068,6 +12065,24 @@ mod tests {
             loaded.routine_parameters.len(),
             1,
             "routine params section loaded"
+        );
+        assert!(
+            loaded
+                .sql_fingerprint_index()
+                .contains_key("fp:select-orders"),
+            "the fingerprints section decodes into its own field, not the lock map's"
+        );
+        assert!(
+            loaded.lock_clause_index().contains_key("for_update:orders"),
+            "the lock clauses section decodes into its own field"
+        );
+        assert_eq!(
+            loaded.procedure_predicates["proc:app.p_sections"][0].id, "pred-sections-1",
+            "the predicates section decodes into its own field"
+        );
+        assert_eq!(
+            loaded.routine_parameters["proc:app.p_sections"][0].name, "p_in",
+            "the routine params section decodes into its own field"
         );
 
         // --- skip profile: the skipped field defaults, everything else loads ---
