@@ -135,6 +135,21 @@ pub(crate) struct DiskRunBuilder {
     buf: Vec<(Vec<u8>, Option<Vec<u8>>, u32)>,
     spills: Vec<PathBuf>,
     records: u64,
+    /// Set only once `finish` has produced a readable merged run; until then
+    /// Drop treats every file this builder owns as transient (#219 注 2).
+    consumed: bool,
+}
+
+impl Drop for DiskRunBuilder {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        for p in &self.spills {
+            let _ = fs::remove_file(p);
+        }
+        let _ = fs::remove_file(&self.base);
+    }
 }
 
 impl DiskRunBuilder {
@@ -146,6 +161,7 @@ impl DiskRunBuilder {
             buf: Vec::new(),
             spills: Vec::new(),
             records: 0,
+            consumed: false,
         })
     }
 
@@ -187,9 +203,9 @@ impl DiskRunBuilder {
         let records = self.records;
         let mode = self.mode;
         let base = self.base.clone();
-        let spill_paths = std::mem::take(&mut self.spills);
 
-        let mut cursors: Vec<RunCursor> = spill_paths
+        let mut cursors: Vec<RunCursor> = self
+            .spills
             .iter()
             .map(|p| RunCursor::open(p))
             .collect::<Result<_>>()?;
@@ -222,7 +238,7 @@ impl DiskRunBuilder {
         {
             let fold_skip = mode == RunMode::FoldMin && have_last && last_key == key;
             if fold_skip {
-                if let Some(item) = cursors[slot].advance(slot) {
+                if let Some(item) = cursors[slot].advance(slot)? {
                     heap.push(Reverse(item));
                 }
                 continue;
@@ -235,7 +251,7 @@ impl DiskRunBuilder {
             count += 1;
             last_key = key;
             have_last = true;
-            if let Some(item) = cursors[slot].advance(slot) {
+            if let Some(item) = cursors[slot].advance(slot)? {
                 heap.push(Reverse(item));
             }
         }
@@ -255,11 +271,15 @@ impl DiskRunBuilder {
         file.sync_all().map_err(|e| io_err(&base, e))?;
         drop(file);
 
-        for p in &spill_paths {
+        for p in self.spills.iter() {
             let _ = fs::remove_file(p);
         }
+        self.spills.clear();
 
         let mut index = DiskRunIndex::open(&base)?;
+        // From here the base file belongs to the index (its Drop deletes it);
+        // every earlier exit takes the Drop cleanup path instead.
+        self.consumed = true;
         index.records = records;
         index.runs = runs;
         Ok(index)
@@ -323,17 +343,12 @@ impl RunCursor {
         })
     }
 
-    fn advance(&mut self, slot: usize) -> Option<HeapItem> {
-        match read_entry(&mut self.reader, &self.path) {
-            Ok(next) => {
-                self.next = next;
-                self.peek_item(slot)
-            }
-            Err(_) => {
-                self.next = None;
-                None
-            }
-        }
+    fn advance(&mut self, slot: usize) -> Result<Option<HeapItem>> {
+        // #219 注 1: a mid-entry read failure aborts the whole merge; the
+        // caller's maps_fallback path owns the degradation decision. Silently
+        // truncating one run produced an incomplete index with no WARN.
+        self.next = read_entry(&mut self.reader, &self.path)?;
+        Ok(self.peek_item(slot))
     }
 }
 
@@ -393,6 +408,15 @@ impl DiskRunIndex {
             offsets.push(u64::from_le_bytes(
                 table[8 * m..8 * m + 8].try_into().expect("8"),
             ));
+        }
+        // #219 注 2: decode() subtracts adjacent offsets, so the table must be
+        // anchored at zero and non-decreasing — refuse crafted tables here
+        // instead of underflowing into a panic later (same family as #218 注 1).
+        if offsets.first().copied().unwrap_or(1) != 0 {
+            return Err(run_error(path, "first offset is not zero"));
+        }
+        if offsets.windows(2).any(|w| w[1] < w[0]) {
+            return Err(run_error(path, "offset table is not monotonic"));
         }
         let blob_start = RUN_HEADER_LEN;
         if offsets.last().copied().unwrap_or(u64::MAX) > foot_start - blob_start {
