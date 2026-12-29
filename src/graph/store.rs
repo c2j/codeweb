@@ -3006,7 +3006,7 @@ impl GraphStore {
     /// Stream-verify one section's crc32 over its exact byte range, then seek
     /// back and decode it straight off the file — the payload never exists as
     /// one extra RAM buffer.
-    fn read_envelope_section<T: serde::de::DeserializeOwned>(
+    pub(crate) fn read_envelope_section<T: serde::de::DeserializeOwned>(
         file: &mut std::fs::File,
         entry: &crate::graph::store_envelope::SectionEntry,
         path: &Path,

@@ -146,6 +146,236 @@ pub fn build_adjacency_summary(graph: &crate::graph::CodeGraph) -> AdjacencySumm
     out
 }
 
+/// The query-side resident view (§11.5-1): META plus the two summary layers,
+/// read through `LoadProfile::serving()`. Everything else — GRAPH, MANIFEST,
+/// the eager maps — is skipped positionally and never read, so the process
+/// footprint is the index slope, not the store size (clause 4 of #202).
+#[derive(Debug, Clone)]
+pub struct ResidentIndexes {
+    pub meta: crate::graph::store_envelope::MetaSection,
+    pub symbols: SymbolSummarySection,
+    pub adjacency: AdjacencySummarySection,
+}
+
+fn prefix_upper(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(&last) = bytes.last() {
+        if last < 0xFF {
+            let mut bumped = bytes;
+            let cut = bumped.len() - 1;
+            bumped[cut] = last + 1;
+            return String::from_utf8(bumped).ok();
+        }
+        bytes.pop();
+    }
+    None
+}
+
+impl ResidentIndexes {
+    /// Load only the serving sections. A store predating either layer (or the
+    /// v20 envelope itself) is refused loudly — a half-populated view that
+    /// silently answers "no callers" is the failure mode this guards.
+    pub fn load(path: &std::path::Path) -> crate::error::Result<Self> {
+        use crate::graph::store::GraphStore;
+        use crate::graph::store::STORE_VERSION;
+        use crate::graph::store_envelope::{
+            LoadProfile, MetaSection, SectionTable, HEADER_LEN, MAX_SECTIONS,
+            SECTION_ADJACENCY_SUMMARY, SECTION_META, SECTION_SYMBOL_SUMMARY, TABLE_ENTRY_LEN,
+        };
+        use std::io::Read;
+
+        let err = |message: String| crate::error::CodeWebError::ExportError { message };
+        let io_err = |e: std::io::Error| crate::error::CodeWebError::FileRead {
+            path: path.to_path_buf(),
+            source: e,
+        };
+
+        let mut file = std::fs::File::open(path).map_err(io_err)?;
+        let file_len = file.metadata().map_err(io_err)?.len();
+        // Refuse anything that is not a v20-envelope store before reading a table.
+        if GraphStore::peek_version(path) != Some(STORE_VERSION) {
+            return Err(err(format!(
+                "resident index load: {} is not a v{STORE_VERSION} envelope store (re-analyze)",
+                path.display()
+            )));
+        }
+        let mut head = [0u8; HEADER_LEN];
+        file.read_exact(&mut head)
+            .map_err(|_| err("resident index load: file ends inside the header".into()))?;
+        let count = u32::from_le_bytes(head[13..17].try_into().unwrap()) as usize;
+        if count == 0 || count > MAX_SECTIONS {
+            return Err(err(format!(
+                "invalid v20 section table: declared section count {count} is out of range"
+            )));
+        }
+        let mut prefix = head.to_vec();
+        prefix.resize(HEADER_LEN + count * TABLE_ENTRY_LEN, 0);
+        file.read_exact(&mut prefix[HEADER_LEN..])
+            .map_err(|_| err("resident index load: file ends inside the section table".into()))?;
+        let table = SectionTable::parse_prefix(&prefix, STORE_VERSION, file_len)?;
+
+        let profile = LoadProfile::serving();
+        let mut meta = None;
+        let mut symbols = None;
+        let mut adjacency = None;
+        for entry in &table.entries {
+            if !profile.wants(entry.tag) {
+                continue;
+            }
+            match entry.tag {
+                SECTION_META => {
+                    meta = Some(GraphStore::read_envelope_section::<MetaSection>(
+                        &mut file, entry, path,
+                    )?)
+                }
+                SECTION_SYMBOL_SUMMARY => {
+                    symbols = Some(GraphStore::read_envelope_section::<SymbolSummarySection>(
+                        &mut file, entry, path,
+                    )?)
+                }
+                SECTION_ADJACENCY_SUMMARY => {
+                    adjacency = Some(
+                        GraphStore::read_envelope_section::<AdjacencySummarySection>(
+                            &mut file, entry, path,
+                        )?,
+                    )
+                }
+                _ => {}
+            }
+        }
+        let meta = meta.ok_or_else(|| {
+            err("resident index load: the store has no META section to bind".into())
+        })?;
+        let symbols = symbols.ok_or_else(|| {
+            err(
+                "resident index load: the store predates the symbol summary layer (re-analyze)"
+                    .into(),
+            )
+        })?;
+        let adjacency = adjacency.ok_or_else(|| {
+            err(
+                "resident index load: the store predates the adjacency summary layer (re-analyze)"
+                    .into(),
+            )
+        })?;
+        // A section the profile wanted but the table lacks would also leave a
+        // hole against the graph this view claims to summarize. Shape belts:
+        // the permutations and CSR offsets must be self-consistent before any
+        // accessor indexes through them.
+        if symbols.entries.len() != symbols.ordinal_by_idx.len()
+            || symbols
+                .ordinal_by_idx
+                .iter()
+                .any(|&o| o as usize >= symbols.entries.len())
+        {
+            return Err(err(format!(
+                "resident index load: symbol entries ({}) and ordinals ({}) disagree",
+                symbols.entries.len(),
+                symbols.ordinal_by_idx.len()
+            )));
+        }
+        let csr_ok = |offsets: &[u32], nodes: &[u32], edges: &[u32]| {
+            offsets.first() == Some(&0)
+                && offsets.last().map(|&n| n as usize) == Some(nodes.len())
+                && nodes.len() == edges.len()
+                && offsets.windows(2).all(|w| w[0] <= w[1])
+        };
+        if !csr_ok(
+            &adjacency.in_offsets,
+            &adjacency.in_nodes,
+            &adjacency.in_edges,
+        ) || !csr_ok(
+            &adjacency.out_offsets,
+            &adjacency.out_nodes,
+            &adjacency.out_edges,
+        ) {
+            return Err(err(
+                "resident index load: adjacency CSR offsets disagree with the catalogs".into(),
+            ));
+        }
+        debug_assert_eq!(adjacency.in_offsets.len(), adjacency.out_offsets.len());
+        Ok(Self {
+            meta,
+            symbols,
+            adjacency,
+        })
+    }
+
+    /// Equal-range lookup over the sorted keys, case-insensitive like the
+    /// `NodeKey` rendering it addresses.
+    pub fn lookup_key(&self, key: &str) -> Option<&[SymbolSummaryEntry]> {
+        let q = key.to_lowercase();
+        let entries = &self.symbols.entries;
+        let start = entries.partition_point(|e| e.key < q);
+        let end = entries.partition_point(|e| e.key <= q);
+        (start < end).then(|| &entries[start..end])
+    }
+
+    /// All entries whose key starts with `prefix` — contiguous because the
+    /// entries are key-sorted.
+    pub fn by_prefix(&self, prefix: &str) -> &[SymbolSummaryEntry] {
+        let p = prefix.to_lowercase();
+        let entries = &self.symbols.entries;
+        if p.is_empty() {
+            return entries;
+        }
+        let start = entries.partition_point(|e| e.key < p);
+        let end = match prefix_upper(&p) {
+            Some(upper) => entries.partition_point(|e| e.key < upper),
+            None => {
+                start
+                    + entries[start..]
+                        .iter()
+                        .take_while(|e| e.key.starts_with(&p))
+                        .count()
+            }
+        };
+        &entries[start..end]
+    }
+
+    pub fn entry(&self, idx: u32) -> Option<&SymbolSummaryEntry> {
+        self.symbols
+            .ordinal_by_idx
+            .get(idx as usize)
+            .map(|&o| &self.symbols.entries[o as usize])
+    }
+
+    fn csr_range(offsets: &[u32], idx: u32) -> Option<std::ops::Range<usize>> {
+        let i = idx as usize;
+        let lo = *offsets.get(i)? as usize;
+        let hi = *offsets.get(i + 1)? as usize;
+        (lo <= hi).then_some(lo..hi)
+    }
+
+    /// `(neighbour node, edge slot)` for every incoming edge, edge-slot order.
+    pub fn in_neighbors(&self, idx: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let a = &self.adjacency;
+        Self::csr_range(&a.in_offsets, idx)
+            .into_iter()
+            .flat_map(move |r| (r).map(move |j| (a.in_nodes[j], a.in_edges[j])))
+    }
+
+    /// `(neighbour node, edge slot)` for every outgoing edge, edge-slot order.
+    pub fn out_neighbors(&self, idx: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let a = &self.adjacency;
+        Self::csr_range(&a.out_offsets, idx)
+            .into_iter()
+            .flat_map(move |r| (r).map(move |j| (a.out_nodes[j], a.out_edges[j])))
+    }
+
+    pub fn in_degree(&self, idx: u32) -> usize {
+        Self::csr_range(&self.adjacency.in_offsets, idx)
+            .map(|r| r.len())
+            .unwrap_or(0)
+    }
+
+    pub fn out_degree(&self, idx: u32) -> usize {
+        Self::csr_range(&self.adjacency.out_offsets, idx)
+            .map(|r| r.len())
+            .unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,7 +447,9 @@ mod tests {
         graph.add_edge(
             NodeIndex::new(0),
             NodeIndex::new(1),
-            Edge::CallsProcedure { location: loc.clone() },
+            Edge::CallsProcedure {
+                location: loc.clone(),
+            },
         );
         graph.add_edge(
             NodeIndex::new(2),
@@ -271,16 +503,20 @@ mod tests {
 
         // --- the symbol body ref hydrates straight from the records container ---
         let sidecar = view.meta.sidecar.expect("fixture flushed bodies");
-        let reader = crate::graph::sidecar::SidecarReader::open(
-            &path,
-            sidecar.generation,
-            &sidecar.digest,
-        )
-        .unwrap();
-        let body_ref = view.entry(0).unwrap().body.expect("carrier 0 has a canonical ref");
+        let reader =
+            crate::graph::sidecar::SidecarReader::open(&path, sidecar.generation, &sidecar.digest)
+                .unwrap();
+        let body_ref = view
+            .entry(0)
+            .unwrap()
+            .body
+            .expect("carrier 0 has a canonical ref");
         let fragments: Vec<crate::graph::ProcedureBodySql> = reader.read(&body_ref).unwrap();
         assert_eq!(
-            fragments.iter().map(|f| f.sql_text.as_str()).collect::<Vec<_>>(),
+            fragments
+                .iter()
+                .map(|f| f.sql_text.as_str())
+                .collect::<Vec<_>>(),
             vec!["call app.pkg.p_callee()", "select 1"],
             "the summary ref addresses the exact body without touching GRAPH"
         );

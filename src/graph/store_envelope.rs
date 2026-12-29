@@ -282,6 +282,17 @@ impl LoadProfile {
         }
     }
 
+    /// 5b-1 (§11.5-1): the section set the resident query view needs — the two
+    /// summary layers plus META, because META is what authorizes the records
+    /// container the symbol refs address.
+    pub fn serving() -> Self {
+        Self {
+            mask: (1 << SECTION_META)
+                | (1 << SECTION_SYMBOL_SUMMARY)
+                | (1 << SECTION_ADJACENCY_SUMMARY),
+        }
+    }
+
     pub fn without(mut self, tag: u32) -> Self {
         self.mask &= !(1u32.checked_shl(tag).unwrap_or(0));
         self
