@@ -2822,7 +2822,7 @@ $$;
                     },
                     location: loc(),
                     partial: false,
-                    body_sql: Vec::new(),
+                    body_sql: crate::graph::BodySqlSlot::Inline(Vec::new()),
                 },
                 ClosureMemberKind::Extractable,
             ),
@@ -2836,7 +2836,7 @@ $$;
                     },
                     location: loc(),
                     partial: false,
-                    body_sql: Vec::new(),
+                    body_sql: crate::graph::BodySqlSlot::Inline(Vec::new()),
                 },
                 ClosureMemberKind::Extractable,
             ),
@@ -2853,7 +2853,7 @@ $$;
                         line: 0,
                     },
                     partial: true,
-                    body_sql: Vec::new(),
+                    body_sql: crate::graph::BodySqlSlot::Inline(Vec::new()),
                 },
                 ClosureMemberKind::PartialRoutine,
             ),
@@ -3023,7 +3023,7 @@ $$;
                 line: 1,
             },
             partial: false,
-            body_sql: Vec::new(),
+            body_sql: crate::graph::BodySqlSlot::Inline(Vec::new()),
         };
         assert_eq!(node_object_name(&proc).as_deref(), Some("a1"));
 
