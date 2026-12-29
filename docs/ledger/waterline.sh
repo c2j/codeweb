@@ -132,7 +132,9 @@ disk() {
   rec=$( [ -f "$D/store.bincode.records" ] && stat -f %z "$D/store.bincode.records" || echo 0 )
   man=$( [ -f "$D/store.bincode.manifest" ] && stat -f %z "$D/store.bincode.manifest" || echo 0 )
   shard=$( [ -f "$D/store.cwebshard" ] && stat -f %z "$D/store.cwebshard" || echo 0 )
-  total=$(find "$D" -type f -exec stat -f %z {} + 2>/dev/null | awk '{s+=$1} END{print s+0}')
+  # BSD find with "-exec … {} +" can hand "%z" to stat as a file name (the
+  # review sandbox got total=0); -print0|xargs -0 is portable across both.
+  total=$(find "$D" -type f -print0 2>/dev/null | xargs -0 stat -f %z 2>/dev/null | awk '{s+=$1} END{print s+0}')
   # Ledger caliber for clause 5 = store + records (matches the 1x baseline bills).
   echo "disk: store=$store records=$rec manifest=$man cwebshard=$shard store_plus_records=$(( store + rec )) total=$total"
 }
