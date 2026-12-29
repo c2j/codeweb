@@ -1961,9 +1961,11 @@ pub fn run_extract(
         // ── Package-routed members: reassemble trimmed PACKAGE [BODY]
         // statements instead of slicing whole statements (fix 4). ──
         // stmt start_line → trim result (dedupes members + package node
-        // pointing at the same statement).
-        let mut pkg_trims: std::collections::HashMap<usize, PackageTrim> =
-            std::collections::HashMap::new();
+        // pointing at the same statement). Keyed by statement INDEX (source
+        // order) so same-line segments emit deterministically (review on
+        // #194 round 4, blocker 4).
+        let mut pkg_trims: std::collections::BTreeMap<usize, PackageTrim> =
+            std::collections::BTreeMap::new();
         // member slot → extracted via package stmt (with its stmt span).
         let mut pkg_slot_span: std::collections::HashMap<usize, (usize, usize)> =
             std::collections::HashMap::new();
@@ -1971,8 +1973,10 @@ pub fn run_extract(
         // stmt span): reported `untrimmed_package`, never `extracted`.
         let mut untrimmed_slots: std::collections::HashMap<usize, (usize, usize)> =
             std::collections::HashMap::new();
-        // (stmt start_line, pkg) groups for member bodies, in source order.
-        let mut body_groups: std::collections::BTreeMap<usize, (String, Vec<usize>)> =
+        // (stmt start_line, pkg) groups for member bodies, in source order —
+        // two bodies may share one physical line, so the package name is
+        // part of the key (review on #194 round 4, blocker 4).
+        let mut body_groups: std::collections::BTreeMap<(usize, String), Vec<usize>> =
             std::collections::BTreeMap::new();
         let mut node_items: Vec<(usize, usize, String)> = Vec::new(); // (slot, line, pkg)
                                                                       // Set when a package statement exists but its member boundaries
@@ -1982,9 +1986,8 @@ pub fn run_extract(
             match &member.route {
                 MemberRoute::PackageMember { pkg, .. } => {
                     body_groups
-                        .entry(member.line)
-                        .or_insert_with(|| (pkg.clone(), Vec::new()))
-                        .1
+                        .entry((member.line, pkg.clone()))
+                        .or_default()
                         .push(slot);
                 }
                 MemberRoute::PackageNode { pkg } => {
@@ -2031,7 +2034,7 @@ pub fn run_extract(
             pkg_stmts: &'a std::collections::HashMap<usize, PkgStmtInfo>,
             source_text: &str,
             pkg_members: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-            pkg_trims: &'a mut std::collections::HashMap<usize, PackageTrim>,
+            pkg_trims: &'a mut std::collections::BTreeMap<usize, PackageTrim>,
             warnings: &mut Vec<String>,
             failed: &mut bool,
         ) -> Option<&'a PackageTrim> {
@@ -2050,7 +2053,7 @@ pub fn run_extract(
             pkg_trims.get(&stmt_idx)
         }
 
-        for (line, (pkg, slots)) in body_groups {
+        for ((line, pkg), slots) in body_groups {
             let stmt_idx = resolve_pkg_stmt(pkg_stmts, line, &pkg, true, &mut file_failed);
             let trimmed = stmt_idx
                 .and_then(|i| {
@@ -4614,6 +4617,69 @@ END pkg_hard;
                 .iter()
                 .all(|n| n.status != STATUS_MISSING_STATEMENT),
             "members must map to the package statement: {:?}",
+            outcome.report.closure_nodes
+        );
+    }
+
+    /// Review on #194 round 4, blocker 4: two `CREATE PACKAGE BODY`
+    /// statements sharing ONE physical line. `body_groups` keyed by line
+    /// alone merged the second package into the first group (name_mismatch /
+    /// missing_statement, exit ≠ 0), and `pkg_trims: HashMap` made the
+    /// emission order of same-line segments hash-random. Both bodies must
+    /// trim independently, in source order.
+    #[test]
+    fn should_trim_two_package_bodies_sharing_one_line() {
+        let sql = "CREATE OR REPLACE PACKAGE BODY pa AS PROCEDURE a1 IS BEGIN pb.b1(); END a1; END pa; CREATE OR REPLACE PACKAGE BODY pb AS PROCEDURE b1 IS BEGIN NULL; END b1; END pb;";
+        let (graph, dir) = package_project(sql, "src/twobodies.sql");
+        let a1 = find_pkg_member(&graph, "pa", "a1");
+        let root = dir.path().to_path_buf();
+        let out_dir = dir.path().join("out");
+
+        let outcome = run_extract(
+            &graph,
+            &root,
+            &[a1],
+            petgraph::Direction::Outgoing,
+            "outgoing",
+            None,
+            &out_dir,
+            false,
+            None,
+            &[],
+        )
+        .expect("run completes");
+
+        assert!(
+            outcome.report.errors.is_empty(),
+            "same-line bodies must not fail the file: {:?}",
+            outcome.report.errors
+        );
+        let written = std::fs::read_to_string(out_dir.join("src/twobodies.sql"))
+            .expect("output file produced");
+        let pos_a = written
+            .find("PACKAGE BODY pa")
+            .unwrap_or_else(|| panic!("pa body emitted: {written}"));
+        let pos_b = written
+            .find("PACKAGE BODY pb")
+            .unwrap_or_else(|| panic!("pb body trimmed independently: {written}"));
+        assert!(
+            pos_a < pos_b,
+            "same-line segments keep source order (deterministic): {written}"
+        );
+        assert!(
+            !written.contains("END a1; END pa; CREATE"),
+            "pa must be TRIMMED, not the whole one-line statement verbatim: {written}"
+        );
+        // b1 reached via the qualified call edge — extracted, not missing.
+        let b1 = outcome
+            .report
+            .closure_nodes
+            .iter()
+            .find(|n| n.key.ends_with(".b1"))
+            .expect("b1 in closure report");
+        assert_ne!(
+            b1.status, STATUS_MISSING_STATEMENT,
+            "b1 must map to its own same-line body statement: {:?}",
             outcome.report.closure_nodes
         );
     }
