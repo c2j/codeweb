@@ -1045,13 +1045,15 @@ struct PackageAnalysis {
     end_line: usize,
     /// Members + declaration chunks in source order.
     pieces: Vec<Piece>,
-    /// Lowercased member name → full member text, lowercased (input for
-    /// word-boundary reference scans).
-    member_texts: std::collections::BTreeMap<String, String>,
-    /// Member name → signature usable in a synthesized spec
-    /// (`PROCEDURE p(x INT);`). For spec members this is the signature
+    /// Lowercased member name → texts of ALL overloads, lowercased (input
+    /// for word-boundary reference scans). A single-valued map let the last
+    /// overload hide the earlier ones' dependencies (review on #194 round 4,
+    /// blocker 2).
+    member_texts: std::collections::BTreeMap<String, Vec<String>>,
+    /// Member name → signatures of ALL overloads, usable in a synthesized
+    /// spec (`PROCEDURE p(x INT);`). For spec members this is the signature
     /// text itself; for body members it is the header up to `IS|AS`.
-    member_sigs: std::collections::BTreeMap<String, String>,
+    member_sigs: std::collections::BTreeMap<String, Vec<String>>,
     /// Every AST member name (lowercased, qualified).
     member_names: std::collections::BTreeSet<String>,
 }
@@ -1250,8 +1252,10 @@ fn analyze_package_statement(
     let byte_range = |s: usize, e: usize| (tokens[s].span.start, tokens[e].span.end);
 
     let mut cursor_tok = as_tok + 1;
-    let mut member_texts = std::collections::BTreeMap::new();
-    let mut member_sigs = std::collections::BTreeMap::new();
+    let mut member_texts: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut member_sigs: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
     let mut member_names = std::collections::BTreeSet::new();
     for (ms, me, name) in &member_ranges {
         // Decl gap before this member: global indices (cursor_tok, ms).
@@ -1267,7 +1271,10 @@ fn analyze_package_statement(
             end,
             name: name.clone(),
         });
-        member_texts.insert(name.clone(), source[start..end].to_lowercase());
+        member_texts
+            .entry(name.clone())
+            .or_default()
+            .push(source[start..end].to_lowercase());
         member_names.insert(name.clone());
         // Signature for a synthesized spec: spec members already ARE
         // signatures (text ends with `;`); body members contribute their
@@ -1279,7 +1286,7 @@ fn analyze_package_statement(
             member_signature(source, &tokens, *ms, *me)
         };
         if let Some(sig) = sig {
-            member_sigs.insert(name.clone(), sig);
+            member_sigs.entry(name.clone()).or_default().push(sig);
         }
         cursor_tok = me + 1;
     }
@@ -1350,11 +1357,13 @@ fn assemble_package_trim(
         if let Piece::Member { name, .. } = piece {
             if selected.contains(name) {
                 found_members.insert(name.clone());
-                if let Some(text) = analysis.member_texts.get(name) {
-                    hay.push_str(text);
-                    hay.push('\n');
-                    member_hay.push_str(text);
-                    member_hay.push('\n');
+                if let Some(texts) = analysis.member_texts.get(name) {
+                    for text in texts {
+                        hay.push_str(text);
+                        hay.push('\n');
+                        member_hay.push_str(text);
+                        member_hay.push('\n');
+                    }
                 }
             }
         }
@@ -1847,9 +1856,11 @@ pub fn run_extract(
             loop {
                 let mut hay = String::new();
                 for m in selected.iter() {
-                    if let Some(t) = analysis.member_texts.get(m) {
-                        hay.push_str(t);
-                        hay.push('\n');
+                    if let Some(texts) = analysis.member_texts.get(m) {
+                        for t in texts {
+                            hay.push_str(t);
+                            hay.push('\n');
+                        }
                     }
                 }
                 let mut added = false;
@@ -1887,9 +1898,11 @@ pub fn run_extract(
             }
             let hay = pkg_member_hay.entry(stmt.pkg.clone()).or_default();
             for m in selected {
-                if let Some(t) = analysis.member_texts.get(m) {
-                    hay.push_str(t);
-                    hay.push('\n');
+                if let Some(texts) = analysis.member_texts.get(m) {
+                    for t in texts {
+                        hay.push_str(t);
+                        hay.push('\n');
+                    }
                 }
             }
         }
@@ -1910,7 +1923,10 @@ pub fn run_extract(
         if spec_exists {
             continue;
         }
-        let mut sigs: std::collections::BTreeMap<String, String> =
+        // name → ALL overload signatures in body order (review on #194
+        // round 4, blocker 2: a single-valued map synthesized the spec from
+        // the LAST overload only).
+        let mut sigs: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         for work in works.values() {
             for stmt in work.pkg_stmts.values() {
@@ -1919,20 +1935,24 @@ pub fn run_extract(
                 }
                 if let Some(analysis) = &stmt.analysis {
                     for m in selected {
-                        if let Some(sig) = analysis.member_sigs.get(m) {
-                            sigs.insert(m.clone(), sig.clone());
+                        if let Some(member_sigs) = analysis.member_sigs.get(m) {
+                            sigs.entry(m.clone())
+                                .or_default()
+                                .extend(member_sigs.iter().cloned());
                         }
                     }
                 }
             }
         }
-        if sigs.is_empty() {
+        if sigs.values().all(Vec::is_empty) {
             continue;
         }
         let mut text = format!("CREATE OR REPLACE PACKAGE {pkg} AS\n");
-        for sig in sigs.values() {
-            text.push_str(sig);
-            text.push('\n');
+        for member_sigs in sigs.values() {
+            for sig in member_sigs {
+                text.push_str(sig);
+                text.push('\n');
+            }
         }
         let end_name = pkg.rsplit('.').next().unwrap_or(pkg);
         text.push_str(&format!("END {end_name};\n"));
@@ -4681,6 +4701,79 @@ END pkg_hard;
             b1.status, STATUS_MISSING_STATEMENT,
             "b1 must map to its own same-line body statement: {:?}",
             outcome.report.closure_nodes
+        );
+    }
+
+    /// Review on #194 round 4, blocker 2: `member_texts` / `member_sigs`
+    /// were single-valued maps keyed by name, so a later overload OVERWROTE
+    /// the earlier one. The PACK_LOG shape — several `PROCEDURE log(...)`
+    /// overloads where only the FIRST references a package constant and a
+    /// sibling procedure — silently lost those dependencies (exit 0, output
+    /// not deployable), and the synthesized spec missed the preceding
+    /// overload signatures. Maps must accumulate ALL overloads.
+    #[test]
+    fn should_keep_dependencies_and_sigs_of_every_overload() {
+        let sql = r#"CREATE OR REPLACE PACKAGE BODY pkgl AS
+    c_lv NUMBER := 1;
+
+    PROCEDURE log(p_msg VARCHAR2) IS
+    BEGIN
+        dbms_output.put_line(p_msg || c_lv);
+        helper;
+    END;
+
+    PROCEDURE log(p_msg VARCHAR2, p_n INT) IS
+    BEGIN
+        NULL;
+    END;
+
+    PROCEDURE helper IS
+    BEGIN
+        NULL;
+    END;
+END pkgl;
+/"#;
+        let (graph, dir) = package_project(sql, "src/pkgl.sql");
+        let log = find_pkg_member(&graph, "pkgl", "log");
+        let root = dir.path().to_path_buf();
+        let out_dir = dir.path().join("out");
+
+        let outcome = run_extract(
+            &graph,
+            &root,
+            &[log],
+            petgraph::Direction::Outgoing,
+            "outgoing",
+            None,
+            &out_dir,
+            false,
+            None,
+            &[],
+        )
+        .expect("run completes");
+        assert!(
+            outcome.report.errors.is_empty(),
+            "no file failure: {:?}",
+            outcome.report.errors
+        );
+        let written =
+            std::fs::read_to_string(out_dir.join("src/pkgl.sql")).expect("output produced");
+
+        assert!(
+            written.contains("c_lv NUMBER"),
+            "constant referenced ONLY by the first overload must be kept: {written}"
+        );
+        assert!(
+            written.contains("PROCEDURE helper IS"),
+            "sibling referenced only by the first overload must join the closure: {written}"
+        );
+        assert!(
+            written.contains("PROCEDURE log(p_msg VARCHAR2);"),
+            "synthesized spec must carry the FIRST overload signature: {written}"
+        );
+        assert!(
+            written.contains("PROCEDURE log(p_msg VARCHAR2, p_n INT);"),
+            "synthesized spec must carry the LAST overload signature too: {written}"
         );
     }
 
