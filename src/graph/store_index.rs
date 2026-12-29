@@ -258,10 +258,20 @@ impl ResidentIndexes {
                     .into(),
             )
         })?;
+        // META carries its own copy of the format version (#222 注 3): the
+        // envelope gate proved the header, but a writer that moved on must not
+        // bind accessors (or sidecar pointers) to a foreign layout.
+        if meta.version != STORE_VERSION {
+            return Err(err(format!(
+                "resident index load: meta version {} disagrees with the envelope v{STORE_VERSION}",
+                meta.version
+            )));
+        }
         // A section the profile wanted but the table lacks would also leave a
         // hole against the graph this view claims to summarize. Shape belts:
-        // the permutations and CSR offsets must be self-consistent before any
-        // accessor indexes through them.
+        // every accessor indexes through these invariants, and a crc-honest
+        // crafted section passes the digest gate, so the belts are the last
+        // line (PR #222 注 1).
         if symbols.entries.len() != symbols.ordinal_by_idx.len()
             || symbols
                 .ordinal_by_idx
@@ -273,6 +283,34 @@ impl ResidentIndexes {
                 symbols.entries.len(),
                 symbols.ordinal_by_idx.len()
             )));
+        }
+        let n = symbols.entries.len();
+        let mut seen_ordinals = vec![false; n];
+        for &ordinal in &symbols.ordinal_by_idx {
+            if seen_ordinals[ordinal as usize] {
+                return Err(err(format!(
+                    "resident index load: symbol ordinals are not a bijection over the {n} entries"
+                )));
+            }
+            seen_ordinals[ordinal as usize] = true;
+        }
+        for (pos, entry) in symbols.entries.iter().enumerate() {
+            if entry.idx as usize >= n
+                || symbols.ordinal_by_idx[entry.idx as usize] != pos as u32
+            {
+                return Err(err(format!(
+                    "resident index load: symbol ordinal inverse disagrees with entry idx at position {pos}"
+                )));
+            }
+        }
+        if symbols
+            .entries
+            .windows(2)
+            .any(|w| (&w[0].key, w[0].idx) > (&w[1].key, w[1].idx))
+        {
+            return Err(err(
+                "resident index load: symbol entries are not sorted by (key, idx)".into(),
+            ));
         }
         let csr_ok = |offsets: &[u32], nodes: &[u32], edges: &[u32]| {
             offsets.first() == Some(&0)
@@ -293,7 +331,13 @@ impl ResidentIndexes {
                 "resident index load: adjacency CSR offsets disagree with the catalogs".into(),
             ));
         }
-        debug_assert_eq!(adjacency.in_offsets.len(), adjacency.out_offsets.len());
+        // Node count is the one figure both sides must agree on (#222 注 2):
+        // an explicit refusal, not a debug-only panic.
+        if adjacency.in_offsets.len() != adjacency.out_offsets.len() {
+            return Err(err(
+                "resident index load: adjacency in/out offset tables differ in length".into(),
+            ));
+        }
         Ok(Self {
             meta,
             symbols,
