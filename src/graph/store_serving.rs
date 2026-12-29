@@ -8,6 +8,126 @@
 //! payloads, and the decoded `Arc<GraphStore>` is reused from then on. Stores
 //! that predate the summary layers keep the legacy eager behavior unchanged.
 
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::graph::store::GraphStore;
+use crate::graph::store_index::ResidentIndexes;
+
+/// Where the serving view reads its graph from.
+enum Inner {
+    /// v20 store with intact summary layers: the GRAPH section lives on disk
+    /// until the first `graph()` call.
+    Lazy {
+        path: PathBuf,
+        resident: ResidentIndexes,
+        /// Held across the decode so concurrent first queries wait once and
+        /// then share the same handle. A failed decode caches nothing — the
+        /// next call retries, mirroring `Project::load_store`.
+        decoded: Mutex<Option<Arc<GraphStore>>>,
+    },
+    /// Legacy path: fully hydrated at open (pre-5b-1 stores, JSON format,
+    /// freshly analyzed graphs).
+    Eager(Arc<GraphStore>),
+}
+
+pub struct ServingStore {
+    inner: Inner,
+}
+
+impl ServingStore {
+    /// Open a bincode store for serving without deciding up front whether the
+    /// GRAPH section will ever be needed.
+    pub fn open_bincode(path: &Path) -> crate::error::Result<Self> {
+        match ResidentIndexes::load(path) {
+            Ok(resident) => Ok(Self {
+                inner: Inner::Lazy {
+                    path: path.to_path_buf(),
+                    resident,
+                    decoded: Mutex::new(None),
+                },
+            }),
+            Err(resident_err) => {
+                // Clause 4 targets the load side, not old stores: a store that
+                // predates (or wrecks) the summary layers keeps the pre-5b-2
+                // eager behavior instead of refusing to serve.
+                eprintln!(
+                    "codeweb: resident indexes unavailable for {} ({resident_err}); serving eagerly",
+                    path.display()
+                );
+                Ok(Self::from_store(GraphStore::load_bincode(path)?))
+            }
+        }
+    }
+
+    /// Wrap an already-hydrated store (fresh analyze, JSON load, tests).
+    pub fn from_store(store: GraphStore) -> Self {
+        Self {
+            inner: Inner::Eager(Arc::new(store)),
+        }
+    }
+
+    /// The payload-capable handle: the decode-once memo behind `graph()`.
+    /// The deferred `ensure_consistency_with_progress` rides the first decode,
+    /// so a stale-index rebuild shows up on the first query, not at boot.
+    pub fn graph(&self) -> crate::error::Result<Arc<GraphStore>> {
+        match &self.inner {
+            Inner::Eager(store) => Ok(store.clone()),
+            Inner::Lazy {
+                path,
+                decoded,
+                resident: _,
+            } => {
+                let mut slot = decoded.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(store) = slot.as_ref() {
+                    return Ok(store.clone());
+                }
+                let mut store = GraphStore::load_bincode(path)?;
+                store.ensure_consistency_with_progress();
+                let store = Arc::new(store);
+                *slot = Some(store.clone());
+                Ok(store)
+            }
+        }
+    }
+
+    /// Node count answerable at boot — from the CSR offsets while lazy, never
+    /// forcing a decode.
+    pub fn node_count(&self) -> usize {
+        match &self.inner {
+            Inner::Eager(store) => store.graph().node_count(),
+            Inner::Lazy { resident, .. } => resident.adjacency.in_offsets.len() - 1,
+        }
+    }
+
+    /// Edge count answerable at boot — one catalog side is enough, the load
+    /// belts guarantee both agree.
+    pub fn edge_count(&self) -> usize {
+        match &self.inner {
+            Inner::Eager(store) => store.graph().edge_count(),
+            Inner::Lazy { resident, .. } => resident.adjacency.in_edges.len(),
+        }
+    }
+
+    /// Whether the payload handle is already in memory (diagnostics/tests).
+    pub fn is_decoded(&self) -> bool {
+        match &self.inner {
+            Inner::Eager(_) => true,
+            Inner::Lazy { decoded, .. } => decoded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+        }
+    }
+
+    pub fn resident(&self) -> Option<&ResidentIndexes> {
+        match &self.inner {
+            Inner::Lazy { resident, .. } => Some(resident),
+            Inner::Eager(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
