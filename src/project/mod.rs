@@ -1065,6 +1065,44 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// 5b-2 Red (§11.5-2): the serving seam opens an on-disk v20 bincode store
+    /// through the resident view — boot answers counts without hydrating the
+    /// graph, and the payload handle arrives on first touch.
+    #[test]
+    fn should_open_a_serving_store_without_hydrating_the_graph_section() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        fs::write(
+            tmpdir.path().join("p.sql"),
+            "CREATE OR REPLACE PROCEDURE s.p_caller() AS $$\nBEGIN\n    CALL s.p_target();\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+        let config = ProjectConfig::load(
+            "[project]\nname = \"t\"\n\n[analysis]\npaths = [\".\"]\n\n[store]\npath = \".codeweb/store.bincode\"\nformat = \"bincode\"\n",
+        )
+        .unwrap();
+        let mut proj = Project {
+            root: tmpdir.path().to_path_buf(),
+            config,
+            store: None,
+        };
+        proj.analyze().unwrap();
+
+        let view = proj
+            .load_serving_store()
+            .expect("bincode store opens for serving");
+        assert!(
+            !view.is_decoded(),
+            "booting the serving seam must not hydrate the graph section"
+        );
+
+        let hydrated = proj.load_store().unwrap().graph();
+        let nodes = hydrated.node_count();
+        assert!(nodes > 0, "fixture must produce a non-empty graph");
+        assert_eq!(view.node_count(), nodes);
+        assert_eq!(view.edge_count(), hydrated.edge_count());
+        assert_eq!(view.graph().unwrap().graph().node_count(), nodes);
+    }
+
     #[test]
     fn analyze_rebuilds_when_store_version_stale() {
         let tmpdir = tempfile::tempdir().unwrap();

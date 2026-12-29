@@ -55,3 +55,36 @@ impl AppState {
         &self.project_root
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// 5b-2 Red (§11.5-2): `codeweb serve` boot answers the banner counts from
+    /// the resident layers; the graph decodes only when a query needs node
+    /// payloads — and then exactly once for every later query.
+    #[test]
+    fn should_boot_serve_state_without_decoding_the_graph() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        fs::write(
+            tmpdir.path().join("p.sql"),
+            "CREATE OR REPLACE PROCEDURE s.p_caller() AS $$\nBEGIN\n    CALL s.p_target();\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )
+        .unwrap();
+        let mut proj = Project::init_at(tmpdir.path(), &[PathBuf::from(".")], "boot").unwrap();
+        proj.analyze().unwrap();
+
+        let state = AppState::new(proj).unwrap();
+        assert!(
+            !state.is_decoded(),
+            "serve boot must not hydrate the store on the load side"
+        );
+        assert!(state.node_count() > 0);
+        let edges = state.edge_count();
+        let store = state.try_store().unwrap();
+        assert_eq!(store.graph().node_count(), state.node_count());
+        assert_eq!(store.graph().edge_count(), edges);
+        assert!(state.is_decoded(), "first payload touch decodes once");
+    }
+}

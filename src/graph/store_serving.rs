@@ -55,7 +55,11 @@ impl ServingStore {
                     "codeweb: resident indexes unavailable for {} ({resident_err}); serving eagerly",
                     path.display()
                 );
-                Ok(Self::from_store(GraphStore::load_bincode(path)?))
+                // The legacy boot sequence ran `ensure_consistency_with_progress`
+                // right after the eager load — the fallback keeps that promise.
+                let mut store = GraphStore::load_bincode(path)?;
+                store.ensure_consistency_with_progress();
+                Ok(Self::from_store(store))
             }
         }
     }
