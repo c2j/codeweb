@@ -2164,8 +2164,7 @@ impl GraphStore {
             .encode();
             file.seek(SeekFrom::Start(HEADER_LEN as u64))
                 .map_err(io_err)?;
-            file.write_all(&table_bytes[HEADER_LEN..])
-                .map_err(io_err)?;
+            file.write_all(&table_bytes[HEADER_LEN..]).map_err(io_err)?;
             file.flush().map_err(io_err)?;
             Ok(())
         })();
