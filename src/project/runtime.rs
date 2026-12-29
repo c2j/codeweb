@@ -70,11 +70,15 @@ pub const RSS_LIMIT_FALLBACK_MB: u64 = DEFAULT_RSS_WARN_THRESHOLD_MB;
 /// Fraction denominator of the physical-memory-derived waterline (25%).
 pub const RSS_LIMIT_PHYSICAL_DIVISOR: u64 = 4;
 
-/// The single accept-rule for `CODEWEB_KEEP_SHARD` values: non-empty (after
-/// trim) and not `"0"` keeps the container; anything else drops it.
+/// The single accept-rule for `CODEWEB_KEEP_SHARD` values: the off words
+/// `0` / `false` / `off` / `no` (trimmed, case-insensitive — #220 注 1) and
+/// empty drop the container; any other non-empty value keeps it.
 pub fn parse_keep_shard_env(raw: &str) -> bool {
     let v = raw.trim();
-    !v.is_empty() && v != "0"
+    if v.is_empty() || v == "0" {
+        return false;
+    }
+    !matches!(v.to_ascii_lowercase().as_str(), "false" | "off" | "no")
 }
 
 /// Whether a successful save should leave the shard container on disk.
@@ -731,5 +735,23 @@ mod keep_shard_tests {
             parse_keep_shard_env("yes"),
             "any other non-empty value keeps"
         );
+    }
+
+    /// #220 注 1 Red: `false`/`off`/`no` read as "switch off" to every human —
+    /// treating them as "keep" contradicts the operator's intent. Case and
+    /// surrounding blanks are tolerated on the way in.
+    #[test]
+    fn should_treat_intuitive_off_words_as_off_for_keep_shard() {
+        for off in [
+            "false", "False", "FALSE", "off", "OFF", "no", "No", " false ",
+        ] {
+            assert!(
+                !parse_keep_shard_env(off),
+                "{off:?} must read as off, not as a keep request"
+            );
+        }
+        for on in ["1", "yes", "true", "keep", "2"] {
+            assert!(parse_keep_shard_env(on), "{on:?} still keeps");
+        }
     }
 }
