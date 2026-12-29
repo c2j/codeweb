@@ -12188,4 +12188,202 @@ mod tests {
             "a truncated table must not load"
         );
     }
+
+    /// 5b-1 Red (issue #202 §11.5-1): `save_bincode` must also emit the two
+    /// resident query-side index layers — a symbol summary (name/kind/schema →
+    /// node idx + canonical body ref) and an adjacency summary (per-node in/out
+    /// neighbor + edge-slot catalog) — as v20 sections 8 and 9.
+    #[test]
+    fn should_emit_symbol_and_adjacency_summary_sections_on_save() {
+        use crate::graph::store_envelope::{
+            KIND_BINCODE, SECTION_ADJACENCY_SUMMARY, SECTION_SYMBOL_SUMMARY, SectionTable,
+        };
+        use crate::graph::store_index::{AdjacencySummarySection, SymbolSummarySection};
+        use crate::graph::{DataFlowKind, Edge, RoutineId, RoutineKind, SourceLocation};
+
+        fn frag(sql_text: &str, line: usize) -> ProcedureBodySql {
+            ProcedureBodySql {
+                sql_text: sql_text.to_string(),
+                kind: "select".to_string(),
+                line: Some(line),
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("store.bincode");
+        let loc = SourceLocation {
+            file: Arc::new(std::path::PathBuf::from("s.sql")),
+            line: 1,
+        };
+        let mut graph = CodeGraph::new();
+        let n0 = graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("APP".to_string()),
+                package: None,
+                name: "P_CALLER".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![
+                frag("call app.pkg.p_callee()", 1),
+                frag("select 1", 2),
+            ]),
+        });
+        let n1 = graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("APP".to_string()),
+                package: Some("PKG".to_string()),
+                name: "P_CALLEE".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![frag("select x from app.orders for update", 1)]),
+        });
+        let n2 = graph.add_node(Node::Function {
+            id: RoutineId {
+                schema: None,
+                package: None,
+                name: "free_fn".to_string(),
+                kind: RoutineKind::Function,
+            },
+            location: loc.clone(),
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![]),
+        });
+        let n3 = graph.add_node(Node::Trigger {
+            name: "TG_ORDERS".to_string(),
+            table: vec!["app.orders".to_string()],
+            location: loc.clone(),
+        });
+        assert_eq!(n0.index(), 0);
+        assert_eq!(n1.index(), 1);
+        graph.add_edge(n0, n1, Edge::CallsProcedure { location: loc.clone() });
+        graph.add_edge(
+            n2,
+            n1,
+            Edge::TableAccess {
+                flow_kind: DataFlowKind::DmlAccess,
+                modes: crate::graph::AccessMode::empty(),
+                write_kinds: Default::default(),
+                location: loc,
+                column_analysis: Default::default(),
+            },
+        );
+
+        let mut store = GraphStore::from_graph("resident", graph);
+        store.save_bincode(&path).unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).expect("v20 table parses");
+        let section_payload = |tag: u32| -> Vec<u8> {
+            let entry = table
+                .entries
+                .iter()
+                .find(|e| e.tag == tag)
+                .unwrap_or_else(|| panic!("section {tag:#x} must be in the table"));
+            assert_eq!(entry.kind, KIND_BINCODE, "section {tag:#x} kind");
+            assert_eq!(entry.reserved, 0);
+            let span = &bytes[entry.offset as usize..(entry.offset + entry.len) as usize];
+            assert_eq!(
+                crate::graph::store_envelope::crc32(span),
+                entry.crc32,
+                "section {tag:#x} crc32 covers exactly its bytes"
+            );
+            span.to_vec()
+        };
+
+        // --- symbol summary ---
+        let syms: SymbolSummarySection =
+            bincode::deserialize(&section_payload(SECTION_SYMBOL_SUMMARY))
+                .expect("symbol summary decodes");
+        assert_eq!(syms.entries.len(), 4);
+        assert_eq!(syms.ordinal_by_idx.len(), 4);
+        let mut keys: Vec<&str> = syms.entries.iter().map(|e| e.key.as_str()).collect();
+        let sorted = {
+            let mut c = keys.clone();
+            c.sort_unstable();
+            c
+        };
+        assert_eq!(keys, sorted, "entries are sorted by their NodeKey string");
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "func:free_fn",
+                "proc:app.pkg.p_callee",
+                "proc:app.p_caller",
+                "trigger:tg_orders",
+            ],
+            "keys are the lowercased NodeKey renderings"
+        );
+        for (pos, entry) in syms.entries.iter().enumerate() {
+            assert_eq!(
+                syms.ordinal_by_idx[entry.idx as usize], pos as u32,
+                "ordinal_by_idx is the inverse permutation of entries"
+            );
+        }
+        let by_idx = |i: usize| &syms.entries[syms.ordinal_by_idx[i] as usize];
+        assert_eq!(by_idx(0).kind, "proc");
+        assert_eq!(by_idx(0).schema.as_deref(), Some("app"));
+        assert_eq!(by_idx(2).kind, "func");
+        assert_eq!(by_idx(2).schema, None);
+        assert_eq!(by_idx(3).kind, "trigger");
+        assert_eq!(by_idx(3).key, "trigger:tg_orders");
+
+        // Body refs must be the canonical post-flush pointers, not stale inline.
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+        for i in [0usize, 1] {
+            let slot = loaded.body_sql_slot(NodeIndex::new(i)).unwrap();
+            let BodySqlSlot::Stored { sidecar, .. } = slot else {
+                panic!("carrier {i} should have flushed to a Stored slot");
+            };
+            assert_eq!(
+                by_idx(i).body.as_ref(),
+                Some(sidecar),
+                "carrier {i}: the summary carries the canonical container ref"
+            );
+        }
+        assert_eq!(
+            by_idx(2).body, None,
+            "an empty body is never a carrier, so the summary has no ref"
+        );
+
+        // --- adjacency summary (CSR over dense node idx) ---
+        let adj: AdjacencySummarySection =
+            bincode::deserialize(&section_payload(SECTION_ADJACENCY_SUMMARY))
+                .expect("adjacency summary decodes");
+        assert_eq!(adj.in_offsets.len(), 5, "node_count + 1 offsets");
+        assert_eq!(adj.out_offsets.len(), 5);
+        let in_of = |i: usize| {
+            let r = adj.in_offsets[i] as usize..adj.in_offsets[i + 1] as usize;
+            (
+                adj.in_nodes[r.clone()].to_vec(),
+                adj.in_edges[r].to_vec(),
+            )
+        };
+        let out_of = |i: usize| {
+            let r = adj.out_offsets[i] as usize..adj.out_offsets[i + 1] as usize;
+            (
+                adj.out_nodes[r.clone()].to_vec(),
+                adj.out_edges[r].to_vec(),
+            )
+        };
+        assert_eq!(in_of(0), (vec![], vec![]));
+        assert_eq!(out_of(0), (vec![1], vec![0]));
+        assert_eq!(
+            in_of(1),
+            (vec![0, 2], vec![0, 1]),
+            "neighbors and edge slots ascend per node"
+        );
+        assert_eq!(out_of(1), (vec![], vec![]));
+        assert_eq!(out_of(2), (vec![1], vec![1]));
+        assert_eq!(in_of(3), (vec![], vec![]));
+        assert_eq!(
+            adj.in_offsets[4] as usize + adj.out_offsets[4] as usize,
+            loaded.graph().edge_count() * 2,
+            "both endpoints of every edge are cataloged"
+        );
+    }
 }
