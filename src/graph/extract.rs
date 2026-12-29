@@ -1098,6 +1098,8 @@ struct PackageAnalysis {
     footer_start: usize,
     start_line: usize,
     end_line: usize,
+    /// `CREATE PACKAGE` (spec) vs `CREATE PACKAGE BODY`.
+    is_spec: bool,
     /// Members + declaration chunks in source order.
     pieces: Vec<Piece>,
     /// Lowercased member name → texts of ALL overloads, lowercased (input
@@ -1359,6 +1361,7 @@ fn analyze_package_statement(
         footer_start: tokens[end_tok].span.start,
         start_line: span.start_line,
         end_line: span.end_line,
+        is_spec,
         pieces,
         member_texts,
         member_sigs,
@@ -1424,12 +1427,17 @@ fn assemble_package_trim(
         }
     }
     // Selected members that the AST does not know → caller reports them.
-    for name in selected {
-        if !analysis.member_names.contains(name) {
-            warnings.push(format!(
-                "package member '{name}' not found in the re-parsed package — \
-                 the file changed since `codeweb analyze`"
-            ));
+    // On a SPEC statement this is expected for legal private body-only
+    // members — do not cry "file changed" at them (review on #194 round 4,
+    // non-blocking 1); the BODY statement still warns on a real change.
+    if !analysis.is_spec {
+        for name in selected {
+            if !analysis.member_names.contains(name) {
+                warnings.push(format!(
+                    "package member '{name}' not found in the re-parsed package — \
+                     the file changed since `codeweb analyze`"
+                ));
+            }
         }
     }
 
@@ -2152,7 +2160,10 @@ pub fn run_extract(
                 // (review on #194 round 2, fix E).
                 if let Some(spec_text) = synth_specs.get(&pkg) {
                     if let Some(t) = pkg_trims.get_mut(&stmt_idx) {
-                        t.text = format!("{spec_text}\n{}", t.text);
+                        // `/` terminator between the synthesized spec and the
+                        // body — gsql/Oracle-compatible runners need it
+                        // (review on #194 round 4, non-blocking 2).
+                        t.text = format!("{spec_text}/\n{}", t.text);
                     }
                 }
                 if let Some(trim) = pkg_trims.get(&stmt_idx) {
@@ -2283,7 +2294,8 @@ pub fn run_extract(
         // never silently emit the whole package (review on #194 round 2).
         if file_failed {
             errors.push(format!(
-                "'{}': a package statement's member boundaries could not be                  determined reliably — no output produced for this file",
+                "'{}': a package statement's member boundaries could not be determined \
+                 reliably — no output produced for this file",
                 file_display
             ));
             for member in members {

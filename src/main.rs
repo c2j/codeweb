@@ -2206,9 +2206,10 @@ fn cmd_columns(
 /// #193: `codeweb extract` — dependency-closure-trimmed SQL definition export.
 ///
 /// Roots resolve exactly like `trace`/`detail`; each unresolvable root is
-/// recorded as an error without aborting the run. Partial failures exit 0
-/// (the report carries them); only a run that can do nothing (no root
-/// resolved) or a refused output directory exits non-zero.
+/// recorded as an error without aborting the run. Any extraction error in
+/// the report exits non-zero (partial output is still produced); only a
+/// fully clean run exits 0. A refused output/report target also exits
+/// non-zero.
 #[allow(clippy::too_many_arguments)]
 fn cmd_extract(
     nodes: Vec<String>,

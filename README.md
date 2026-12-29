@@ -258,12 +258,14 @@ Behavior:
   inferred tables/views, built-in functions, XML/Java/JSP graph nodes, partial
   package-spec declarations — are listed in the `--report <path>` JSON (roots,
   closure nodes with status, per-file ranges, unresolved, warnings, errors).
-  A stale store (source changed since `codeweb analyze`) produces a warning
-  and no invented boundary; run `codeweb analyze` to refresh.
+  A stale store (source changed since `codeweb analyze`) is recorded in
+  `errors` and exits non-zero — no boundary is ever invented; run
+  `codeweb analyze` to refresh.
 - Package members are trimmed **at member level**: when the closure hits
   members of package `P`, the output is a reassembled
   `CREATE [OR REPLACE] PACKAGE [BODY] P AS|IS … END P;` containing only the
-  selected member bodies (or, for the spec, only their signatures) plus the
+  selected member bodies (or, for the spec, only their signatures — every
+  overload) plus the
   package-level declarations they transitively reference — deployable, never
   the whole package verbatim. Selecting any member also pulls in the
   package's spec statement (from whichever file it lives in, trimmed to the
@@ -675,7 +677,8 @@ codeweb extract -p <project> --nodes-file targets.txt --output ./dependency_sour
 - 定义边界来自提取时对相关文件的**现场重新解析**（`StatementInfo`
   行/列 span——字符串、注释、dollar-quoted、嵌套 BEGIN/END 由 parser 处理），
   既有图谱无需重新分析即可复用。存储位置在重新解析后对不上任何语句
-  （`codeweb analyze` 之后文件已变化）只进报告，绝不猜测边界。
+  （`codeweb analyze` 之后文件已变化）会记入 `errors` 并以非 0 退出，
+  绝不猜测边界。
 - 输出路径按相对项目根的目录结构镜像源码布局（经 canonicalize，回绕到
   根内的 `..` 段也能正确映射）；无法安全映射到根内的源路径、或多个源文件
   映射到同一输出路径，均为硬错误，绝不静默平铺。输出文件内的定义按原文件
@@ -686,14 +689,20 @@ codeweb extract -p <project> --nodes-file targets.txt --output ./dependency_sour
 - 没有可提取 SQL 定义的闭包成员——未解析动态调用、推断型表/视图、内建函数、
   XML/Java/JSP 图节点、包规范 partial 声明——全部列入 `--report <path>` JSON
   （roots、closure_nodes 状态、逐文件 range、unresolved、warnings、errors）。
-  源文件在 `codeweb analyze` 之后发生过变化时给出 warning 且不编造边界，请
-  重新 `codeweb analyze`。
+  源文件在 `codeweb analyze` 之后发生过变化时记入 `errors` 并以非 0 退出、
+  不编造边界，请重新 `codeweb analyze` 后再提取。
 - 包成员按**成员级**裁剪：闭包命中包 `P` 的成员时，输出为重组的
   `CREATE [OR REPLACE] PACKAGE [BODY] P AS|IS … END P;`——只含选中成员
-  的函数体（规范侧则只含其签名），以及这些成员传递引用到的包级声明，
-  可部署但绝不再是整包原文。声明保留是词法近似（词边界 + 大小写不敏感）：
-  动态 SQL（`EXECUTE '…'`）中的引用无法识别；被保留成员引用了未入闭包的
-  兄弟成员时会给出 warning。
+  的函数体（规范侧则只含其签名，同名重载全部保留），以及这些成员传递
+  引用到的包级声明，可部署但绝不再是整包原文。任选一个成员即自动拉取
+  该包的规范语句（Trimmed 到选中签名 + 成员体引用到的声明）；分析源中
+  不存在规范时按成员签名合成最小规范并记 warning。重组为两阶段——先分解
+  全部包语句再选成员——结果与文件顺序无关。被保留成员按名字引用同包兄弟
+  成员时会把兄弟拉进选择集并迭代到不动点，图谱缺边（如动态 SQL）也能保持
+  包自洽。声明与兄弟保留都是词法近似（词边界 + 大小写不敏感）：藏在
+  字符串拼接 SQL 里、从不点名的引用无法识别。需要同步输出的包语句若成员
+  边界无法可靠判定，整个文件显式失败——记入 errors、不产出该文件、退出
+  非 0——绝不静默回退为整包原文。
 
 最小可运行示例见
 [`tests/fixtures/extract`](tests/fixtures/extract/README.md)（跨三个文件的
