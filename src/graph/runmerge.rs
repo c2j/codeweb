@@ -338,6 +338,7 @@ impl RunCursor {
 }
 
 /// Read-only view of a merged run: resident offset table + positional probes.
+#[derive(Debug)]
 pub(crate) struct DiskRunIndex {
     path: PathBuf,
     file: File,
@@ -701,5 +702,95 @@ mod tests {
             idx.runs, 3,
             "two full spill runs plus the buffered tail merged"
         );
+    }
+
+    /// #219 注 1 Red: a mid-entry IO failure inside a spill run must abort the
+    /// merge (`finish` → `Err` → the caller's maps_fallback), never silently
+    /// drop the rest of that run and bill a short index.
+    #[test]
+    fn should_fail_the_merge_when_a_spill_run_is_truncated_mid_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().join("m.crun");
+        let mut b = DiskRunBuilder::create(&base, RunMode::KeepAll, 2).unwrap();
+        push(&mut b, &[("a", 1), ("b", 2), ("c", 3), ("d", 4)]);
+        // Two spill fragments are on disk; cut the second mid-entry so the
+        // cursor trips an UnexpectedEof after a fully readable first entry.
+        let spill = dir.path().join(".m.crun.1.crunpart");
+        let bytes = fs::read(&spill).unwrap();
+        fs::write(&spill, &bytes[..bytes.len() - 3]).unwrap();
+
+        let err = b
+            .finish()
+            .expect_err("a truncated spill entry is a hard merge failure");
+        assert!(err.to_string().contains("m.crun"), "{err}");
+        // Failure path cleans up like Drop would: no fragments, no base.
+        assert!(
+            !dir.path().join(".m.crun.0.crunpart").exists(),
+            "spill fragment 0 must not survive a failed merge"
+        );
+        assert!(
+            !dir.path().join(".m.crun.1.crunpart").exists(),
+            "spill fragment 1 must not survive a failed merge"
+        );
+        assert!(!base.exists(), "the half-written run must not survive");
+    }
+
+    /// #219 注 2 Red: a builder abandoned mid-build (no `finish`) must not
+    /// leak its spill fragments or a partially written base — the same
+    /// transient-lifetime contract `DiskRunIndex::drop` honors.
+    #[test]
+    fn should_remove_spill_files_when_a_builder_is_dropped_unfinished() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().join("u.crun");
+        let mut b = DiskRunBuilder::create(&base, RunMode::FoldMin, 2).unwrap();
+        push(&mut b, &[("a", 1), ("b", 2), ("c", 3), ("d", 4)]);
+        assert!(dir.path().join(".u.crun.0.crunpart").exists());
+        drop(b);
+        let leftovers = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.contains(".crunpart") || n == "u.crun"
+            })
+            .count();
+        assert_eq!(leftovers, 0, "an abandoned builder cleans its own files");
+        assert!(!base.exists());
+    }
+
+    /// #219 注 2 Red: `decode` computes `end - start` on the resident offset
+    /// table, so a table with a non-zero first entry or a descending step must
+    /// be refused at `open` — otherwise a crafted run underflows into a panic
+    /// (same family as #218 注 1).
+    #[test]
+    fn should_refuse_non_monotonic_or_misaligned_offset_tables() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().join("n.crun");
+        let mut b = DiskRunBuilder::create(&base, RunMode::KeepAll, 8).unwrap();
+        push(&mut b, &[("aa", 1), ("bb", 2), ("cc", 3)]);
+        let idx = b.finish().unwrap();
+        let good = fs::read(&base).unwrap();
+        drop(idx);
+
+        // count = 3 → table is 4 × 8 B at EOF-48. Misalign the first offset.
+        let misaligned = dir.path().join("z.crun");
+        let mut bytes = good.clone();
+        let n = bytes.len();
+        bytes[n - 48..n - 40].copy_from_slice(&7u64.to_le_bytes());
+        fs::write(&misaligned, &bytes).unwrap();
+        let err = DiskRunIndex::open(&misaligned)
+            .expect_err("the first entry must start at zero");
+        assert!(err.to_string().contains("first offset"), "{err}");
+
+        // Punch the third offset below the second: descending steps must fail
+        // open, not surface later as an underflow in decode.
+        let descending = dir.path().join("w.crun");
+        let mut bytes = good;
+        let n = bytes.len();
+        bytes[n - 32..n - 24].copy_from_slice(&0u64.to_le_bytes());
+        fs::write(&descending, &bytes).unwrap();
+        let err = DiskRunIndex::open(&descending)
+            .expect_err("offset tables must be non-decreasing");
+        assert!(err.to_string().contains("monotonic"), "{err}");
     }
 }
