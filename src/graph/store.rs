@@ -11621,4 +11621,232 @@ mod tests {
             "and through either route the inline reference still holds"
         );
     }
+
+    /// 4d-1 Red (§6.3, §8-4d-1): the v20 store is a sectioned envelope. The
+    /// table must describe every section exactly (bounds, 8-byte alignment,
+    /// per-section crc32 over the real bytes), the default profile must load
+    /// all of them (today's behaviour), and a profile that skips a section
+    /// must leave that field at its default while everything else loads.
+    #[test]
+    fn should_read_v20_section_table_and_skip_unused_sections() {
+        use crate::graph::store_envelope::{
+            crc32, LoadProfile, SectionTable, KIND_BINCODE, SECTION_FINGERPRINTS,
+            SECTION_GRAPH, SECTION_LOCK_CLAUSES, SECTION_MANIFEST, SECTION_META,
+            SECTION_PREDICATES, SECTION_ROUTINE_PARAMS,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sections.bincode");
+
+        let mut graph = CodeGraph::new();
+        graph.add_node(Node::Procedure {
+            id: crate::graph::RoutineId {
+                schema: Some("app".to_string()),
+                package: None,
+                name: "p_sections".to_string(),
+                kind: crate::graph::RoutineKind::Procedure,
+            },
+            location: crate::graph::SourceLocation {
+                file: std::sync::Arc::new(PathBuf::from("sections.sql")),
+                line: 1,
+            },
+            partial: false,
+            body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
+                sql_text: "SELECT id FROM orders FOR UPDATE".to_string(),
+                kind: "SELECT".to_string(),
+                line: Some(2),
+            }]),
+        });
+        let mut store = GraphStore::from_graph("sectioned", graph);
+        store.update_manifest(vec![FileRecord {
+            path: PathBuf::from("sections.sql"),
+            content_hash: "hash-sections".to_string(),
+            mtime_ns: 1_700_000_000_000_000_000,
+            size: 42,
+            file_type: crate::parser::fingerprint::FileType::Sql,
+            parse_ok: true,
+            node_count: 1,
+        }]);
+        // The derived indexes are persisted verbatim, so seed them directly —
+        // the section round-trip, not the index builders, is under test here.
+        store.sql_fingerprint_index.insert(
+            "fp:select-orders".to_string(),
+            vec![(NodeIndex::new(0), "app.p_sections".to_string())],
+        );
+        store.lock_clause_index.insert(
+            "for_update:orders".to_string(),
+            vec![(NodeIndex::new(0), "app.p_sections".to_string())],
+        );
+        store.procedure_predicates.insert(
+            "proc:app.p_sections".to_string(),
+            vec![crate::parser::PlPredicate {
+                id: "pred-sections-1".to_string(),
+                line: 3,
+                origin: "app.p_sections".to_string(),
+                kind: crate::parser::PredicateKind::If,
+                confidence: crate::parser::Confidence::High,
+                table_predicate: None,
+                needs_review: None,
+                param_table_hint: None,
+            }],
+        );
+        store.routine_parameters.insert(
+            "proc:app.p_sections".to_string(),
+            vec![crate::parser::RoutineParameter {
+                name: "p_in".to_string(),
+                mode: Some("IN".to_string()),
+                data_type: "NUMBER".to_string(),
+                default_value: None,
+            }],
+        );
+        store.save_bincode(&path).unwrap();
+
+        // --- raw envelope walk: the table must describe every section exactly ---
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..9], b"CWEBSTORE", "magic stays at offset 0");
+        assert_eq!(
+            u32::from_le_bytes(bytes[9..13].try_into().unwrap()),
+            STORE_VERSION,
+            "header version follows the STORE_VERSION bump to 20"
+        );
+        let table = SectionTable::parse(&bytes, STORE_VERSION).expect("v20 table parses");
+        let mut seen: Vec<u32> = table.entries.iter().map(|e| e.tag).collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            vec![
+                SECTION_META,
+                SECTION_GRAPH,
+                SECTION_MANIFEST,
+                SECTION_FINGERPRINTS,
+                SECTION_LOCK_CLAUSES,
+                SECTION_PREDICATES,
+                SECTION_ROUTINE_PARAMS,
+            ],
+            "every persisted field group gets its own section"
+        );
+        for entry in &table.entries {
+            assert_eq!(entry.kind, KIND_BINCODE, "bincode is today's only section kind");
+            assert_eq!(entry.reserved, 0);
+            assert_eq!(entry.offset % 8, 0, "section {:x} starts 8-byte aligned", entry.tag);
+            let end = (entry.offset + entry.len) as usize;
+            assert!(end <= bytes.len(), "section {:x} stays inside the file", entry.tag);
+            assert_eq!(
+                crc32(&bytes[entry.offset as usize..end]),
+                entry.crc32,
+                "crc32 covers exactly the section bytes for tag {:x}",
+                entry.tag
+            );
+        }
+
+        // --- default profile: today's behaviour, every field present ---
+        let loaded = GraphStore::load_bincode(&path).unwrap();
+        assert_eq!(loaded.project_name, "sectioned");
+        assert_eq!(loaded.graph().node_count(), 1);
+        assert_eq!(loaded.manifest().len(), 1);
+        assert!(!loaded.sql_fingerprint_index().is_empty(), "fingerprints section loaded");
+        assert!(!loaded.lock_clause_index().is_empty(), "lock clauses section loaded");
+        assert_eq!(loaded.procedure_predicates.len(), 1, "predicates section loaded");
+        assert_eq!(loaded.routine_parameters.len(), 1, "routine params section loaded");
+
+        // --- skip profile: the skipped field defaults, everything else loads ---
+        let profile = LoadProfile::full().without(SECTION_ROUTINE_PARAMS);
+        let partial = GraphStore::load_bincode_with_profile(&path, &profile).unwrap();
+        assert!(
+            partial.routine_parameters.is_empty(),
+            "a skipped section must not be deserialized"
+        );
+        assert_eq!(partial.project_name, "sectioned", "other sections still load");
+        assert_eq!(partial.graph().node_count(), 1);
+        assert_eq!(partial.procedure_predicates.len(), 1);
+    }
+
+    /// 4d-1 teeth: a section whose bytes diverge from its crc32, an entry
+    /// aimed past EOF, and a truncated table must all be rejected at load —
+    /// never served as a half-trusted graph.
+    #[test]
+    fn should_reject_a_section_whose_crc32_or_table_bounds_are_broken() {
+        use crate::graph::store_envelope::{SectionTable, SECTION_GRAPH};
+
+        let build_store = |dir: &TempDir| {
+            let path = dir.path().join("broken.bincode");
+            let mut graph = CodeGraph::new();
+            graph.add_node(Node::Procedure {
+                id: crate::graph::RoutineId {
+                    schema: None,
+                    package: None,
+                    name: "p_broken".to_string(),
+                    kind: crate::graph::RoutineKind::Procedure,
+                },
+                location: crate::graph::SourceLocation {
+                    file: std::sync::Arc::new(PathBuf::from("b.sql")),
+                    line: 1,
+                },
+                partial: false,
+                body_sql: crate::graph::BodySqlSlot::from(vec![crate::graph::ProcedureBodySql {
+                    sql_text: "SELECT 1".to_string(),
+                    kind: "SELECT".to_string(),
+                    line: Some(1),
+                }]),
+            });
+            let mut store = GraphStore::from_graph("broken", graph);
+            store.save_bincode(&path).unwrap();
+            path
+        };
+
+        // (a) flip one payload byte inside the GRAPH section body.
+        let dir = TempDir::new().unwrap();
+        let path = build_store(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let graph = table
+            .entries
+            .iter()
+            .find(|e| e.tag == SECTION_GRAPH)
+            .unwrap()
+            .clone();
+        assert!(graph.len > 0);
+        let mid = (graph.offset + graph.len / 2) as usize;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        let err = GraphStore::load_bincode(&path)
+            .expect_err("a corrupted graph section must fail the crc32 gate");
+        assert!(
+            err.to_string().contains("crc"),
+            "corruption should name the digest gate: {err}"
+        );
+
+        // (b) point the GRAPH entry past EOF.
+        let dir = TempDir::new().unwrap();
+        let path = build_store(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let idx = table
+            .entries
+            .iter()
+            .position(|e| e.tag == SECTION_GRAPH)
+            .unwrap();
+        let entry_off = SectionTable::entry_offset(idx);
+        let bogus = (bytes.len() as u64) + 4096;
+        bytes[entry_off + 8..entry_off + 16].copy_from_slice(&bogus.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let err = GraphStore::load_bincode(&path)
+            .expect_err("an offset past EOF must be rejected as a bad table");
+        assert!(
+            err.to_string().contains("section table"),
+            "bounds corruption should name the table: {err}"
+        );
+
+        // (c) chop the file off in the middle of the table region.
+        let dir = TempDir::new().unwrap();
+        let path = build_store(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let keep = SectionTable::entry_offset(2) + 16;
+        bytes.truncate(keep);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(
+            GraphStore::load_bincode(&path).is_err(),
+            "a truncated table must not load"
+        );
+    }
 }
