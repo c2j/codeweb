@@ -642,3 +642,78 @@ fn extract_protects_analyzed_files_with_zero_nodes() {
         "zero-node analyzed file must not be overwritten by the report"
     );
 }
+
+/// Review on #194 round 4, blocker 1 (CLI repro of both escapes):
+/// `nonexistent/../<symlink>/…` used to bypass source protection —
+/// `--output nonexistent/../link/sub --overwrite` DELETED an analyzed SQL
+/// file and the early no-root report path OVERWROTE one. Both must now be
+/// refused non-zero with the sources byte-intact.
+#[cfg(unix)]
+#[test]
+fn extract_refuses_missing_dir_dotdot_symlink_output_and_report() {
+    let d = TempDir::new().unwrap();
+    let root = d.path().to_path_buf();
+    let sql = root.join("sql");
+    fs::create_dir_all(sql.join("sub")).unwrap();
+    // a1 depends on b1 so both files are analyzed; B.sql sits NESTED under
+    // the symlinked dir — the escaped `--output …/link/sub` lands exactly on
+    // it (reviewer layout).
+    fs::write(
+        sql.join("a.sql"),
+        "CREATE PROCEDURE a1 AS\nBEGIN\n    b1();\nEND;\n/\n",
+    )
+    .unwrap();
+    fs::write(
+        sql.join("sub/B.sql"),
+        "CREATE PROCEDURE b1 AS\nBEGIN\n    NULL;\nEND;\n/\n",
+    )
+    .unwrap();
+    assert!(run_codeweb_in(&root, &["init", "r1esc", "--dir", "sql"]).status.success());
+    assert!(run_codeweb_in(&root, &["analyze"]).status.success());
+    std::os::unix::fs::symlink("sql", root.join("link")).unwrap();
+    let b_before = read(&sql.join("sub/B.sql"));
+    let a_before = read(&sql.join("a.sql"));
+
+    let out = run_codeweb_in(
+        &root,
+        &[
+            "extract",
+            "--node",
+            "a1",
+            "--output",
+            "nonexistent/../link/sub",
+            "--overwrite",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "symlink-escaped --output landing on a source dir must be refused: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        sql.join("sub/B.sql").exists() && read(&sql.join("sub/B.sql")) == b_before,
+        "B.sql must survive the refused run"
+    );
+
+    let out = run_codeweb_in(
+        &root,
+        &[
+            "extract",
+            "--node",
+            "no_such_root_xyz",
+            "--output",
+            "out",
+            "--report",
+            "nonexistent/../link/a.sql",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "symlink-escaped --report on the early no-root path must be refused"
+    );
+    assert_eq!(
+        read(&sql.join("a.sql")),
+        a_before,
+        "the report must not overwrite a source through the symlink"
+    );
+}

@@ -393,8 +393,10 @@ fn absolutize(path: &Path) -> PathBuf {
 /// component is checked with `symlink_metadata`, symlinks are canonicalized
 /// BEFORE any following `..` is applied, `.`/`..` move on the real parent,
 /// and a dangling symlink or an uninspectable component is an explicit
-/// error. Nonexistent tail components cannot contain symlinks, so they join
-/// lexically — `..` among them still pops the real (canonical) parent.
+/// error. Nonexistent tail components join lexically until a `..` pops back
+/// into existing territory, where symlink checks resume (review on #194
+/// round 4: the old unconditional lexical tail let
+/// `nonexistent/../<symlink>/…` bypass source protection).
 ///
 /// Validation AND every subsequent read/write/delete MUST use this same
 /// resolved path: mixing a lexically-folded check with raw-path fs ops was
@@ -403,13 +405,26 @@ pub fn resolve_fs_path(path: &Path) -> Result<PathBuf, String> {
     use std::path::Component;
     let abs = absolutize(path);
     let mut out = PathBuf::new();
-    let mut comps = abs.components().peekable();
+    // How many segments past the last EXISTING component were appended
+    // lexically (review on #194 round 4, blocker 1). A `..` pops one of
+    // these first; once the counter is back to 0 the path is again fully
+    // existing and symlink checks RESUME — otherwise `nonexistent/../link/x`
+    // pushed `link` without ever looking at the symlink.
+    let mut missing_tail = 0usize;
+    let mut comps = abs.components();
     while let Some(comp) = comps.next() {
         match comp {
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
+                if missing_tail > 0 {
+                    // Still inside the lexical tail: pop the synthetic
+                    // segment, `out` keeps its canonical-so-far state.
+                    out.pop();
+                    missing_tail -= 1;
+                    continue;
+                }
                 // `..` pops the real parent; at the filesystem root it is a
                 // no-op (POSIX). `out` is always canonical so far, so the
                 // pop lands on the true parent directory.
@@ -421,6 +436,11 @@ pub fn resolve_fs_path(path: &Path) -> Result<PathBuf, String> {
                 }
             }
             Component::Normal(name) => {
+                if missing_tail > 0 {
+                    out.push(name);
+                    missing_tail += 1;
+                    continue;
+                }
                 let cand = out.join(name);
                 match std::fs::symlink_metadata(&cand) {
                     Ok(md) => {
@@ -440,31 +460,11 @@ pub fn resolve_fs_path(path: &Path) -> Result<PathBuf, String> {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        // Tail does not exist: nothing below it can be a
-                        // symlink — append it and the remaining components
-                        // lexically (`..` still pops the real parent).
+                        // Tail does not exist: append it lexically, but keep
+                        // counting — a later `..` may pop back into existing
+                        // territory and re-arm the symlink checks above.
                         out = cand;
-                        for rest in comps {
-                            match rest {
-                                Component::Normal(n) => out.push(n),
-                                Component::CurDir => {}
-                                Component::ParentDir => {
-                                    if !out.pop() && !out.has_root() {
-                                        return Err(format!(
-                                            "'..' in '{}' escapes the filesystem root",
-                                            path.display()
-                                        ));
-                                    }
-                                }
-                                Component::Prefix(_) | Component::RootDir => {
-                                    return Err(format!(
-                                        "unexpected path component in '{}'",
-                                        path.display()
-                                    ));
-                                }
-                            }
-                        }
-                        break;
+                        missing_tail += 1;
                     }
                     Err(e) => {
                         return Err(format!("cannot inspect '{}': {}", cand.display(), e));
@@ -4446,6 +4446,43 @@ END pkg_b;
         // macOS, so compare against canonicalize).
         let root_resolved = resolve_fs_path(Path::new("/../etc")).unwrap();
         assert_eq!(root_resolved, Path::new("/etc").canonicalize().unwrap());
+    }
+
+    /// Review on #194 round 4, blocker 1: after a `NotFound` segment turns
+    /// the tail lexical, a `..` that pops back into EXISTING territory must
+    /// resume symlink checks — `nonexistent/../link/x` (link → real/sub)
+    /// resolves through the symlink, not as a lexical `root/link/x`.
+    #[cfg(unix)]
+    #[test]
+    fn should_recheck_symlink_after_dotdot_pops_a_missing_segment() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join("real/sub")).unwrap();
+        std::os::unix::fs::symlink("real/sub", base.join("link")).unwrap();
+
+        let resolved = resolve_fs_path(&base.join("nonexistent/../link/x")).unwrap();
+        assert_eq!(
+            resolved,
+            base.join("real/sub").canonicalize().unwrap().join("x"),
+            "`..` back to an existing dir must re-enable symlink resolution"
+        );
+        // The lexical tail itself still works when nothing pops back
+        // (canonicalize: on macOS /var itself is a symlink, absolutize
+        // resolves it as an existing component):
+        let untouched = resolve_fs_path(&base.join("nonexistent/a/b")).unwrap();
+        assert_eq!(
+            untouched,
+            base.canonicalize().unwrap().join("nonexistent/a/b"),
+            "pure lexical tails must not error"
+        );
+        // Deeper dance: missing → `..` back → symlink → missing → `..`
+        // back onto the symlink target → normal component again.
+        let again = resolve_fs_path(&base.join("gone/../link/nope/../sub2")).unwrap();
+        assert_eq!(
+            again,
+            base.join("real/sub").canonicalize().unwrap().join("sub2"),
+            "second symlink window after another pop must resolve too"
+        );
     }
 
     /// Two different stored paths resolving to the same output path must be
