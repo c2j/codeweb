@@ -732,4 +732,20 @@ mod keep_shard_tests {
             "any other non-empty value keeps"
         );
     }
+
+    /// #220 注 1 Red: `false`/`off`/`no` read as "switch off" to every human —
+    /// treating them as "keep" contradicts the operator's intent. Case and
+    /// surrounding blanks are tolerated on the way in.
+    #[test]
+    fn should_treat_intuitive_off_words_as_off_for_keep_shard() {
+        for off in ["false", "False", "FALSE", "off", "OFF", "no", "No", " false "] {
+            assert!(
+                !parse_keep_shard_env(off),
+                "{off:?} must read as off, not as a keep request"
+            );
+        }
+        for on in ["1", "yes", "true", "keep", "2"] {
+            assert!(parse_keep_shard_env(on), "{on:?} still keeps");
+        }
+    }
 }

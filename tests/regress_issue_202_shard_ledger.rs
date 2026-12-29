@@ -500,3 +500,81 @@ fn should_drop_the_shard_container_after_a_successful_save() {
         "disposition A: no container survives a successful save"
     );
 }
+
+/// #220 注 2 Red: disposition A only captured a container written *this* run,
+/// so a leftover from an older `CODEWEB_KEEP_SHARD=1` run (or a pre-#220
+/// writer) survives every later run that never flushes — e.g. a
+/// `shard_build = false` build. A successful save now sweeps the stale path
+/// unconditionally (still honoring the debug switch) and stays silent.
+#[test]
+fn should_sweep_a_foreign_container_even_when_this_run_never_flushes() {
+    let _guard = PARSE_LOG_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
+    std::env::remove_var("CODEWEB_RSS_WARN_MB");
+    std::env::remove_var("CODEWEB_KEEP_SHARD");
+
+    prepare_patched_project(&tmp, 5, Some(2), Some(false));
+    let leftover = tmp.path().join(".codeweb").join("store.cwebshard");
+    fs::write(&leftover, b"leftover from a kept run").unwrap();
+
+    let mut project = Project::open_exact(tmp.path()).unwrap();
+    project.analyze().unwrap();
+    drop(project);
+
+    let log = fs::read_to_string(tmp.path().join(".codeweb").join("parse.log")).unwrap();
+    assert!(
+        !log.contains("stage=shard_flush "),
+        "shard_build off: this run must not have flushed"
+    );
+    assert!(
+        tmp.path().join(".codeweb").join("store.bincode").exists(),
+        "the store landed, so the sweep window is open"
+    );
+    assert!(
+        !leftover.exists(),
+        "any successful save sweeps a stale container"
+    );
+    assert!(!log.contains("WARN"), "a completed sweep is warn-free:\n{log}");
+}
+
+/// #220 注 3 Red: the sweep is best-effort, but "best-effort" was silent —
+/// a read-only `.codeweb` (here: the container path is a non-empty directory)
+/// left no observable signal. Removal failures other than NotFound must WARN
+/// while the committed store still stands.
+#[test]
+fn should_warn_when_a_stale_container_cannot_be_removed() {
+    let _guard = PARSE_LOG_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    std::env::remove_var("CODEWEB_RSS_LIMIT_MB");
+    std::env::remove_var("CODEWEB_RSS_WARN_MB");
+    std::env::remove_var("CODEWEB_KEEP_SHARD");
+
+    prepare_patched_project(&tmp, 5, Some(2), Some(false));
+    let blocker = tmp.path().join(".codeweb").join("store.cwebshard");
+    fs::create_dir_all(&blocker).unwrap();
+    fs::write(blocker.join("blocker"), b"x").unwrap();
+
+    let mut project = Project::open_exact(tmp.path()).unwrap();
+    project
+        .analyze()
+        .expect("a stuck sweep must not fail a committed run");
+    drop(project);
+
+    let log = fs::read_to_string(tmp.path().join(".codeweb").join("parse.log")).unwrap();
+    assert!(
+        tmp.path().join(".codeweb").join("store.bincode").exists(),
+        "the store itself is still committed"
+    );
+    assert!(
+        log.contains("WARN") && log.contains("store.cwebshard"),
+        "an unremovable container must leave a WARN naming it:\n{log}"
+    );
+
+    // Free the temp dir for recursive cleanup regardless of test outcome.
+    let _ = fs::remove_dir_all(&blocker);
+}
