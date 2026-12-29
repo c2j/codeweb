@@ -2034,11 +2034,12 @@ impl GraphStore {
             // after the last section, when offsets/lengths/digests are known.
             use crate::graph::store_envelope::{
                 MetaSection, SectionEntry, SectionTable, HEADER_LEN, KIND_BINCODE,
-                SECTION_FINGERPRINTS, SECTION_GRAPH, SECTION_LOCK_CLAUSES, SECTION_MANIFEST,
-                SECTION_META, SECTION_PREDICATES, SECTION_ROUTINE_PARAMS,
+                SECTION_ADJACENCY_SUMMARY, SECTION_FINGERPRINTS, SECTION_GRAPH,
+                SECTION_LOCK_CLAUSES, SECTION_MANIFEST, SECTION_META, SECTION_PREDICATES,
+                SECTION_ROUTINE_PARAMS, SECTION_SYMBOL_SUMMARY,
             };
 
-            let tags: [u32; 7] = [
+            let tags: [u32; 9] = [
                 SECTION_META,
                 SECTION_GRAPH,
                 SECTION_MANIFEST,
@@ -2046,6 +2047,8 @@ impl GraphStore {
                 SECTION_LOCK_CLAUSES,
                 SECTION_PREDICATES,
                 SECTION_ROUTINE_PARAMS,
+                SECTION_SYMBOL_SUMMARY,
+                SECTION_ADJACENCY_SUMMARY,
             ];
             let io_err = |e: std::io::Error| crate::error::CodeWebError::FileRead {
                 path: tmp_path.clone(),
@@ -2127,6 +2130,23 @@ impl GraphStore {
                 &mut pos,
                 SECTION_ROUTINE_PARAMS,
                 &self.routine_parameters,
+                &tmp_path,
+            )?);
+            // 5b-1 (§11.5-1): the two resident index layers, captured AFTER
+            // flush_records so the symbol bodies carry the canonical container
+            // refs this save just published.
+            filled.push(Self::write_envelope_section(
+                &mut writer,
+                &mut pos,
+                SECTION_SYMBOL_SUMMARY,
+                &crate::graph::store_index::build_symbol_summary(&self.graph),
+                &tmp_path,
+            )?);
+            filled.push(Self::write_envelope_section(
+                &mut writer,
+                &mut pos,
+                SECTION_ADJACENCY_SUMMARY,
+                &crate::graph::store_index::build_adjacency_summary(&self.graph),
                 &tmp_path,
             )?);
 
@@ -11922,9 +11942,9 @@ mod tests {
     #[test]
     fn should_read_v20_section_table_and_skip_unused_sections() {
         use crate::graph::store_envelope::{
-            crc32, LoadProfile, SectionTable, KIND_BINCODE, SECTION_FINGERPRINTS, SECTION_GRAPH,
-            SECTION_LOCK_CLAUSES, SECTION_MANIFEST, SECTION_META, SECTION_PREDICATES,
-            SECTION_ROUTINE_PARAMS,
+            crc32, LoadProfile, SectionTable, KIND_BINCODE, SECTION_ADJACENCY_SUMMARY,
+            SECTION_FINGERPRINTS, SECTION_GRAPH, SECTION_LOCK_CLAUSES, SECTION_MANIFEST,
+            SECTION_META, SECTION_PREDICATES, SECTION_ROUTINE_PARAMS, SECTION_SYMBOL_SUMMARY,
         };
 
         let dir = TempDir::new().unwrap();
@@ -12014,6 +12034,9 @@ mod tests {
                 SECTION_LOCK_CLAUSES,
                 SECTION_PREDICATES,
                 SECTION_ROUTINE_PARAMS,
+                // 5b-1 appended the two resident index layers (§11.5-1).
+                SECTION_SYMBOL_SUMMARY,
+                SECTION_ADJACENCY_SUMMARY,
             ],
             "every persisted field group gets its own section"
         );
@@ -12196,7 +12219,7 @@ mod tests {
     #[test]
     fn should_emit_symbol_and_adjacency_summary_sections_on_save() {
         use crate::graph::store_envelope::{
-            KIND_BINCODE, SECTION_ADJACENCY_SUMMARY, SECTION_SYMBOL_SUMMARY, SectionTable,
+            SectionTable, KIND_BINCODE, SECTION_ADJACENCY_SUMMARY, SECTION_SYMBOL_SUMMARY,
         };
         use crate::graph::store_index::{AdjacencySummarySection, SymbolSummarySection};
         use crate::graph::{DataFlowKind, Edge, RoutineId, RoutineKind, SourceLocation};
@@ -12259,7 +12282,13 @@ mod tests {
         });
         assert_eq!(n0.index(), 0);
         assert_eq!(n1.index(), 1);
-        graph.add_edge(n0, n1, Edge::CallsProcedure { location: loc.clone() });
+        graph.add_edge(
+            n0,
+            n1,
+            Edge::CallsProcedure {
+                location: loc.clone(),
+            },
+        );
         graph.add_edge(
             n2,
             n1,
@@ -12312,8 +12341,8 @@ mod tests {
             keys,
             vec![
                 "func:free_fn",
-                "proc:app.pkg.p_callee",
                 "proc:app.p_caller",
+                "proc:app.pkg.p_callee",
                 "trigger:tg_orders",
             ],
             "keys are the lowercased NodeKey renderings"
@@ -12346,7 +12375,8 @@ mod tests {
             );
         }
         assert_eq!(
-            by_idx(2).body, None,
+            by_idx(2).body,
+            None,
             "an empty body is never a carrier, so the summary has no ref"
         );
 
@@ -12358,17 +12388,11 @@ mod tests {
         assert_eq!(adj.out_offsets.len(), 5);
         let in_of = |i: usize| {
             let r = adj.in_offsets[i] as usize..adj.in_offsets[i + 1] as usize;
-            (
-                adj.in_nodes[r.clone()].to_vec(),
-                adj.in_edges[r].to_vec(),
-            )
+            (adj.in_nodes[r.clone()].to_vec(), adj.in_edges[r].to_vec())
         };
         let out_of = |i: usize| {
             let r = adj.out_offsets[i] as usize..adj.out_offsets[i + 1] as usize;
-            (
-                adj.out_nodes[r.clone()].to_vec(),
-                adj.out_edges[r].to_vec(),
-            )
+            (adj.out_nodes[r.clone()].to_vec(), adj.out_edges[r].to_vec())
         };
         assert_eq!(in_of(0), (vec![], vec![]));
         assert_eq!(out_of(0), (vec![1], vec![0]));

@@ -94,6 +94,11 @@ pub const SECTION_FINGERPRINTS: u32 = 4;
 pub const SECTION_LOCK_CLAUSES: u32 = 5;
 pub const SECTION_PREDICATES: u32 = 6;
 pub const SECTION_ROUTINE_PARAMS: u32 = 7;
+// 5b-1 (§11.5-1): the two resident query-side index layers. GraphStore itself
+// has no fields for them — they are consumed through
+// `store_index::ResidentIndexes` — so `full()` deliberately omits both.
+pub const SECTION_SYMBOL_SUMMARY: u32 = 8;
+pub const SECTION_ADJACENCY_SUMMARY: u32 = 9;
 
 /// Today's only section kind: a standalone `bincode::serialize` payload
 /// (same fixint encoding as the v19 whole-stream body).
