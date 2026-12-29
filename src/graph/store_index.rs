@@ -587,4 +587,45 @@ mod tests {
         std::fs::write(&legacy, &junk).unwrap();
         assert!(ResidentIndexes::load(&legacy).is_err());
     }
+
+    /// The load-time shape belts: a section that decodes but disagrees with
+    /// itself (ordinal outside the entries, CSR offsets past the catalogs) is
+    /// refused, because every accessor indexes through those invariants.
+    #[test]
+    fn should_refuse_resident_sections_that_disagree_with_themselves() {
+        use crate::graph::store_envelope::{crc32, SectionTable, SECTION_ADJACENCY_SUMMARY, SECTION_SYMBOL_SUMMARY};
+
+        let patch_payload_last_u32 = |path: &std::path::Path, tag: u32, value: u32| {
+            let bytes = std::fs::read(path).unwrap();
+            let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+            let idx = table.entries.iter().position(|e| e.tag == tag).unwrap();
+            let at = SectionTable::entry_offset(idx);
+            let entry = &table.entries[idx];
+            let mut bytes = bytes;
+            let span_start = entry.offset as usize;
+            let last = span_start + entry.len as usize - 4;
+            bytes[last..last + 4].copy_from_slice(&value.to_le_bytes());
+            let new_crc = crc32(&bytes[span_start..span_start + entry.len as usize]);
+            bytes[at + 24..at + 28].copy_from_slice(&new_crc.to_le_bytes());
+            std::fs::write(path, &bytes).unwrap();
+        };
+
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+
+        patch_payload_last_u32(&path, SECTION_SYMBOL_SUMMARY, u32::MAX);
+        let err = ResidentIndexes::load(&path)
+            .expect_err("an ordinal past the entry list must be refused");
+        assert!(err.to_string().contains("disagree"), "{err}");
+
+        let dir = TempDir::new().unwrap();
+        let path = save_fixture(&dir);
+        patch_payload_last_u32(&path, SECTION_ADJACENCY_SUMMARY, 999_999);
+        let err = ResidentIndexes::load(&path)
+            .expect_err("CSR offsets must match the catalog lengths");
+        assert!(
+            err.to_string().contains("CSR offsets disagree"),
+            "the refusal must name the CSR belt: {err}"
+        );
+    }
 }

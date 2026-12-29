@@ -12410,4 +12410,147 @@ mod tests {
             "both endpoints of every edge are cataloged"
         );
     }
+
+    /// One-procedure fixture store for the 5b-1 read-side gates (§11.7 前置:
+    /// #221 注 2/注 3/注 4).
+    fn gate_fixture_store(dir: &TempDir) -> PathBuf {
+        use crate::graph::{RoutineId, RoutineKind, SourceLocation};
+        let path = dir.path().join("gates.bincode");
+        let mut graph = CodeGraph::new();
+        graph.add_node(Node::Procedure {
+            id: RoutineId {
+                schema: Some("app".to_string()),
+                package: None,
+                name: "p_gates".to_string(),
+                kind: RoutineKind::Procedure,
+            },
+            location: SourceLocation {
+                file: Arc::new(std::path::PathBuf::from("g.sql")),
+                line: 1,
+            },
+            partial: false,
+            body_sql: BodySqlSlot::Inline(vec![ProcedureBodySql {
+                sql_text: "select 1".to_string(),
+                kind: "select".to_string(),
+                line: Some(1),
+            }]),
+        });
+        let mut store = GraphStore::from_graph("gates", graph);
+        store.save_bincode(&path).unwrap();
+        path
+    }
+
+    /// 5b-1 前置 #221 注 2: a profile that asks for the GRAPH must get META with
+    /// it — `Stored` body pointers without the container binding are the exact
+    /// combination that produces `records_missing_error` on first body touch.
+    #[test]
+    fn should_pin_the_meta_section_whenever_the_graph_is_loaded() {
+        use crate::graph::store_envelope::{LoadProfile, SECTION_META};
+        let dir = TempDir::new().unwrap();
+        let path = gate_fixture_store(&dir);
+        let profile = LoadProfile::full().without(SECTION_META);
+        let store = GraphStore::load_bincode_with_profile(&path, &profile)
+            .expect("a graph-only profile must still bind META implicitly");
+        assert_eq!(
+            store.project_name, "gates",
+            "META was silently skipped instead of pinned to the GRAPH"
+        );
+        assert_eq!(store.graph().node_count(), 1);
+        assert!(
+            store.sidecar.is_some(),
+            "the container binding must survive a without(META) profile"
+        );
+    }
+
+    /// 5b-1 前置 #221 注 3: a wanted section's declared `kind` is enforced, so a
+    /// future non-bincode kind can never be decoded as one. A section the
+    /// profile skips keeps its forward-compatible zero-read behavior.
+    #[test]
+    fn should_gate_a_wanted_section_on_its_declared_kind() {
+        use crate::graph::store_envelope::{
+            LoadProfile, SectionTable, SECTION_FINGERPRINTS,
+        };
+        let dir = TempDir::new().unwrap();
+        let path = gate_fixture_store(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let idx = table
+            .entries
+            .iter()
+            .position(|e| e.tag == SECTION_FINGERPRINTS)
+            .unwrap();
+        let kind_at = SectionTable::entry_offset(idx) + 4;
+        bytes[kind_at..kind_at + 4].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let err = GraphStore::load_bincode(&path)
+            .expect_err("an unknown kind on a wanted section must not decode");
+        assert!(err.to_string().contains("kind"), "{err}");
+
+        let skipped = GraphStore::load_bincode_with_profile(
+            &path,
+            &LoadProfile::full().without(SECTION_FINGERPRINTS),
+        )
+        .expect("a skipped section of unknown kind stays a positional no-op");
+        assert_eq!(skipped.graph().node_count(), 1);
+    }
+
+    /// 5b-1 前置 #221 注 4: tags at or beyond the LoadProfile word width are
+    /// refused rather than silently unaddressable, and section spans must not
+    /// overlap — two entries aimed at one payload corrupt every later gate.
+    #[test]
+    fn should_refuse_overlapping_or_unaddressable_section_tables() {
+        use crate::graph::store_envelope::{SectionTable, SECTION_FINGERPRINTS, SECTION_GRAPH, SECTION_MANIFEST};
+
+        // (a) MANIFEST aimed at GRAPH's span.
+        let dir = TempDir::new().unwrap();
+        let path = gate_fixture_store(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let graph_at = SectionTable::entry_offset(
+            table
+                .entries
+                .iter()
+                .position(|e| e.tag == SECTION_GRAPH)
+                .unwrap(),
+        );
+        let graph_off =
+            u64::from_le_bytes(bytes[graph_at + 8..graph_at + 16].try_into().unwrap());
+        let manifest_at = SectionTable::entry_offset(
+            table
+                .entries
+                .iter()
+                .position(|e| e.tag == SECTION_MANIFEST)
+                .unwrap(),
+        );
+        bytes[manifest_at + 8..manifest_at + 16].copy_from_slice(&graph_off.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let err = GraphStore::load_bincode(&path)
+            .expect_err("two sections cannot claim the same bytes");
+        assert!(
+            err.to_string().contains("overlap"),
+            "an overlap must be named as such: {err}"
+        );
+
+        // (b) a tag the load profile cannot address.
+        let dir = TempDir::new().unwrap();
+        let path = gate_fixture_store(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let table = SectionTable::parse(&bytes, STORE_VERSION).unwrap();
+        let fp_at = SectionTable::entry_offset(
+            table
+                .entries
+                .iter()
+                .position(|e| e.tag == SECTION_FINGERPRINTS)
+                .unwrap(),
+        );
+        bytes[fp_at..fp_at + 4].copy_from_slice(&40u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let err = GraphStore::load_bincode(&path)
+            .expect_err("a tag past the profile mask must fail loudly, not no-op");
+        assert!(
+            err.to_string().contains("addressable"),
+            "the refusal must name the profile range: {err}"
+        );
+    }
 }
