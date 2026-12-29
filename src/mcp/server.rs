@@ -34,8 +34,8 @@ pub fn run(project_path: &Path) -> Result<()> {
         Some(proj) => {
             // Intentionally swallow store load errors — MCP server must stay alive for JSON-RPC.
             // 5b-2 (§11.5-2): the serving view binds resident indexes only — the
-            // cold boot no longer hydrates the GRAPH section, and the deferred
-            // index-consistency pass rides the first payload-touching query.
+            // cold boot no longer hydrates the GRAPH section (the legacy boot-time
+            // index-consistency call was a no-op on fresh loads).
             let serving = proj.load_serving_store();
             let empty_reason = match serving {
                 Ok(_) => None,

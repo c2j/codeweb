@@ -28,8 +28,8 @@ pub fn run(project_path: &Path, addr: &str, open_browser: bool, log_level: &str)
     access_log::init(&codeweb_dir, level);
 
     // 5b-2 (§11.5-2): boot binds the resident view only — no GRAPH hydration
-    // on the load side; the deferred index-consistency pass rides the first
-    // payload-touching query.
+    // on the load side. The legacy boot-time index-consistency call was a
+    // no-op on fresh loads (load self-heals), so nothing observable moves.
     pb.set_message("Preparing server (opening store)...");
     let state = state::AppState::new(proj)?;
 

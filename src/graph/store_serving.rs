@@ -55,11 +55,7 @@ impl ServingStore {
                     "codeweb: resident indexes unavailable for {} ({resident_err}); serving eagerly",
                     path.display()
                 );
-                // The legacy boot sequence ran `ensure_consistency_with_progress`
-                // right after the eager load — the fallback keeps that promise.
-                let mut store = GraphStore::load_bincode(path)?;
-                store.ensure_consistency_with_progress();
-                Ok(Self::from_store(store))
+                Ok(Self::from_store(GraphStore::load_bincode(path)?))
             }
         }
     }
@@ -72,8 +68,10 @@ impl ServingStore {
     }
 
     /// The payload-capable handle: the decode-once memo behind `graph()`.
-    /// The deferred `ensure_consistency_with_progress` rides the first decode,
-    /// so a stale-index rebuild shows up on the first query, not at boot.
+    /// No index-consistency pass here on purpose: `load_bincode`'s tail already
+    /// runs `rebuild_graph_indexes()`, so the pre-5b-2 boot call to
+    /// `ensure_consistency_with_progress` was a no-op on every fresh load —
+    /// the lazy path keeps that observable behavior with one fewer pass.
     pub fn graph(&self) -> crate::error::Result<Arc<GraphStore>> {
         match &self.inner {
             Inner::Eager(store) => Ok(store.clone()),
@@ -86,9 +84,7 @@ impl ServingStore {
                 if let Some(store) = slot.as_ref() {
                     return Ok(store.clone());
                 }
-                let mut store = GraphStore::load_bincode(path)?;
-                store.ensure_consistency_with_progress();
-                let store = Arc::new(store);
+                let store = Arc::new(GraphStore::load_bincode(path)?);
                 *slot = Some(store.clone());
                 Ok(store)
             }
@@ -307,7 +303,8 @@ mod tests {
         assert!(!view.is_decoded());
         let first = view.graph().unwrap();
         assert_eq!(first.graph().node_count(), 4);
-        assert_eq!(first.node_summaries().len(), 4, "deferred consistency pass");
+        // the decoded store is query-ready at once (load's tail rebuilds indexes)
+        assert_eq!(first.node_summaries().len(), 4);
         assert!(view.is_decoded());
         let second = view.graph().unwrap();
         assert!(
