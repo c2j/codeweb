@@ -2072,7 +2072,7 @@ impl GraphStore {
                     .collect(),
             };
             let encoded = placeholder.encode();
-            writer.write_all(&encoded).map_err(&io_err)?;
+            writer.write_all(&encoded).map_err(io_err)?;
             let mut pos: u64 = encoded.len() as u64;
 
             let mut filled = Vec::with_capacity(tags.len());
@@ -2154,7 +2154,7 @@ impl GraphStore {
             // cannot fail; then back-fill the table at its fixed home. The
             // placeholder had the same width and the header half is
             // byte-identical, so every already written section offset remains valid.
-            writer.flush().map_err(&io_err)?;
+            writer.flush().map_err(io_err)?;
             let mut file = writer.into_inner().map_err(|e| io_err(e.into_error()))?;
             let table_bytes = SectionTable {
                 version: STORE_VERSION,
@@ -2163,10 +2163,9 @@ impl GraphStore {
             }
             .encode();
             file.seek(SeekFrom::Start(HEADER_LEN as u64))
-                .map_err(&io_err)?;
-            file.write_all(&table_bytes[HEADER_LEN..])
-                .map_err(&io_err)?;
-            file.flush().map_err(&io_err)?;
+                .map_err(io_err)?;
+            file.write_all(&table_bytes[HEADER_LEN..]).map_err(io_err)?;
+            file.flush().map_err(io_err)?;
             Ok(())
         })();
 
