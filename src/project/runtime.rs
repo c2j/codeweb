@@ -277,6 +277,26 @@ pub fn parse_ps_rss_kib_bytes(output: &str) -> Option<u64> {
     Some(kib.saturating_mul(1024))
 }
 
+/// Parse `tasklist /FI "PID eq <pid>" /FO CSV /NH` output into bytes.
+///
+/// The working-set column is the last CSV field, e.g. `"3,064 K"`; locale
+/// separators are dropped and the remainder is KiB. A run that matched no
+/// process prints localized INFO prose instead of a quoted five-column row —
+/// that, and anything without a quoted row, means "unavailable" (same
+/// best-effort contract as the macOS `ps` branch).
+pub fn parse_tasklist_working_set_bytes(output: &str) -> Option<u64> {
+    let row = output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with('"') && line.ends_with('"'))?;
+    let working_set = row.rsplit("\",\"").next()?;
+    let kib: String = working_set.chars().filter(char::is_ascii_digit).collect();
+    if kib.is_empty() {
+        return None;
+    }
+    kib.parse::<u64>().ok().map(|v| v.saturating_mul(1024))
+}
+
 /// Best-effort current process RSS in bytes without `unsafe` or extra crates.
 pub fn current_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -297,7 +317,23 @@ pub fn current_rss_bytes() -> Option<u64> {
         let text = String::from_utf8(out.stdout).ok()?;
         parse_ps_rss_kib_bytes(&text)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        // tasklist writes the console OEM codepage; the quoted CSV row keeps
+        // the working-set digits intact even where surrounding text decodes
+        // lossily, and a bogus match would only shift a best-effort waterline.
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        parse_tasklist_working_set_bytes(&text)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -526,6 +562,26 @@ mod tests {
 
         assert_eq!(parse_ps_rss_kib_bytes("   65536\n"), Some(65536 * 1024));
         assert_eq!(parse_ps_rss_kib_bytes(""), None);
+    }
+
+    #[test]
+    fn should_parse_tasklist_working_set_csv_output() {
+        // `tasklist /FI "PID eq 4242" /FO CSV /NH` row: the working-set column
+        // is last and carries a locale thousands separator (`"3,064 K"`).
+        let row = "\"codeweb.exe\",\"4242\",\"Console\",\"1\",\"3,064 K\"\r\n";
+        assert_eq!(
+            parse_tasklist_working_set_bytes(row),
+            Some(3064 * 1024),
+            "must read the working-set column as KiB"
+        );
+        // A non-matching pid prints a localized INFO line instead of CSV rows.
+        assert_eq!(
+            parse_tasklist_working_set_bytes(
+                "INFO: No running tasks match the specified criteria.\r\n"
+            ),
+            None
+        );
+        assert_eq!(parse_tasklist_working_set_bytes(""), None);
     }
 
     #[test]
