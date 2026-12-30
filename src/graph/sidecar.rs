@@ -994,6 +994,49 @@ fn wrap_file(file: File) -> PositionalFile {
     std::sync::Mutex::new(file)
 }
 
+/// Sequential-append sink for [`BuildColumnSpill`]'s buffered handle. On unix the
+/// handle is a bare `File`, so this is just a re-export; where [`PositionalFile`]
+/// parks the handle behind a lock, `BufWriter` cannot accept it directly because
+/// `Mutex<File>` implements neither `Write` nor a local extension of it, so a thin
+/// adapter forwards `write`/`flush` through the same lock discipline as
+/// [`read_at`]. The append tail lives on its own handle, away from the positional
+/// reader, so forwarding via the handle's own file offset is exactly what the
+/// spill container needs.
+#[cfg(unix)]
+type SpillSink = File;
+
+#[cfg(not(unix))]
+struct SpillSink(PositionalFile);
+
+#[cfg(not(unix))]
+impl Write for SpillSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.flush()
+    }
+}
+
+#[cfg(unix)]
+fn wrap_spill(file: File) -> SpillSink {
+    file
+}
+
+#[cfg(not(unix))]
+fn wrap_spill(file: File) -> SpillSink {
+    SpillSink(std::sync::Mutex::new(file))
+}
+
 fn read_exact(
     file: &PositionalFile,
     buf: &mut [u8],
@@ -1041,7 +1084,7 @@ pub struct BuildColumnSpill {
 }
 
 struct SpillInner {
-    file: BufWriter<PositionalFile>,
+    file: BufWriter<SpillSink>,
     /// Untagged region length so far, i.e. the offset of the next record.
     offset: u64,
     record_count: u32,
@@ -1070,7 +1113,7 @@ impl BuildColumnSpill {
         Ok(Self {
             path,
             inner: std::sync::Mutex::new(SpillInner {
-                file: BufWriter::with_capacity(WRITE_BUF_BYTES, wrap_file(write)),
+                file: BufWriter::with_capacity(WRITE_BUF_BYTES, wrap_spill(write)),
                 offset: 0,
                 record_count: 0,
             }),
