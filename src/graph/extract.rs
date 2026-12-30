@@ -96,7 +96,8 @@ pub fn slice_span(source: &str, span: LineSpan) -> Option<String> {
         let line = lines[idx];
         if idx == start_idx {
             let from = byte_col(line, span.start_col)?;
-            out.push_str(&line[from..]);
+            let head = &line[from..];
+            out.push_str(head.strip_suffix('\r').unwrap_or(head));
         } else if idx == end_idx {
             let to = byte_col(line, span.end_col)?;
             out.push_str(&line[..to]);
@@ -3073,6 +3074,26 @@ $$;
             match_span(&index, 1, Some("t_z")),
             SpanMatch::NameMismatch
         ));
+    }
+
+    /// A multi-line span cut from CRLF source must not leak a stray `\r` on
+    /// the first joined line: the reassembly is LF-normalized line-by-line, so
+    /// leaking the head line's CR produced mixed endings (the Windows CI
+    /// checkout of `tests/fixtures/extract` exposed exactly one `\r\n`).
+    #[test]
+    fn should_emit_uniform_lf_endings_when_source_uses_crlf() {
+        let source = "CREATE OR REPLACE PROCEDURE a1 AS\r\nBEGIN\r\n    NULL;\r\nEND;\r\n";
+        let span = LineSpan {
+            start_line: 1,
+            start_col: 1,
+            end_line: 4,
+            end_col: 5,
+        };
+        let sliced = slice_span(source, span).expect("span within bounds");
+        assert_eq!(
+            sliced, "CREATE OR REPLACE PROCEDURE a1 AS\nBEGIN\n    NULL;\nEND;",
+            "trimmed text must be LF-only regardless of the source's line endings"
+        );
     }
 
     /// A single candidate whose object name differs from the node's must NOT
