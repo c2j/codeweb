@@ -411,8 +411,8 @@ pub fn resolve_fs_path(path: &Path) -> Result<PathBuf, String> {
     // existing and symlink checks RESUME — otherwise `nonexistent/../link/x`
     // pushed `link` without ever looking at the symlink.
     let mut missing_tail = 0usize;
-    let mut comps = abs.components();
-    while let Some(comp) = comps.next() {
+    let comps = abs.components();
+    for comp in comps {
         match comp {
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(comp.as_os_str()),
@@ -838,8 +838,9 @@ enum BlockKind {
 /// without `FORWARD`) and a stray keyword reference stop at `;` first.
 fn is_subprogram_header_ahead(tokens: &[TokenWithSpan], from: usize, bound: usize) -> bool {
     let mut paren = 0i32;
-    for k in from..=bound.min(tokens.len().saturating_sub(1)) {
-        match &tokens[k].token {
+    let upto = (bound + 1).min(tokens.len());
+    for t in &tokens[from..upto] {
+        match &t.token {
             Token::Semicolon if paren == 0 => return false,
             Token::Keyword(Keyword::BEGIN_P) if paren == 0 => return false,
             t if paren == 0 && is_as_or_is_keyword(t) => return true,
